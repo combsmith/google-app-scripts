@@ -40,3 +40,8 @@
 # cannot push workflow-file changes (no `workflows` permission), so it must not
 # reformat this file.
 .github/workflows/pr-review.yml
+# dismiss-stale-bot-reviews is a standards-owned workflow stub copied VERBATIM
+# from combsmith/.github/standards/workflows/dismiss-stale-bot-reviews.yml. Its
+# heredocs and exact bytes are enforced byte-identical against the central
+# template by the stub-drift guard. Prettier must not reformat this file.
+.github/workflows/dismiss-stale-bot-reviews.yml
