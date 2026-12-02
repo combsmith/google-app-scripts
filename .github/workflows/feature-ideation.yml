@@ -86,10 +86,6 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: feature-ideation
-  cancel-in-progress: false
-
 jobs:
   # ── #963 discussion→dispatch redispatch bridge ───────────────────────────────
   # claude-code-action aborts on `discussion` event contexts ("Unsupported event
@@ -284,3 +280,7 @@ jobs:
       enhance_backlog: ${{ fromJSON(needs.prep.outputs.enhance_backlog) }}
     secrets:
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+
+concurrency:
+  group: ${{ github.event_name == 'discussion' && format('feature-ideation-bridge-{0}', github.run_id) || 'feature-ideation' }}
+  cancel-in-progress: false
