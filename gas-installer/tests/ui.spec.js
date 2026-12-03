@@ -101,7 +101,7 @@ test.describe('gas-installer Index.html', () => {
   }) => {
     const forbiddenMark = /\b(Google|Gmail|Drive|Workspace)\b|^G\s/i
     const title = await page.title()
-    const heading = (await page.locator('h1').textContent()) || ''
+    const heading = (await page.locator('h1').first().textContent()) || ''
     expect(title).not.toMatch(forbiddenMark)
     expect(heading.trim()).not.toMatch(forbiddenMark)
   })
