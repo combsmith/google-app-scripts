@@ -99,7 +99,8 @@ test.describe('gas-installer Index.html', () => {
   test('title and heading comply with Workspace Marketplace naming rules', async ({
     page,
   }) => {
-    const forbiddenMark = /\b(Google|Gmail|Drive|Workspace)\b|^G\s/i
+    const forbiddenMark =
+      /\b(Google|Gmail|Drive|Workspace)|^[^\p{L}\p{N}]*G\s/iu
     const title = await page.title()
     const heading = (await page.locator('h1').first().textContent()) || ''
     expect(title).not.toMatch(forbiddenMark)
