@@ -3135,7 +3135,12 @@ describe.each([
         }
         const bankingDir = {
           getName: () => 'Banking',
-          getFilesByName: (n) => mkIter(n === 'raw.pdf' ? [coOwnedFile] : []),
+          getFilesByName: (n) =>
+            mkIter(n === coOwnedFile.getName() ? [coOwnedFile] : []),
+          searchFiles: (q) =>
+            mkIter(
+              q && q.indexOf('Original-Filename:') !== -1 ? [coOwnedFile] : []
+            ),
         }
         const taxesDir = {
           getName: () => 'Taxes',
@@ -3495,6 +3500,401 @@ describe.each([
         ).toBeUndefined()
       } finally {
         warnSpy.mockRestore()
+      }
+    })
+
+    test('hardens duplicate repair lock/errors, historical dynamic folder lookup, UTF-8 sublabel comparison, and per-attachment backfill lookup failures', () => {
+      const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {})
+      const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {})
+      try {
+        const bytes = Buffer.from('content-123', 'utf8')
+        const mkIter = (arr) => {
+          let i = 0
+          return { hasNext: () => i < arr.length, next: () => arr[i++] }
+        }
+
+        // 1. withDriveAttachmentLock_ acquire/release, re-entrancy via hasLock & error tolerance, and tryLock contention/throw
+        const mockLock = {
+          tryLock: jest.fn(() => true),
+          releaseLock: jest.fn(() => {
+            throw new Error('release error ignored')
+          }),
+        }
+        expect(
+          mod.withDriveAttachmentLock_(
+            { lockService: { getScriptLock: () => mockLock } },
+            () =>
+              mod.withDriveAttachmentLock_(
+                { lockService: { getScriptLock: () => mockLock } },
+                () => 'ok'
+              )
+          )
+        ).toBe('ok')
+        expect(mockLock.tryLock).toHaveBeenCalledTimes(1)
+        expect(mockLock.releaseLock).toHaveBeenCalledTimes(1)
+
+        const reentrantLock = {
+          hasLock: () => true,
+          tryLock: jest.fn(),
+          releaseLock: jest.fn(),
+        }
+        expect(
+          mod.withDriveAttachmentLock_(
+            { LockService: { getScriptLock: () => reentrantLock } },
+            () => 'reentrant'
+          )
+        ).toBe('reentrant')
+        expect(reentrantLock.tryLock).not.toHaveBeenCalled()
+
+        const failingLock = {
+          hasLock: () => {
+            throw new Error('hasLock fail')
+          },
+          tryLock: () => {
+            throw new Error('lock timeout')
+          },
+        }
+        expect(() =>
+          mod.withDriveAttachmentLock_(
+            { LockService: { getScriptLock: () => failingLock } },
+            () => 'never'
+          )
+        ).toThrow('Unable to acquire script lock')
+
+        // 2. persistCanonicalAttachmentsToDrive keeps verified duplicate if duplicateFile.getDescription() throws
+        const throwDescDup = {
+          getId: () => 'dup-throw-desc',
+          getName: () => 'dup.pdf',
+          getSize: () => bytes.length,
+          getBytes: () => bytes,
+          getBlob: () => ({ getBytes: () => bytes }),
+          getUrl: () => 'https://drive.google.com/file/d/dup-throw-desc',
+          getDescription: () => {
+            throw new Error('transient description read failure')
+          },
+          setDescription: jest.fn(),
+        }
+        const bankingDupDir = {
+          getName: () => 'Banking',
+          getFilesByName: (n) => mkIter(n === 'dup.pdf' ? [throwDescDup] : []),
+        }
+        const finDupRoot = {
+          getFoldersByName: () => mkIter([bankingDupDir]),
+          createFolder: () => bankingDupDir,
+        }
+        const dupSaved = mod.persistCanonicalAttachmentsToDrive(
+          {
+            getId: () => 'th-dup-desc-err',
+            getFirstMessageSubject: () => 'Statement',
+            getMessages: () => [
+              {
+                getAttachments: () => [
+                  {
+                    getName: () => 'dup.pdf',
+                    getContentType: () => 'application/pdf',
+                    getSize: () => bytes.length,
+                    getBytes: () => bytes,
+                  },
+                ],
+              },
+            ],
+          },
+          { canonicalDomain: '02_Finance_Legal', subLabel: 'Finance/Banking' },
+          {},
+          {
+            DriveApp: {
+              getRootFolder: () => ({
+                getFoldersByName: () => mkIter([finDupRoot]),
+                createFolder: () => finDupRoot,
+              }),
+            },
+            getFileHash: () => 'same-hash',
+          }
+        )
+        expect(dupSaved.hadErrors).toBeFalsy()
+        expect(dupSaved).toHaveLength(0)
+        expect(dupSaved.existingFiles).toHaveLength(1)
+        expect(dupSaved.existingFiles[0]).toEqual(
+          expect.objectContaining({ id: 'dup-throw-desc', name: 'dup.pdf' })
+        )
+
+        // 3. repairIndexedFileProperties_ compares UTF-8 byte-truncated ai_sublabel & uses live description
+        const longSublabel = 'Finance/' + 'VeryLongSublabelSegment-'.repeat(6)
+        const truncatedExpected = mod.truncateUtf8ByBytes
+          ? mod.truncateUtf8ByBytes(longSublabel, 109)
+          : Buffer.from(longSublabel, 'utf8').subarray(0, 109).toString('utf8')
+        const longFileUpdates = []
+        let liveFileDesc =
+          '[AI_INDEXED] [AI_INDEXED:v2]\nDomain: 02_Finance_Legal\nSub-label: ' +
+          longSublabel +
+          '\nThread-ID: th-1'
+        const longSubFile = {
+          getId: () => 'f-long-sub',
+          getDescription: () => liveFileDesc,
+        }
+        const resUnchanged = mod.repairIndexedFileProperties_(
+          longSubFile,
+          'stale desc',
+          { ai_domain: '02_Finance_Legal', ai_sublabel: longSublabel },
+          'th-1',
+          {
+            Drive: {
+              Files: {
+                get: () => ({
+                  properties: {
+                    ai_indexed: 'v2',
+                    ai_domain: '02_Finance_Legal',
+                    ai_sublabel: truncatedExpected,
+                  },
+                }),
+                update: (body, id) => longFileUpdates.push({ id, body }),
+              },
+            },
+          }
+        )
+        expect(resUnchanged).toBe('unchanged')
+        expect(longFileUpdates).toHaveLength(0)
+
+        // Live description fallback when getDescription() throws preserves caller desc
+        const resThrowDesc = mod.repairIndexedFileProperties_(
+          {
+            getId: () => 'f-throw-desc-repair',
+            getDescription: jest
+              .fn()
+              .mockImplementationOnce(() => {
+                throw new Error('desc read err')
+              })
+              .mockReturnValue('Thread-ID: th-orig'),
+          },
+          '[AI_INDEXED]\nDomain: 02_Finance_Legal\nSub-label: Finance/Taxes\nThread-ID: th-orig',
+          { ai_domain: '02_Finance_Legal', ai_sublabel: 'Finance/Taxes' },
+          'th-orig',
+          {
+            Drive: {
+              Files: {
+                get: () => ({
+                  properties: {
+                    ai_indexed: 'v2',
+                    ai_domain: '02_Finance_Legal',
+                    ai_sublabel: 'Finance/Taxes',
+                  },
+                }),
+                update: jest.fn(),
+              },
+            },
+          }
+        )
+        expect(resThrowDesc).toBe('unchanged')
+
+        // 4. reclassifyThreadsByQuery searches historical dynamic folder ('Mortgage') ignoring current map override
+        const mortgageFiles = []
+        const movedTaxesFiles = []
+        let mortgageFileDesc =
+          '[AI_INDEXED] [AI_INDEXED:v2]\nDomain: 02_Finance_Legal\nSub-label: Finance/Mortgage\nThread-ID: th-mort'
+        const mortgageDoc = {
+          getId: () => 'f-mort',
+          getName: () => 'mortgage.pdf',
+          getSize: () => bytes.length,
+          getBytes: () => bytes,
+          getBlob: () => ({ getBytes: () => bytes }),
+          getDescription: () => mortgageFileDesc,
+          setDescription: jest.fn((d) => {
+            mortgageFileDesc = d
+          }),
+          moveTo: jest.fn((dest) => {
+            if (dest === taxesDestDir) movedTaxesFiles.push(mortgageDoc)
+          }),
+        }
+        mortgageFiles.push(mortgageDoc)
+        const mortDir = {
+          getName: () => 'Mortgage',
+          getFilesByName: (n) =>
+            mkIter(mortgageFiles.filter((f) => f.getName() === n)),
+        }
+        const taxesDestDir = {
+          getName: () => 'Taxes',
+          getFilesByName: (n) =>
+            mkIter(movedTaxesFiles.filter((f) => f.getName() === n)),
+          createFile: jest.fn(),
+        }
+        const finDomainDir = {
+          getFoldersByName: (n) =>
+            mkIter(
+              n === 'Mortgage' ? [mortDir] : n === 'Taxes' ? [taxesDestDir] : []
+            ),
+          createFolder: () => taxesDestDir,
+        }
+        mod.reclassifyThreadsByQuery(
+          'q',
+          { maxThreads: 2, dryRun: false },
+          {
+            canonicalDomains: ['02_Finance_Legal'],
+            customSublabelFolderMap: { 'finance/mortgage': 'Home_Loans' },
+            allowDynamicSubfolders: false,
+            processedLabel: 'Processed',
+          },
+          {
+            GmailApp: {
+              search: () => [
+                {
+                  getId: () => 'th-mort',
+                  getMessages: () => [
+                    {
+                      getFrom: () => 'lender@example.com',
+                      getSubject: () => 'Escrow',
+                      getPlainBody: () => 'x',
+                      getAttachments: () => [
+                        {
+                          getName: () => 'mortgage.pdf',
+                          getContentType: () => 'application/pdf',
+                          getSize: () => bytes.length,
+                          getBytes: () => bytes,
+                        },
+                      ],
+                    },
+                  ],
+                  getLabels: () => [
+                    { getName: () => '02_Finance_Legal' },
+                    { getName: () => 'Finance/Mortgage' },
+                  ],
+                  addLabel: jest.fn(),
+                  removeLabel: jest.fn(),
+                },
+              ],
+              getUserLabelByName: (n) => ({ getName: () => n }),
+              createLabel: (n) => ({ getName: () => n }),
+            },
+            DriveApp: {
+              getRootFolder: () => ({
+                getFoldersByName: () => mkIter([finDomainDir]),
+                createFolder: () => finDomainDir,
+              }),
+            },
+            Drive: { Files: { update: jest.fn() } },
+            classifyFn: () => ({
+              canonicalDomain: '02_Finance_Legal',
+              subLabel: 'Finance/Taxes',
+              action: 'keep',
+              category: 'Primary',
+            }),
+            getFileHash: () => 'h-mort',
+          }
+        )
+        expect(mortgageDoc.moveTo).toHaveBeenCalledWith(taxesDestDir)
+        expect(taxesDestDir.createFile).not.toHaveBeenCalled()
+
+        // 5. auditAndBackfillCanonicalAttachments reports LOOKUP_ERROR per failing attachment and continues batch
+        const backfillErrFolder = {
+          getName: () => 'Taxes',
+          getFilesByName: () => mkIter([]),
+          searchFiles: () => {
+            throw new Error('search timeout')
+          },
+          getFiles: () => {
+            throw new Error('listing timeout')
+          },
+          createFile: jest.fn(),
+        }
+        const okStoredFile = {
+          getId: () => 'ok-stored-1',
+          getName: () => 'ok.pdf',
+          getSize: () => bytes.length,
+          getBytes: () => bytes,
+          getBlob: () => ({ getBytes: () => bytes }),
+          getDescription: () =>
+            '[AI_INDEXED] [AI_INDEXED:v2]\nDomain: 02_Finance_Legal\nSub-label: Finance/Banking\nThread-ID: th-ok',
+          setDescription: jest.fn(),
+        }
+        const okBankingDir = {
+          getName: () => 'Banking',
+          getFilesByName: (n) => mkIter(n === 'ok.pdf' ? [okStoredFile] : []),
+          createFile: jest.fn(),
+        }
+        const finAuditRoot = {
+          getFoldersByName: (n) =>
+            mkIter(
+              n === 'Taxes'
+                ? [backfillErrFolder]
+                : n === 'Banking'
+                  ? [okBankingDir]
+                  : []
+            ),
+          createFolder: () => okBankingDir,
+        }
+        const auditReport = mod.auditAndBackfillCanonicalAttachments(
+          { dryRun: false, maxThreads: 10 },
+          { canonicalDomains: ['02_Finance_Legal'] },
+          {
+            GmailApp: {
+              search: () => [
+                {
+                  getId: () => 'th-lookup-err',
+                  getFirstMessageSubject: () => 'BrokenLookup',
+                  labels: ['02_Finance_Legal', 'Finance/Taxes'],
+                  getMessages: () => [
+                    {
+                      getAttachments: () => [
+                        {
+                          getName: () => 'err.pdf',
+                          getContentType: () => 'application/pdf',
+                          getSize: () => bytes.length,
+                          getBytes: () => bytes,
+                        },
+                      ],
+                    },
+                  ],
+                },
+                {
+                  getId: () => 'th-ok',
+                  getFirstMessageSubject: () => 'Works',
+                  labels: ['02_Finance_Legal', 'Finance/Banking'],
+                  getMessages: () => [
+                    {
+                      getAttachments: () => [
+                        {
+                          getName: () => 'ok.pdf',
+                          getContentType: () => 'application/pdf',
+                          getSize: () => bytes.length,
+                          getBytes: () => bytes,
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+            DriveApp: {
+              getRootFolder: () => ({
+                getFoldersByName: () => mkIter([finAuditRoot]),
+                createFolder: () => finAuditRoot,
+              }),
+            },
+            // Contention during repair on ok-stored-1 is logged non-fatally
+            LockService: {
+              getScriptLock: () => ({
+                tryLock: () => false,
+                releaseLock: jest.fn(),
+              }),
+            },
+          }
+        )
+        expect(backfillErrFolder.createFile).not.toHaveBeenCalled()
+        expect(
+          auditReport.items.find((i) => i.status === 'LOOKUP_ERROR')
+        ).toEqual(
+          expect.objectContaining({
+            fileName: 'err.pdf',
+            error: 'listing timeout',
+          })
+        )
+        expect(
+          auditReport.items.find(
+            (i) => i.status === 'ALREADY_STORED_AND_TAGGED'
+          )
+        ).toBeDefined()
+      } finally {
+        warnSpy.mockRestore()
+        logSpy.mockRestore()
       }
     })
   })

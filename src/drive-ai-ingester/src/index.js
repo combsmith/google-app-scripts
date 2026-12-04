@@ -1,9 +1,17 @@
 const {
+  utf8ByteLength,
+  truncateUtf8ByBytes,
   sanitizeDriveSegment,
   setDriveApiPropertiesSafe,
   matchCustomSublabelFolderMap,
   nextVersionedDriveFilename,
 } = require('../../gas-utils')
+
+const DRIVE_INGESTER_PENDING_KEY_ = 'DRIVE_INGESTER_PENDING_TAGGING'
+const DRIVE_INGESTER_PENDING_GEN_KEY_ = 'DRIVE_INGESTER_PENDING_TAGGING_GEN'
+const DRIVE_INGESTER_PENDING_SHARD_LIMIT_BYTES_ = 8000
+const DRIVE_INGESTER_MAX_PENDING_SHARDS_ = 25
+const DRIVE_INGESTER_MAX_LOOKUP_FAILURES_ = 3
 
 /**
  * Drive AI Ingester - Extracted testable logic with service injection.
@@ -164,29 +172,36 @@ function isExcludedDriveFile(file, config) {
  * Extracts plain text content from a Drive file up to 3000 characters.
  * @param {object} file - Drive file object (injected, can be mocked in tests)
  * @param {object} services - Object with DocumentApp and MimeType references
- * @returns {string} Extracted text or filename fallback
+ * @param {object} [options] - Optional `{ withStatus: true }` to distinguish extraction errors
+ * @returns {string|{text: string, extractionFailed: boolean}} Extracted text or status object
  */
-function extractFileContentText(file, services) {
-  const { DocumentApp, MimeType } = services
+function extractFileContentText(file, services, options) {
+  const { DocumentApp, MimeType } = services || {}
+  const withStatus = Boolean(options && options.withStatus)
+  const fallbackName =
+    file && typeof file.getName === 'function' ? file.getName() : ''
+  let text = fallbackName
+  let extractionFailed = false
   try {
     const mime = file.getMimeType()
     if (mime === MimeType.GOOGLE_DOCS) {
-      return DocumentApp.openById(file.getId())
+      text = DocumentApp.openById(file.getId())
         .getBody()
         .getText()
         .substring(0, 3000)
     } else if (mime === MimeType.PLAIN_TEXT) {
-      return file.getBlob().getDataAsString().substring(0, 3000)
+      text = file.getBlob().getDataAsString().substring(0, 3000)
     }
   } catch (e) {
+    extractionFailed = true
     console.warn(
       '[extractFileContentText] Could not extract text from file ' +
-        file.getName() +
+        fallbackName +
         ': ' +
         e.message
     )
   }
-  return file.getName()
+  return withStatus ? { text: text, extractionFailed: extractionFailed } : text
 }
 
 function isBinaryAiMime_(mimeType) {
@@ -429,7 +444,14 @@ function applyDualLayerTagsToDriveFile(file, metadata, services) {
   if (metadata?.originalName) {
     apiProps.ai_orig_name = String(metadata.originalName)
   }
-  setDriveApiPropertiesSafe_(fileId, apiProps, services)
+  const propsSaved = setDriveApiPropertiesSafe_(fileId, apiProps, services)
+  if (metadata?.originalName && !propsSaved) {
+    console.warn(
+      '[applyDualLayerTagsToDriveFile] Layer 2 Drive API properties (ai_orig_name) NOT persisted for renamed file: ' +
+        (typeof file.getName === 'function' ? file.getName() : fileId)
+    )
+    return false
+  }
 
   return true
 }
@@ -822,8 +844,450 @@ function formatDriveIngestionEntry(
   return entry
 }
 
+function pendingShardKey_(idx, gen) {
+  const prefix =
+    gen === 'B'
+      ? DRIVE_INGESTER_PENDING_KEY_ + '_B'
+      : DRIVE_INGESTER_PENDING_KEY_
+  return idx === 0 ? prefix : prefix + '_' + idx
+}
+
+function readActivePendingGen_(props) {
+  if (!props || typeof props.getProperty !== 'function') return 'A'
+  return props.getProperty(DRIVE_INGESTER_PENDING_GEN_KEY_) === 'B' ? 'B' : 'A'
+}
+
+function clearGenShards_(props, gen, startIdx) {
+  if (!props || typeof props.deleteProperty !== 'function') return
+  for (let t = startIdx; t < DRIVE_INGESTER_MAX_PENDING_SHARDS_; t++) {
+    const staleKey = pendingShardKey_(t, gen)
+    const existing =
+      typeof props.getProperty === 'function'
+        ? props.getProperty(staleKey)
+        : null
+    if (!existing) {
+      if (t === 0 && startIdx === 0) props.deleteProperty(staleKey)
+      break
+    }
+    props.deleteProperty(staleKey)
+  }
+}
+
+function compactPendingEntry_(originalName, metadata, lookupFailures) {
+  const src = metadata && typeof metadata === 'object' ? metadata : {}
+  const entry = {
+    originalName: String(originalName || ''),
+    metadata: {
+      canonicalDomain: src.canonicalDomain || '',
+      subLabel: src.subLabel || '',
+      title: src.title || '',
+      docDate: src.docDate || '',
+      docKind: src.docKind || '',
+      organization: Array.isArray(src.organization) ? src.organization : [],
+      people: Array.isArray(src.people) ? src.people : [],
+      tags: Array.isArray(src.tags) ? src.tags : [],
+    },
+  }
+  const failCount = Number(lookupFailures) || 0
+  if (failCount > 0) {
+    entry.lookupFailures = failCount
+  }
+  return entry
+}
+
+function parsePendingShardJson_(raw, shardKey) {
+  let parsed = null
+  try {
+    parsed = JSON.parse(raw)
+  } catch (parseErr) {
+    throw new Error(
+      'Malformed pending tagging shard "' +
+        shardKey +
+        '" — repair required: ' +
+        parseErr.message
+    )
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(
+      'Malformed pending tagging shard "' +
+        shardKey +
+        '" — repair required: expected object'
+    )
+  }
+  return parsed
+}
+
+function readPendingTaggingMap_(props) {
+  if (!props || typeof props.getProperty !== 'function') return {}
+  const activeGen = readActivePendingGen_(props)
+  const combined = {}
+  for (let idx = 0; idx < DRIVE_INGESTER_MAX_PENDING_SHARDS_; idx++) {
+    const shardKey = pendingShardKey_(idx, activeGen)
+    const raw = props.getProperty(shardKey)
+    if (!raw) break
+    const parsed = parsePendingShardJson_(raw, shardKey)
+    Object.assign(combined, parsed)
+  }
+  return combined
+}
+
+function appendEntryToShards_(shards, current, id, entry) {
+  const testBatch = Object.assign({}, current)
+  testBatch[id] = entry
+  if (
+    utf8ByteLength(JSON.stringify(testBatch)) <=
+    DRIVE_INGESTER_PENDING_SHARD_LIMIT_BYTES_
+  ) {
+    return testBatch
+  }
+  if (Object.keys(current).length > 0) {
+    shards.push(current)
+  }
+  const singleShard = {}
+  singleShard[id] = entry
+  if (
+    utf8ByteLength(JSON.stringify(singleShard)) >
+    DRIVE_INGESTER_PENDING_SHARD_LIMIT_BYTES_
+  ) {
+    return null
+  }
+  return singleShard
+}
+
+function buildPendingShards_(map) {
+  const keys = Object.keys(map || {})
+  if (keys.length === 0) return []
+  const shards = []
+  let current = {}
+  for (let i = 0; i < keys.length; i++) {
+    const id = keys[i]
+    const nextCurrent = appendEntryToShards_(shards, current, id, map[id])
+    if (!nextCurrent) return null
+    current = nextCurrent
+  }
+  if (Object.keys(current).length > 0) {
+    shards.push(current)
+  }
+  return shards.length <= DRIVE_INGESTER_MAX_PENDING_SHARDS_ ? shards : null
+}
+
+function clearEmptyPendingQueue_(props, curGen) {
+  const altGen = curGen === 'B' ? 'A' : 'B'
+  clearGenShards_(props, curGen, 0)
+  clearGenShards_(props, altGen, 0)
+  if (typeof props.deleteProperty === 'function') {
+    props.deleteProperty(DRIVE_INGESTER_PENDING_GEN_KEY_)
+  }
+  return true
+}
+
+function commitPendingGeneration_(props, shards, curGen, targetGen) {
+  for (let s = 0; s < shards.length; s++) {
+    props.setProperty(pendingShardKey_(s, targetGen), JSON.stringify(shards[s]))
+  }
+  clearGenShards_(props, targetGen, shards.length)
+  if (targetGen === 'B') {
+    props.setProperty(DRIVE_INGESTER_PENDING_GEN_KEY_, 'B')
+    return
+  }
+  if (curGen === 'B') {
+    if (typeof props.deleteProperty === 'function') {
+      props.deleteProperty(DRIVE_INGESTER_PENDING_GEN_KEY_)
+    } else {
+      props.setProperty(DRIVE_INGESTER_PENDING_GEN_KEY_, 'A')
+    }
+  }
+}
+
+function writePendingTaggingMap_(props, map) {
+  if (!props || typeof props.setProperty !== 'function') return false
+  const shards = buildPendingShards_(map)
+  if (!shards) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Pending tagging queue exceeds bounded ScriptProperties capacity.'
+    )
+    return false
+  }
+  let curGen = 'A'
+  let hasExistingQueue = false
+  let targetGen = 'A'
+  try {
+    curGen = readActivePendingGen_(props)
+    hasExistingQueue = Boolean(
+      typeof props.getProperty === 'function' &&
+      props.getProperty(pendingShardKey_(0, curGen))
+    )
+    targetGen = hasExistingQueue ? (curGen === 'B' ? 'A' : 'B') : 'A'
+    if (shards.length === 0) {
+      return clearEmptyPendingQueue_(props, curGen)
+    }
+    commitPendingGeneration_(props, shards, curGen, targetGen)
+  } catch (e) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Could not persist pending tagging state: ' +
+        e.message
+    )
+    return false
+  }
+  if (hasExistingQueue && targetGen !== curGen) {
+    try {
+      clearGenShards_(props, curGen, 0)
+    } catch (cleanupErr) {
+      console.warn(
+        '[processDriveFilesWithAiIngester] Could not clear retired pending generation "' +
+          curGen +
+          '": ' +
+          cleanupErr.message
+      )
+    }
+  }
+  return true
+}
+
+function recordPendingTagging_(props, fileId, originalName, metadata) {
+  if (!props || !fileId || typeof props.setProperty !== 'function') {
+    return false
+  }
+  try {
+    const map = readPendingTaggingMap_(props)
+    const existingOrig = map[fileId] && map[fileId].originalName
+    map[fileId] = compactPendingEntry_(existingOrig || originalName, metadata)
+    return writePendingTaggingMap_(props, map)
+  } catch (e) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Could not read pending tagging state before record: ' +
+        e.message
+    )
+    return false
+  }
+}
+
+function clearPendingTagging_(props, fileId) {
+  if (!props || !fileId) return false
+  try {
+    const map = readPendingTaggingMap_(props)
+    if (!Object.prototype.hasOwnProperty.call(map, fileId)) return true
+    delete map[fileId]
+    return writePendingTaggingMap_(props, map)
+  } catch (e) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Could not read pending tagging state before clear: ' +
+        e.message
+    )
+    return false
+  }
+}
+
+function shouldCarryOriginalName_(file, filingResult, savedOriginalName) {
+  if (!savedOriginalName) return false
+  const currentName = typeof file.getName === 'function' ? file.getName() : ''
+  if (currentName && currentName !== savedOriginalName) return true
+  return Boolean(
+    filingResult &&
+    filingResult.moved &&
+    filingResult.fileName !== savedOriginalName
+  )
+}
+
+function completeFileFilingAndTagging_(
+  file,
+  metadata,
+  originalNameBeforeMove,
+  config,
+  services,
+  props
+) {
+  const fileId = typeof file.getId === 'function' ? file.getId() : ''
+  let pendingMap = {}
+  try {
+    pendingMap = readPendingTaggingMap_(props)
+  } catch (e) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Could not read pending tagging state: ' +
+        e.message
+    )
+    return false
+  }
+  const alreadyPending = Boolean(
+    fileId && Object.prototype.hasOwnProperty.call(pendingMap, fileId)
+  )
+  const savedOriginalName =
+    (alreadyPending && pendingMap[fileId].originalName) ||
+    originalNameBeforeMove ||
+    file.getName()
+
+  if (
+    !alreadyPending &&
+    !recordPendingTagging_(props, fileId, savedOriginalName, metadata)
+  ) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Skipping filing because pending retry state could not be persisted: ' +
+        savedOriginalName
+    )
+    return false
+  }
+
+  const filingMeta = savedOriginalName
+    ? Object.assign({}, metadata, { originalName: savedOriginalName })
+    : metadata
+  const filingResult = autoFileInboxItem(file, filingMeta, config, services)
+  if (filingResult && filingResult.reason === 'collision-cap-exhausted') {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Collision cap exhausted during filing; skipping tagging for retry: ' +
+        savedOriginalName
+    )
+    clearPendingTagging_(props, fileId)
+    return false
+  }
+
+  const metadataForTag = shouldCarryOriginalName_(
+    file,
+    filingResult,
+    savedOriginalName
+  )
+    ? Object.assign({}, metadata, { originalName: savedOriginalName })
+    : metadata
+
+  const tagged = applyDualLayerTagsToDriveFile(file, metadataForTag, services)
+  if (!tagged) {
+    const labelName =
+      (typeof file.getName === 'function' && file.getName()) ||
+      savedOriginalName
+    console.warn(
+      '[processDriveFilesWithAiIngester] Tagging failed; keeping pending retry entry for: ' +
+        labelName
+    )
+    return false
+  }
+
+  clearPendingTagging_(props, fileId)
+  return true
+}
+
+function updatePendingLookupFailures_(props, fileId, entry, failureCount) {
+  try {
+    const latestMap = readPendingTaggingMap_(props)
+    latestMap[fileId] = compactPendingEntry_(
+      entry.originalName,
+      entry.metadata,
+      failureCount
+    )
+    writePendingTaggingMap_(props, latestMap)
+  } catch (updateErr) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Could not update lookup failure count for "' +
+        fileId +
+        '": ' +
+        updateErr.message
+    )
+  }
+}
+
+function handlePendingLookupFailure_(props, fileId, entry, lookupErr) {
+  const nextFailures = (Number(entry.lookupFailures) || 0) + 1
+  if (nextFailures >= DRIVE_INGESTER_MAX_LOOKUP_FAILURES_) {
+    console.error(
+      '[processDriveFilesWithAiIngester] Retiring pending tagging entry "' +
+        fileId +
+        '" after ' +
+        nextFailures +
+        ' failed getFileById lookups: ' +
+        lookupErr.message
+    )
+    clearPendingTagging_(props, fileId)
+    return
+  }
+  updatePendingLookupFailures_(props, fileId, entry, nextFailures)
+  console.warn(
+    '[processDriveFilesWithAiIngester] Pending getFileById lookup failed (' +
+      nextFailures +
+      '/' +
+      DRIVE_INGESTER_MAX_LOOKUP_FAILURES_ +
+      ') for "' +
+      fileId +
+      '": ' +
+      lookupErr.message
+  )
+}
+
+function retrySinglePendingEntry_(props, fileId, entry, config, services) {
+  if (!entry || !entry.metadata) {
+    clearPendingTagging_(props, fileId)
+    return false
+  }
+  let file = null
+  try {
+    file = services.DriveApp.getFileById(fileId)
+  } catch (lookupErr) {
+    handlePendingLookupFailure_(props, fileId, entry, lookupErr)
+    return false
+  }
+  if (!file || (typeof file.isTrashed === 'function' && file.isTrashed())) {
+    clearPendingTagging_(props, fileId)
+    return false
+  }
+  let completed = false
+  try {
+    completed = completeFileFilingAndTagging_(
+      file,
+      entry.metadata,
+      entry.originalName,
+      config,
+      services,
+      props
+    )
+  } catch (pendingErr) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Pending tagging retry failed for "' +
+        fileId +
+        '": ' +
+        pendingErr.message
+    )
+  }
+  if (!completed && Number(entry.lookupFailures) > 0) {
+    updatePendingLookupFailures_(props, fileId, entry, 0)
+  }
+  return completed
+}
+
+function processPendingTagging_(props, config, services, maxFiles) {
+  let pendingMap = {}
+  try {
+    pendingMap = readPendingTaggingMap_(props)
+  } catch (e) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Could not read pending tagging state for retries: ' +
+        e.message
+    )
+    return 0
+  }
+  const pendingIds = Object.keys(pendingMap)
+  if (pendingIds.length === 0) return 0
+  const driveApp = services && services.DriveApp
+  if (!driveApp || typeof driveApp.getFileById !== 'function') return 0
+
+  let completed = 0
+  for (let i = 0; i < pendingIds.length && completed < maxFiles; i++) {
+    const fileId = pendingIds[i]
+    if (
+      retrySinglePendingEntry_(
+        props,
+        fileId,
+        pendingMap[fileId],
+        config,
+        services
+      )
+    ) {
+      completed++
+    }
+  }
+  return completed
+}
+
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
+    utf8ByteLength,
+    truncateUtf8ByBytes,
     sanitizeDriveSegment,
     setDriveApiPropertiesSafe_,
     getFolderPathForFile,
@@ -840,5 +1304,11 @@ if (typeof module !== 'undefined' && module.exports) {
     parseRetryDelayMs,
     getNotePathForDomain,
     formatDriveIngestionEntry,
+    readPendingTaggingMap_,
+    writePendingTaggingMap_,
+    recordPendingTagging_,
+    clearPendingTagging_,
+    completeFileFilingAndTagging_,
+    processPendingTagging_,
   }
 }

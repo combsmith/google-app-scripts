@@ -6,12 +6,76 @@
 
 const {
   getFileHash: gasGetFileHash,
+  utf8ByteLength,
+  truncateUtf8ByBytes,
   sanitizeDriveSegment,
   setDriveApiPropertiesSafe: gasSetDriveApiPropertiesSafe,
   matchCustomSublabelFolderMap,
   nextVersionedDriveFilename,
 } = require('../../gas-utils')
 const { getAiClassifierConfig, getClassifierConfig } = require('../config.gs')
+
+let scriptLockDepth_ = 0
+
+function resolveLockService_(services) {
+  if (services && services.LockService) return services.LockService
+  if (services && services.lockService) return services.lockService
+  return typeof LockService !== 'undefined' ? LockService : null
+}
+
+function isScriptLockHeld_(lock) {
+  if (scriptLockDepth_ > 0) return true
+  if (lock && typeof lock.hasLock === 'function') {
+    try {
+      return lock.hasLock() === true
+    } catch {
+      // Fall through when hasLock throws
+    }
+  }
+  return false
+}
+
+function withDriveAttachmentLock_(services, fn) {
+  const lockSvc = resolveLockService_(services)
+  const lock =
+    lockSvc && typeof lockSvc.getScriptLock === 'function'
+      ? lockSvc.getScriptLock()
+      : null
+  let acquired = false
+  if (lock && !isScriptLockHeld_(lock) && typeof lock.tryLock === 'function') {
+    try {
+      acquired = Boolean(lock.tryLock(5000))
+    } catch {
+      acquired = false
+    }
+    if (!acquired) {
+      throw new Error(
+        'Unable to acquire script lock for Drive attachment metadata update'
+      )
+    }
+    scriptLockDepth_++
+  }
+  try {
+    return fn()
+  } finally {
+    if (acquired) {
+      scriptLockDepth_ = Math.max(0, scriptLockDepth_ - 1)
+      if (typeof lock.releaseLock === 'function') {
+        try {
+          lock.releaseLock()
+        } catch {
+          // Ignore lock release errors
+        }
+      }
+    }
+  }
+}
+
+function normalizeDrivePropValue_(propKey, rawValue) {
+  const kBytes = utf8ByteLength(propKey)
+  const maxValBytes = Math.max(0, 120 - kBytes)
+  return truncateUtf8ByBytes(String(rawValue || '').trim(), maxValBytes)
+}
 
 /**
  * Computes MD5 hex digest for a GAS blob safely without throwing for invalid blobs.
@@ -4131,7 +4195,18 @@ function repairIndexedFileProperties_(
   }
 
   const existing = (fileMeta && fileMeta.properties) || {}
-  const parsed = parseStoredAiDescription_(desc)
+  let liveDesc = desc || ''
+  if (file && typeof file.getDescription === 'function') {
+    try {
+      const currentDesc = file.getDescription()
+      if (typeof currentDesc === 'string' && currentDesc) {
+        liveDesc = currentDesc
+      }
+    } catch {
+      // Fall back to caller-supplied description when live read fails
+    }
+  }
+  const parsed = parseStoredAiDescription_(liveDesc)
   const sharedWithOthers = isDriveFileSharedWithOtherThreads_(
     file,
     currentThreadId
@@ -4166,10 +4241,17 @@ function repairIndexedFileProperties_(
     (samePrimaryThread ? currentDriveProps.ai_org : '') ||
     ''
 
+  const normalizedTargetDomain = targetDomain
+    ? normalizeDrivePropValue_('ai_domain', targetDomain)
+    : ''
+  const normalizedTargetSublabel = targetSublabel
+    ? normalizeDrivePropValue_('ai_sublabel', targetSublabel)
+    : ''
   const needsUpdate =
     existing.ai_indexed !== 'v2' ||
-    (targetDomain && existing.ai_domain !== targetDomain) ||
-    (targetSublabel && existing.ai_sublabel !== targetSublabel)
+    (normalizedTargetDomain && existing.ai_domain !== normalizedTargetDomain) ||
+    (normalizedTargetSublabel &&
+      existing.ai_sublabel !== normalizedTargetSublabel)
   if (!needsUpdate) {
     return 'unchanged'
   }
@@ -4558,21 +4640,19 @@ function getOrCreateChildFolder_(parentFolder, folderName, lockService) {
   let acquired = false
   // tryLock is a no-op when this execution already holds the script lock, so a
   // caller-held lock must be left untouched (never released here).
-  let alreadyHeld = false
-  if (lock && typeof lock.hasLock === 'function') {
-    try {
-      alreadyHeld = lock.hasLock() === true
-    } catch {}
-  }
+  const alreadyHeld = isScriptLockHeld_(lock)
   if (!alreadyHeld && lock && typeof lock.tryLock === 'function') {
     try {
       acquired = Boolean(lock.tryLock(5000))
-    } catch {}
+    } catch {
+      acquired = false
+    }
     if (!acquired) {
       throw new Error(
         'Unable to acquire script lock to create Drive folder: ' + folderName
       )
     }
+    scriptLockDepth_++
   }
   try {
     return (
@@ -4580,11 +4660,14 @@ function getOrCreateChildFolder_(parentFolder, folderName, lockService) {
       parentFolder.createFolder(folderName)
     )
   } finally {
-    if (acquired && lock && typeof lock.releaseLock === 'function') {
-      try {
-        lock.releaseLock()
-      } catch {
-        // Ignore lock release errors
+    if (acquired) {
+      scriptLockDepth_ = Math.max(0, scriptLockDepth_ - 1)
+      if (lock && typeof lock.releaseLock === 'function') {
+        try {
+          lock.releaseLock()
+        } catch {
+          // Ignore lock release errors
+        }
       }
     }
   }
@@ -5244,6 +5327,165 @@ function unzipExistingDriveArchive(fileIdOrName, targetFolder, services) {
   })
 }
 
+function recordAndRepairDuplicateAttachment_(
+  duplicateFile,
+  dupThreadId,
+  msg,
+  canonicalDomain,
+  subLabel,
+  services
+) {
+  withDriveAttachmentLock_(services, function () {
+    // Record this thread as a co-owner so realigning the original thread
+    // copies rather than moves the shared file.
+    recordDriveFileCoOwner_(duplicateFile, dupThreadId)
+    let dupDesc = ''
+    try {
+      dupDesc =
+        typeof duplicateFile.getDescription === 'function'
+          ? duplicateFile.getDescription() || ''
+          : ''
+    } catch (descErr) {
+      console.warn(
+        '[persistCanonicalAttachmentsToDrive] Could not read duplicate description for repair: ' +
+          descErr.message
+      )
+      return
+    }
+    if (!dupDesc || !dupDesc.includes('[AI_INDEXED]')) {
+      return
+    }
+    const dupFrom =
+      msg && typeof msg.getFrom === 'function' ? msg.getFrom() : ''
+    const dupOrg = dupFrom ? extractSenderOrg_(dupFrom) : ''
+    const dupDateObj =
+      msg && typeof msg.getDate === 'function' ? msg.getDate() : null
+    const dupDocDate =
+      dupDateObj instanceof Date && !Number.isNaN(dupDateObj.getTime())
+        ? formatMessageDocDate_(dupDateObj, services)
+        : ''
+    repairIndexedFileProperties_(
+      duplicateFile,
+      dupDesc,
+      {
+        ai_indexed: 'v2',
+        ai_domain: canonicalDomain,
+        ai_sublabel: subLabel,
+        ai_org: dupOrg,
+        ai_doc_date: dupDocDate,
+        ai_thread_id: dupThreadId,
+      },
+      dupThreadId,
+      services
+    )
+  })
+}
+
+function findExistingBackfillAttachment_(
+  targetFolder,
+  targetName,
+  altNames,
+  newFileBlob,
+  helperFns
+) {
+  if (!targetFolder) return null
+  const existingFiles = collectCandidateDriveFiles_(
+    targetFolder,
+    targetName,
+    altNames
+  )
+  return findMatchingDuplicateFile_(existingFiles, newFileBlob, helperFns)
+}
+
+function backfillRepairExistingFile_(
+  foundFile,
+  desc,
+  driveProps,
+  threadId,
+  services
+) {
+  return withDriveAttachmentLock_(services, function () {
+    recordDriveFileCoOwner_(foundFile, threadId)
+    return repairIndexedFileProperties_(
+      foundFile,
+      desc,
+      driveProps,
+      threadId,
+      services
+    )
+  })
+}
+
+function tagUntaggedExistingBackfillFile_(
+  foundFile,
+  desc,
+  tagBlock,
+  threadId,
+  driveProps,
+  services
+) {
+  withDriveAttachmentLock_(services, function () {
+    const nextDesc = desc ? desc + '\n' + tagBlock : tagBlock
+    foundFile.setDescription(nextDesc)
+    recordDriveFileCoOwner_(foundFile, threadId)
+    if (typeof foundFile.getId === 'function') {
+      setDriveApiPropertiesSafe_(foundFile.getId(), driveProps, services)
+    }
+  })
+}
+
+function relocateMatchedAttachmentFile_(
+  fileToMove,
+  attName,
+  newFolder,
+  newDomain,
+  newSubLabel,
+  threadId,
+  relocServices
+) {
+  return withDriveAttachmentLock_(relocServices, function () {
+    const oldFileName =
+      typeof fileToMove.getName === 'function' ? fileToMove.getName() : attName
+    const isShared =
+      typeof fileToMove.makeCopy === 'function' &&
+      isDriveFileSharedWithOtherThreads_(fileToMove, threadId)
+    const destFileName = resolveAttachmentName(
+      newFolder,
+      oldFileName,
+      !isShared ? fileToMove : null,
+      relocServices
+    )
+    if (destFileName !== attName) {
+      registerFolderFileNameAlias_(newFolder, attName, destFileName)
+    }
+    let destFile = null
+    if (isShared) {
+      // Shared via cross-thread dedup: keep the source for the
+      // other thread(s) and place a copy in the new folder.
+      destFile = fileToMove.makeCopy(destFileName, newFolder)
+    } else {
+      if (destFileName !== oldFileName) {
+        renameDriveEntityForRelocation_(fileToMove, destFileName)
+      }
+      fileToMove.moveTo(newFolder)
+      destFile = fileToMove
+    }
+    if (destFile) {
+      refreshRelocatedFileClassification_(
+        destFile,
+        newDomain,
+        newSubLabel,
+        relocServices
+      )
+    }
+    return {
+      oldFileName: oldFileName,
+      destFileName: destFileName,
+      isShared: isShared,
+    }
+  })
+}
+
 /**
  * Flags an attachment result array as incomplete (non-enumerable `hadErrors`)
  * so callers can durably queue the thread for retry instead of marking it Processed.
@@ -5392,38 +5634,14 @@ function persistCanonicalAttachmentsToDrive(
             typeof thread.getId === 'function'
               ? thread.getId()
               : thread.id || ''
-          const dupDesc =
-            typeof duplicateFile.getDescription === 'function'
-              ? duplicateFile.getDescription() || ''
-              : ''
-          // Record this thread as a co-owner so realigning the original thread
-          // copies rather than moves the shared file.
-          recordDriveFileCoOwner_(duplicateFile, dupThreadId)
-          if (dupDesc && dupDesc.includes('[AI_INDEXED]')) {
-            const dupFrom =
-              msg && typeof msg.getFrom === 'function' ? msg.getFrom() : ''
-            const dupOrg = dupFrom ? extractSenderOrg_(dupFrom) : ''
-            const dupDateObj =
-              msg && typeof msg.getDate === 'function' ? msg.getDate() : null
-            const dupDocDate =
-              dupDateObj instanceof Date && !Number.isNaN(dupDateObj.getTime())
-                ? formatMessageDocDate_(dupDateObj, services)
-                : ''
-            repairIndexedFileProperties_(
-              duplicateFile,
-              dupDesc,
-              {
-                ai_indexed: 'v2',
-                ai_domain: canonicalDomain,
-                ai_sublabel: subLabel,
-                ai_org: dupOrg,
-                ai_doc_date: dupDocDate,
-                ai_thread_id: dupThreadId,
-              },
-              dupThreadId,
-              services
-            )
-          }
+          recordAndRepairDuplicateAttachment_(
+            duplicateFile,
+            dupThreadId,
+            msg,
+            canonicalDomain,
+            subLabel,
+            services
+          )
           // Still report the already-saved file so retry completion can index every
           // attachment in the thread, not only newly uploaded ones.
           const dupId =
@@ -5917,19 +6135,35 @@ function auditAndBackfillCanonicalAttachments(options, config, services) {
       const newFileBlob =
         typeof att.copyBlob === 'function' ? att.copyBlob() : att
       const altNames = targetName !== fileName ? [fileName] : undefined
-      const existingFiles = targetFolder
-        ? collectCandidateDriveFiles_(targetFolder, targetName, altNames)
-        : null
       const helperFns = {
         getFileHash: getFileHash,
         Utilities: utils,
       }
 
-      const foundFile = findMatchingDuplicateFile_(
-        existingFiles,
-        newFileBlob,
-        helperFns
-      )
+      let foundFile = null
+      try {
+        foundFile = findExistingBackfillAttachment_(
+          targetFolder,
+          targetName,
+          altNames,
+          newFileBlob,
+          helperFns
+        )
+      } catch (lookupErr) {
+        report.items.push({
+          threadId: threadId,
+          subject: subject,
+          fileName: fileName,
+          fileSizeKb: fileSizeKb,
+          mimeType: mimeType,
+          extension: ext,
+          domain: canonicalDomain,
+          subfolder: subfolderName,
+          status: 'LOOKUP_ERROR',
+          error: lookupErr.message,
+        })
+        return
+      }
 
       const tagDate =
         utils && typeof utils.formatDate === 'function'
@@ -5972,17 +6206,23 @@ function auditAndBackfillCanonicalAttachments(options, config, services) {
 
         if (desc && desc.includes('[AI_INDEXED]')) {
           if (!isDryRun) {
-            recordDriveFileCoOwner_(foundFile, threadId)
-            if (
-              repairIndexedFileProperties_(
-                foundFile,
-                desc,
-                driveProps,
-                threadId,
-                services
-              ) === 'repaired'
-            ) {
-              report.propertiesRepaired++
+            try {
+              if (
+                backfillRepairExistingFile_(
+                  foundFile,
+                  desc,
+                  driveProps,
+                  threadId,
+                  services
+                ) === 'repaired'
+              ) {
+                report.propertiesRepaired++
+              }
+            } catch (repairErr) {
+              console.warn(
+                '[auditAndBackfillCanonicalAttachments] Could not repair properties: ' +
+                  repairErr.message
+              )
             }
           }
           report.alreadyStoredAndTagged++
@@ -6001,16 +6241,14 @@ function auditAndBackfillCanonicalAttachments(options, config, services) {
           report.alreadyStoredUntagged++
           if (!isDryRun && typeof foundFile.setDescription === 'function') {
             try {
-              const nextDesc = desc ? desc + '\n' + tagBlock : tagBlock
-              foundFile.setDescription(nextDesc)
-              recordDriveFileCoOwner_(foundFile, threadId)
-              if (typeof foundFile.getId === 'function') {
-                setDriveApiPropertiesSafe_(
-                  foundFile.getId(),
-                  driveProps,
-                  services
-                )
-              }
+              tagUntaggedExistingBackfillFile_(
+                foundFile,
+                desc,
+                tagBlock,
+                threadId,
+                driveProps,
+                services
+              )
               report.taggedCount++
             } catch {
               // Non-blocking
@@ -6531,14 +6769,16 @@ function refreshSameFolderAttachmentsClassification_(
         if (
           doesDriveFileMatchThreadAttachment_(cand, att, threadId, helperFns)
         ) {
-          if (!isDriveFileSharedWithOtherThreads_(cand, threadId)) {
-            refreshRelocatedFileClassification_(
-              cand,
-              newDomain,
-              newSubLabel,
-              relocServices
-            )
-          }
+          withDriveAttachmentLock_(relocServices, function () {
+            if (!isDriveFileSharedWithOtherThreads_(cand, threadId)) {
+              refreshRelocatedFileClassification_(
+                cand,
+                newDomain,
+                newSubLabel,
+                relocServices
+              )
+            }
+          })
           break
         }
       }
@@ -6783,22 +7023,33 @@ function reclassifyThreadsByQuery(searchQuery, options, config, services) {
             oldSubLabel,
             Object.assign({}, cfg, { customSublabelFolderMap: null })
           )
-          const legacyOldSub = resolveTaxonomySubfolderName(
+          const mappedDynamicOldSub = resolveTaxonomySubfolderName(
             oldDomain,
             oldSubLabel,
             Object.assign({}, cfg, { allowDynamicSubfolders: true })
           )
-          ;[currentOldSub, preOverrideOldSub, legacyOldSub].forEach(
-            function (sf) {
-              if (
-                sf &&
-                candidateOldSubfolders.indexOf(sf) === -1 &&
-                (oldDomain !== newDomain || sf !== newSubfolder)
-              ) {
-                candidateOldSubfolders.push(sf)
-              }
-            }
+          const legacyOldSub = resolveTaxonomySubfolderName(
+            oldDomain,
+            oldSubLabel,
+            Object.assign({}, cfg, {
+              customSublabelFolderMap: null,
+              allowDynamicSubfolders: true,
+            })
           )
+          ;[
+            currentOldSub,
+            preOverrideOldSub,
+            mappedDynamicOldSub,
+            legacyOldSub,
+          ].forEach(function (sf) {
+            if (
+              sf &&
+              candidateOldSubfolders.indexOf(sf) === -1 &&
+              (oldDomain !== newDomain || sf !== newSubfolder)
+            ) {
+              candidateOldSubfolders.push(sf)
+            }
+          })
         }
 
         const relocServices = Object.assign({}, services || {}, {
@@ -6894,55 +7145,18 @@ function reclassifyThreadsByQuery(searchQuery, options, config, services) {
                           helperFns
                         )
                       ) {
-                        const oldFileName =
-                          typeof fileToMove.getName === 'function'
-                            ? fileToMove.getName()
-                            : attName
-                        const isShared =
-                          typeof fileToMove.makeCopy === 'function' &&
-                          isDriveFileSharedWithOtherThreads_(
-                            fileToMove,
-                            threadId
-                          )
-                        const destFileName = resolveAttachmentName(
+                        const relocatedMeta = relocateMatchedAttachmentFile_(
+                          fileToMove,
+                          attName,
                           newFolder,
-                          oldFileName,
-                          !isShared ? fileToMove : null,
+                          newDomain,
+                          newSubLabel,
+                          threadId,
                           relocServices
                         )
-                        if (destFileName !== attName) {
-                          registerFolderFileNameAlias_(
-                            newFolder,
-                            attName,
-                            destFileName
-                          )
-                        }
-                        let destFile = null
-                        if (isShared) {
-                          // Shared via cross-thread dedup: keep the source for the
-                          // other thread(s) and place a copy in the new folder.
-                          destFile = fileToMove.makeCopy(
-                            destFileName,
-                            newFolder
-                          )
-                        } else {
-                          if (destFileName !== oldFileName) {
-                            renameDriveEntityForRelocation_(
-                              fileToMove,
-                              destFileName
-                            )
-                          }
-                          fileToMove.moveTo(newFolder)
-                          destFile = fileToMove
-                        }
-                        if (destFile) {
-                          refreshRelocatedFileClassification_(
-                            destFile,
-                            newDomain,
-                            newSubLabel,
-                            relocServices
-                          )
-                        }
+                        const oldFileName = relocatedMeta.oldFileName
+                        const destFileName = relocatedMeta.destFileName
+                        const isShared = relocatedMeta.isShared
                         if (attName.toLowerCase().endsWith('.zip')) {
                           const oldZipStem = oldFileName.replace(/\.zip$/i, '')
                           const destZipStem = destFileName.replace(
@@ -7668,6 +7882,7 @@ function processEmailsWithAiClassifier(customConfig, customServices) {
       )
       return
     }
+    scriptLockDepth_++
   }
 
   try {
@@ -8207,6 +8422,7 @@ function processEmailsWithAiClassifier(customConfig, customServices) {
     console.log('[processEmailsWithAiClassifier] Batch processing complete.')
   } finally {
     if (lock) {
+      scriptLockDepth_ = Math.max(0, scriptLockDepth_ - 1)
       try {
         lock.releaseLock()
       } catch {
@@ -8267,6 +8483,8 @@ if (typeof module !== 'undefined' && module.exports) {
     formatAiDescriptionBlock_,
     setDriveApiPropertiesSafe_,
     refreshRelocatedFileClassification_,
+    withDriveAttachmentLock_,
+    repairIndexedFileProperties_,
     evaluateAttachmentEligibility,
     isEligibleAttachment,
     getMessageAttachments_,
