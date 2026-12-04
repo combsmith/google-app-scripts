@@ -113,10 +113,11 @@ function truncateUtf8ByBytes(str, maxBytes) {
   let s = String(str)
   const byteLen = (v) =>
     encodeURIComponent(v).replace(/%[A-F\d]{2}/gi, 'U').length
-  while (s.length > 0 && byteLen(s) > maxBytes) {
-    s = s.slice(0, -1)
+  const chars = Array.from(s)
+  while (chars.length > 0 && byteLen(chars.join('')) > maxBytes) {
+    chars.pop()
   }
-  return s
+  return chars.join('')
 }
 
 /**

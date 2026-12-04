@@ -853,6 +853,20 @@ describe('v2 ingester helpers: sanitization, Drive properties, inline binary, fo
     )
   })
 
+  test('setDriveApiPropertiesSafe_ truncates by code point without throwing on emoji', () => {
+    const update = jest.fn()
+    expect(
+      setDriveApiPropertiesSafe_(
+        'f1',
+        { k: '\u{1F600}'.repeat(40) },
+        { Drive: { Files: { update } } }
+      )
+    ).toBe(true)
+    const v = update.mock.calls[0][0].properties.k
+    expect(Buffer.byteLength('k' + v, 'utf8')).toBeLessThanOrEqual(120)
+    expect(Array.from(v).every((c) => c === '\u{1F600}')).toBe(true)
+  })
+
   test('setDriveApiPropertiesSafe_ enforces UTF-8 limits and catches errors', () => {
     expect(setDriveApiPropertiesSafe_('', { a: '1' })).toBe(false)
     expect(

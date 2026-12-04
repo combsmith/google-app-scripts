@@ -1252,6 +1252,11 @@ describe.each([
     ).toBe(false)
   })
 
+  test('extractSenderOrg_ skips ccSLD labels like co/com so acme.co.uk yields Acme', () => {
+    expect(mod.extractSenderOrg_('info@acme.co.uk')).toBe('Acme')
+    expect(mod.extractSenderOrg_('info@shop.com.au')).toBe('Shop')
+  })
+
   test('compound domain labels resolve to their root domain', () => {
     expect(
       mod.resolveCanonicalDomainFromLabels(['02_Finance_Legal/Bills'])

@@ -80,10 +80,11 @@ function truncateUtf8ByBytes(str, maxBytes) {
   let s = String(str)
   const byteLen = (v) =>
     encodeURIComponent(v).replace(/%[A-F\d]{2}/gi, 'U').length
-  while (s.length > 0 && byteLen(s) > maxBytes) {
-    s = s.slice(0, -1)
+  const chars = Array.from(s)
+  while (chars.length > 0 && byteLen(chars.join('')) > maxBytes) {
+    chars.pop()
   }
-  return s
+  return chars.join('')
 }
 
 /**
@@ -3260,7 +3261,7 @@ function auditClassifications(threads, config, services) {
                 attName,
                 msg,
                 subject,
-                config
+                services
               )
               const altNames =
                 canonicalAttName !== attName ? [attName] : undefined
@@ -4042,6 +4043,12 @@ function extractSenderOrg_(fromHeader) {
       'billing',
       'support',
       'www',
+      'co',
+      'com',
+      'org',
+      'net',
+      'gov',
+      'edu',
     ])
     let domainLabel = ''
     if (parts.length >= 2) {
@@ -4137,6 +4144,24 @@ function formatCanonicalAttachmentName(
   }
 
   return datePrefix + ' - ' + org + ' - ' + (desc || cleanStem) + cleanExt
+}
+
+/**
+ * Formats a message date as yyyy-MM-dd using the same timezone policy as
+ * canonical attachment filenames so metadata and filenames agree.
+ */
+function formatMessageDocDate_(dateObj, services) {
+  const utils = services && services.Utilities
+  if (utils && typeof utils.formatDate === 'function') {
+    const session = services && services.Session
+    const tz =
+      session && typeof session.getScriptTimeZone === 'function'
+        ? session.getScriptTimeZone()
+        : 'America/Chicago'
+    const formatted = String(utils.formatDate(dateObj, tz, 'yyyy-MM-dd') || '')
+    if (/^\d{4}-\d{2}-\d{2}$/.test(formatted)) return formatted
+  }
+  return dateObj.toISOString().slice(0, 10)
 }
 
 function computeMessageAttachmentName_(
@@ -5418,7 +5443,7 @@ function persistCanonicalAttachmentsToDrive(
           typeof msg.getDate === 'function' ? msg.getDate() : null
         const docDate =
           msgDateObj instanceof Date && !Number.isNaN(msgDateObj.getTime())
-            ? msgDateObj.toISOString().slice(0, 10)
+            ? formatMessageDocDate_(msgDateObj, services)
             : ''
         const tagBlock = formatAiDescriptionBlock_({
           indexedAt: tagDate,
@@ -5842,7 +5867,7 @@ function auditAndBackfillCanonicalAttachments(options, config, services) {
         msg && typeof msg.getDate === 'function' ? msg.getDate() : null
       const docDate =
         msgDateObj instanceof Date && !Number.isNaN(msgDateObj.getTime())
-          ? msgDateObj.toISOString().slice(0, 10)
+          ? formatMessageDocDate_(msgDateObj, services)
           : ''
       const tagBlock = formatAiDescriptionBlock_({
         indexedAt: tagDate,
