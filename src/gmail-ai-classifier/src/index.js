@@ -5,6 +5,10 @@
  */
 
 const { getFileHash: gasGetFileHash } = require('../../gas-utils')
+const {
+  sanitizeDriveSegment,
+  setDriveApiPropertiesSafe_,
+} = require('../../shared-drive-utils.js')
 const { getAiClassifierConfig, getClassifierConfig } = require('../config.gs')
 
 /**
@@ -3827,35 +3831,6 @@ function resolveTaxonomySubfolderName(canonicalDomain, subLabel, options) {
 }
 
 /**
- * Strips OneDrive/Windows/HBS3-reserved characters (`/\:*?"<>|$…` and control chars),
- * collapses whitespace, and removes trailing dots/spaces so filenames sync cleanly across
- * Google Drive, QNAP HBS3, and OneDrive without `convert_reserved_character`.
- *
- * @param {string} rawText - Unsanitized filename stem or segment
- * @param {number} [maxLen=90] - Optional max character length (<= 0 disables truncation)
- * @returns {string} Sanitized OneDrive-safe segment
- */
-function sanitizeDriveSegment(rawText, maxLen) {
-  if (rawText === null || rawText === undefined) return ''
-  let cleaned = String(rawText)
-    .replace(/[\u0000-\u001f\u007f]/g, '')
-    .replace(/[/\\:*?"<>|$…]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .replace(/^[.\s-]+|[.\s-]+$/g, '')
-
-  const limit = maxLen === undefined ? 90 : maxLen
-  if (limit > 0 && cleaned.length > limit) {
-    const sliced = cleaned.slice(0, limit).trim()
-    const lastSpace = sliced.lastIndexOf(' ')
-    cleaned = (lastSpace > limit * 0.5 ? sliced.slice(0, lastSpace) : sliced)
-      .trim()
-      .replace(/[.\s-]+$/g, '')
-  }
-  return cleaned
-}
-
-/**
  * Extracts a concise organization or sender name from an RFC-5322 `From` header.
  *
  * @param {string} fromHeader - Email From header (e.g. `"Acme Insurance <noreply@acme.com>"`)
@@ -4036,16 +4011,6 @@ function computeMessageAttachmentName_(
   )
 }
 
-function truncateUtf8ByBytes_(str, maxBytes) {
-  let s = String(str || '')
-  const byteLen = (v) =>
-    encodeURIComponent(v).replace(/%[A-F\d]{2}/gi, 'U').length
-  while (s.length > 0 && byteLen(s) > maxBytes) {
-    s = s.slice(0, -1)
-  }
-  return s
-}
-
 /**
  * Formats an `AI_INDEXED:v2` native Drive description block while preserving
  * `[AI_INDEXED]`, `Domain:`, `Sub-label:`, and `Thread-ID:` lines for v1 readers.
@@ -4067,56 +4032,6 @@ function formatAiDescriptionBlock_(meta) {
   if (m.subject) lines.push('Email-Subject: ' + m.subject)
   if (m.originalName) lines.push('Original-Filename: ' + m.originalName)
   return lines.join('\n')
-}
-
-/**
- * Best-effort persistence of structured Drive `properties` via Advanced Drive Service (`Drive.Files.update`).
- * Enforces Drive's 120-byte UTF-8 per-pair limit and never blocks attachment persistence on error.
- *
- * @param {string} fileId - Drive file ID
- * @param {Object} props - Key/value property map
- * @param {Object} [services] - Optional `{ Drive }` service injection
- * @returns {boolean} True when `Drive.Files.update` succeeded
- */
-function setDriveApiPropertiesSafe_(fileId, props, services) {
-  const driveApi =
-    (services && services.Drive) ||
-    (typeof Drive !== 'undefined' ? Drive : null)
-  if (
-    !fileId ||
-    !props ||
-    !driveApi ||
-    !driveApi.Files ||
-    typeof driveApi.Files.update !== 'function'
-  ) {
-    return false
-  }
-  const cleanProps = {}
-  const keys = Object.keys(props).slice(0, 30)
-  for (let i = 0; i < keys.length; i++) {
-    const k = truncateUtf8ByBytes_(String(keys[i]).trim(), 40)
-    if (!k) continue
-    const kBytes = encodeURIComponent(k).replace(/%[A-F\d]{2}/gi, 'U').length
-    const maxValBytes = Math.max(0, 120 - kBytes)
-    const v = truncateUtf8ByBytes_(
-      String(props[keys[i]] || '').trim(),
-      maxValBytes
-    )
-    if (v) cleanProps[k] = v
-  }
-  if (Object.keys(cleanProps).length === 0) return false
-  try {
-    driveApi.Files.update({ properties: cleanProps }, fileId)
-    return true
-  } catch (err) {
-    console.warn(
-      '[setDriveApiPropertiesSafe_] Could not set Drive properties on ' +
-        fileId +
-        ': ' +
-        err.message
-    )
-    return false
-  }
 }
 
 /**
