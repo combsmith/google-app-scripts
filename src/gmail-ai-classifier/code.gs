@@ -4458,7 +4458,10 @@ function resolveRepairSublabelState_(
   const exclusiveCleared =
     !sharedWithOthers && callerHasSublabelProp && !currentDriveProps.ai_sublabel
   const descCleared =
-    /^\s*sub-label:\s*$/im.test(liveDesc || '') && !parsed.subLabel
+    !parsed.subLabel &&
+    String(liveDesc || '')
+      .split('\n')
+      .some((line) => line.trim().toLowerCase() === 'sub-label:')
   if (exclusiveCleared) {
     return {
       targetSublabel: '',
