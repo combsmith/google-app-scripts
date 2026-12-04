@@ -7,47 +7,138 @@
 var DRIVE_AI_INGESTER_VERSION = 'v2.0.0-drive-continuous'
 
 var DRIVE_INGESTER_PENDING_KEY_ = 'DRIVE_INGESTER_PENDING_TAGGING'
+var DRIVE_INGESTER_PENDING_SHARD_LIMIT_BYTES_ = 8000
+var DRIVE_INGESTER_MAX_PENDING_SHARDS_ = 25
+var DRIVE_INGESTER_MAX_LOOKUP_FAILURES_ = 3
+
+function pendingShardKey_(idx) {
+  return idx === 0
+    ? DRIVE_INGESTER_PENDING_KEY_
+    : DRIVE_INGESTER_PENDING_KEY_ + '_' + idx
+}
+
+function compactPendingEntry_(originalName, metadata, lookupFailures) {
+  const src = metadata && typeof metadata === 'object' ? metadata : {}
+  const entry = {
+    originalName: String(originalName || ''),
+    metadata: {
+      canonicalDomain: src.canonicalDomain || '',
+      subLabel: src.subLabel || '',
+      title: src.title || '',
+      docDate: src.docDate || '',
+      docKind: src.docKind || '',
+      organization: Array.isArray(src.organization) ? src.organization : [],
+      people: Array.isArray(src.people) ? src.people : [],
+      tags: Array.isArray(src.tags) ? src.tags : [],
+    },
+  }
+  const failCount = Number(lookupFailures) || 0
+  if (failCount > 0) {
+    entry.lookupFailures = failCount
+  }
+  return entry
+}
 
 function readPendingTaggingMap_(props) {
   if (!props || typeof props.getProperty !== 'function') return {}
-  try {
-    const raw = props.getProperty(DRIVE_INGESTER_PENDING_KEY_)
-    if (!raw) return {}
-    const parsed = JSON.parse(raw)
-    return parsed && typeof parsed === 'object' ? parsed : {}
-  } catch (e) {
-    return {}
+  const combined = {}
+  for (let idx = 0; idx < DRIVE_INGESTER_MAX_PENDING_SHARDS_; idx++) {
+    try {
+      const raw = props.getProperty(pendingShardKey_(idx))
+      if (!raw) break
+      const parsed = JSON.parse(raw)
+      if (parsed && typeof parsed === 'object') {
+        Object.assign(combined, parsed)
+      }
+    } catch {
+      continue
+    }
   }
+  return combined
+}
+
+function buildPendingShards_(map) {
+  const keys = Object.keys(map || {})
+  if (keys.length === 0) return []
+  const shards = []
+  let current = {}
+  for (let i = 0; i < keys.length; i++) {
+    const id = keys[i]
+    const entry = map[id]
+    const testBatch = Object.assign({}, current)
+    testBatch[id] = entry
+    if (
+      utf8ByteLength(JSON.stringify(testBatch)) <=
+      DRIVE_INGESTER_PENDING_SHARD_LIMIT_BYTES_
+    ) {
+      current = testBatch
+      continue
+    }
+    if (Object.keys(current).length > 0) {
+      shards.push(current)
+      current = {}
+    }
+    const singleShard = {}
+    singleShard[id] = entry
+    if (
+      utf8ByteLength(JSON.stringify(singleShard)) >
+      DRIVE_INGESTER_PENDING_SHARD_LIMIT_BYTES_
+    ) {
+      return null
+    }
+    current = singleShard
+  }
+  if (Object.keys(current).length > 0) {
+    shards.push(current)
+  }
+  return shards.length <= DRIVE_INGESTER_MAX_PENDING_SHARDS_ ? shards : null
 }
 
 function writePendingTaggingMap_(props, map) {
-  if (!props) return
+  if (!props || typeof props.setProperty !== 'function') return false
+  const shards = buildPendingShards_(map)
+  if (!shards) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Pending tagging queue exceeds bounded ScriptProperties capacity.'
+    )
+    return false
+  }
   try {
-    const keys = Object.keys(map || {})
-    if (keys.length === 0) {
-      if (typeof props.deleteProperty === 'function') {
-        props.deleteProperty(DRIVE_INGESTER_PENDING_KEY_)
-      }
-    } else if (typeof props.setProperty === 'function') {
-      props.setProperty(DRIVE_INGESTER_PENDING_KEY_, JSON.stringify(map))
+    for (let s = shards.length - 1; s >= 0; s--) {
+      props.setProperty(pendingShardKey_(s), JSON.stringify(shards[s]))
     }
+    if (typeof props.deleteProperty === 'function') {
+      for (let t = shards.length; t < DRIVE_INGESTER_MAX_PENDING_SHARDS_; t++) {
+        const staleKey = pendingShardKey_(t)
+        const existing =
+          typeof props.getProperty === 'function'
+            ? props.getProperty(staleKey)
+            : null
+        if (!existing) {
+          if (t === 0) props.deleteProperty(staleKey)
+          break
+        }
+        props.deleteProperty(staleKey)
+      }
+    }
+    return true
   } catch (e) {
     console.warn(
       '[processDriveFilesWithAiIngester] Could not persist pending tagging state: ' +
         e.message
     )
+    return false
   }
 }
 
 function recordPendingTagging_(props, fileId, originalName, metadata) {
-  if (!props || !fileId) return
+  if (!props || !fileId || typeof props.setProperty !== 'function') {
+    return false
+  }
   const map = readPendingTaggingMap_(props)
   const existingOrig = map[fileId] && map[fileId].originalName
-  map[fileId] = {
-    originalName: existingOrig || originalName || '',
-    metadata: metadata,
-  }
-  writePendingTaggingMap_(props, map)
+  map[fileId] = compactPendingEntry_(existingOrig || originalName, metadata)
+  return writePendingTaggingMap_(props, map)
 }
 
 function clearPendingTagging_(props, fileId) {
@@ -68,14 +159,29 @@ function completeFileFilingAndTagging_(
 ) {
   const fileId = typeof file.getId === 'function' ? file.getId() : ''
   const pendingMap = readPendingTaggingMap_(props)
+  const alreadyPending = Boolean(
+    fileId && Object.prototype.hasOwnProperty.call(pendingMap, fileId)
+  )
   const savedOriginalName =
-    (fileId && pendingMap[fileId] && pendingMap[fileId].originalName) ||
+    (alreadyPending && pendingMap[fileId].originalName) ||
     originalNameBeforeMove ||
     file.getName()
 
-  recordPendingTagging_(props, fileId, savedOriginalName, metadata)
+  if (
+    !alreadyPending &&
+    !recordPendingTagging_(props, fileId, savedOriginalName, metadata)
+  ) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Skipping filing because pending retry state could not be persisted: ' +
+        savedOriginalName
+    )
+    return false
+  }
 
-  const filingResult = autoFileInboxItem(file, metadata, config, services)
+  const filingMeta = savedOriginalName
+    ? Object.assign({}, metadata, { originalName: savedOriginalName })
+    : metadata
+  const filingResult = autoFileInboxItem(file, filingMeta, config, services)
   if (filingResult && filingResult.reason === 'collision-cap-exhausted') {
     console.warn(
       '[processDriveFilesWithAiIngester] Collision cap exhausted during filing; skipping tagging for retry: ' +
@@ -127,8 +233,43 @@ function processPendingTagging_(props, config, services, maxFiles) {
       clearPendingTagging_(props, fileId)
       continue
     }
+    let file = null
     try {
-      const file = driveApp.getFileById(fileId)
+      file = driveApp.getFileById(fileId)
+    } catch (lookupErr) {
+      const nextFailures = (Number(entry.lookupFailures) || 0) + 1
+      if (nextFailures >= DRIVE_INGESTER_MAX_LOOKUP_FAILURES_) {
+        console.error(
+          '[processDriveFilesWithAiIngester] Retiring pending tagging entry "' +
+            fileId +
+            '" after ' +
+            nextFailures +
+            ' failed getFileById lookups: ' +
+            lookupErr.message
+        )
+        clearPendingTagging_(props, fileId)
+      } else {
+        const latestMap = readPendingTaggingMap_(props)
+        latestMap[fileId] = compactPendingEntry_(
+          entry.originalName,
+          entry.metadata,
+          nextFailures
+        )
+        writePendingTaggingMap_(props, latestMap)
+        console.warn(
+          '[processDriveFilesWithAiIngester] Pending getFileById lookup failed (' +
+            nextFailures +
+            '/' +
+            DRIVE_INGESTER_MAX_LOOKUP_FAILURES_ +
+            ') for "' +
+            fileId +
+            '": ' +
+            lookupErr.message
+        )
+      }
+      continue
+    }
+    try {
       if (!file || (typeof file.isTrashed === 'function' && file.isTrashed())) {
         clearPendingTagging_(props, fileId)
         continue
@@ -568,8 +709,10 @@ function sanitizeDriveSegment(rawText, maxLen) {
   if (limit > 0 && cps.length > limit) {
     const sliced = cps.slice(0, limit).join('').trim()
     const lastSpace = sliced.lastIndexOf(' ')
+    const prefixCodePoints =
+      lastSpace > 0 ? Array.from(sliced.slice(0, lastSpace)).length : 0
     cleaned = trimEdgePunctuation(
-      lastSpace > limit * 0.5 ? sliced.slice(0, lastSpace) : sliced
+      prefixCodePoints > limit * 0.5 ? sliced.slice(0, lastSpace) : sliced
     )
   }
   return cleaned
@@ -798,7 +941,6 @@ function hasExcludedAncestor_(file, excludedSet, rootId) {
       if (!parent) continue
       const pid =
         typeof parent.getId === 'function' ? String(parent.getId() || '') : ''
-      if (pid && rootId && pid === rootId) continue
       if (pid) {
         if (visitedIds.has(pid)) continue
         visitedIds.add(pid)
@@ -813,8 +955,14 @@ function hasExcludedAncestor_(file, excludedSet, rootId) {
   enqueueParents(file)
   while (queue.length > 0) {
     const folder = queue.shift()
+    const folderId =
+      typeof folder.getId === 'function' ? String(folder.getId() || '') : ''
     const name = typeof folder.getName === 'function' ? folder.getName() : ''
-    if (name && excludedSet.has(String(name).trim().toLowerCase())) {
+    if (
+      (!rootId || folderId !== rootId) &&
+      name &&
+      excludedSet.has(String(name).trim().toLowerCase())
+    ) {
       return true
     }
     enqueueParents(folder)
@@ -1327,8 +1475,9 @@ function autoFileInboxItem(file, metadata, config, services) {
   const domainFolder = getOrCreateFolder_(root, targetDomain)
   const destFolder = getOrCreateFolder_(domainFolder, targetSubfolder)
 
+  const baseInputName = (metadata && metadata.originalName) || file.getName()
   const desiredName = formatInboxCanonicalFilename(
-    file.getName(),
+    baseInputName,
     typeof file.getMimeType === 'function' ? file.getMimeType() : '',
     metadata,
     typeof file.getLastUpdated === 'function' ? file.getLastUpdated() : null,
@@ -1433,7 +1582,20 @@ function getNotePathForDomain(domain, _subLabel, dateStr, shardingMode) {
 }
 
 function escapeDetailsTag_(text) {
-  return String(text || '').replace(/<\/details>/gi, '&lt;/details&gt;')
+  return String(text || '').replace(
+    /<\/details[\t\n\f\r ]*>/gi,
+    '&lt;/details&gt;'
+  )
+}
+
+function formatInlineCodeSpan_(raw) {
+  const safe = escapeDetailsTag_(raw).replace(/\r?\n/g, ' ')
+  let fence = '`'
+  while (safe.indexOf(fence) !== -1) {
+    fence += '`'
+  }
+  const pad = safe.startsWith('`') || safe.endsWith('`') ? ' ' : ''
+  return fence + pad + safe + pad + fence
 }
 
 /**
@@ -1475,9 +1637,9 @@ function formatDriveIngestionEntry(
   const tags = Array.isArray(tagsList) ? tagsList : []
   if (tags.length > 0) {
     entry +=
-      '- **Tags**: `' +
-      tags.map((t) => escapeDetailsTag_(t)).join('`, `') +
-      '`\n'
+      '- **Tags**: ' +
+      tags.map((t) => formatInlineCodeSpan_(t)).join(', ') +
+      '\n'
   }
   if (summaryText) {
     entry +=
@@ -1513,5 +1675,8 @@ if (typeof module !== 'undefined' && module.exports) {
     parseRetryDelayMs: parseRetryDelayMs,
     getNotePathForDomain: getNotePathForDomain,
     formatDriveIngestionEntry: formatDriveIngestionEntry,
+    readPendingTaggingMap_: readPendingTaggingMap_,
+    writePendingTaggingMap_: writePendingTaggingMap_,
+    completeFileFilingAndTagging_: completeFileFilingAndTagging_,
   }
 }

@@ -1559,4 +1559,349 @@ describe('v2 ingester helpers: sanitization, Drive properties, inline binary, fo
     expect(driveUpdates[0].body.properties.ai_orig_name).toBe('raw_alert.txt')
     expect(propStore.DRIVE_INGESTER_PENDING_TAGGING).toBeUndefined()
   })
+
+  test('shards pending tagging queue under 9 KB ScriptProperties quota and aborts filing if persistence fails', () => {
+    const {
+      readPendingTaggingMap_,
+      writePendingTaggingMap_,
+      completeFileFilingAndTagging_,
+    } = require('../code.gs')
+
+    const makeQuotaProps = (maxBytes) => {
+      const store = {}
+      return {
+        store,
+        getProperty: jest.fn((k) =>
+          Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null
+        ),
+        setProperty: jest.fn((k, v) => {
+          const str = String(v)
+          if (Buffer.byteLength(str, 'utf8') > maxBytes) {
+            throw new Error('Argument too large: value')
+          }
+          store[k] = str
+        }),
+        deleteProperty: jest.fn((k) => {
+          delete store[k]
+        }),
+      }
+    }
+
+    // 1. Seed 18 ordinary entries (~600B each => ~11 KB total) -> spans shards 0 and 1 under 9,216B limit
+    const quotaProps = makeQuotaProps(9216)
+    const manyEntries = {}
+    for (let i = 0; i < 18; i++) {
+      const id = 'file-' + String(i).padStart(2, '0')
+      manyEntries[id] = {
+        originalName: 'raw_statement_' + i + '.pdf',
+        metadata: {
+          canonicalDomain: '05_Tech_Infrastructure',
+          subLabel: 'Tech/Alerts',
+          title: 'Very Detailed Infrastructure Monitoring Report Entry ' + i,
+          docDate: '2026-10-15',
+          docKind: 'record',
+          organization: ['AlertVendorCorp-' + i],
+          people: ['Person Name ' + i],
+          tags: [
+            'infrastructure-monitoring-' + i,
+            'infrastructure',
+            'monitoring',
+            'system-backup-log-' + i,
+            'system',
+            'backup',
+            'log',
+          ],
+          summary: 'S'.repeat(600),
+        },
+      }
+    }
+    expect(writePendingTaggingMap_(quotaProps, manyEntries)).toBe(true)
+    expect(quotaProps.store.DRIVE_INGESTER_PENDING_TAGGING).toBeDefined()
+    expect(quotaProps.store.DRIVE_INGESTER_PENDING_TAGGING_1).toBeDefined()
+    for (const val of Object.values(quotaProps.store)) {
+      expect(Buffer.byteLength(val, 'utf8')).toBeLessThanOrEqual(8000)
+    }
+
+    // Compact read back preserves all 18 entries without overflowing
+    const loaded = readPendingTaggingMap_(quotaProps)
+    expect(Object.keys(loaded)).toHaveLength(18)
+
+    // Corrupt shard 0 still skips safely and reads shard 1
+    const corruptProps = makeQuotaProps(9216)
+    corruptProps.store.DRIVE_INGESTER_PENDING_TAGGING = '{bad json'
+    corruptProps.store.DRIVE_INGESTER_PENDING_TAGGING_1 =
+      quotaProps.store.DRIVE_INGESTER_PENDING_TAGGING_1
+    expect(
+      Object.keys(readPendingTaggingMap_(corruptProps)).length
+    ).toBeGreaterThan(0)
+
+    // Shrinking back to 1 entry deletes trailing stale shard 1
+    expect(
+      writePendingTaggingMap_(quotaProps, {
+        'file-00': manyEntries['file-00'],
+      })
+    ).toBe(true)
+    expect(quotaProps.store.DRIVE_INGESTER_PENDING_TAGGING).toBeDefined()
+    expect(quotaProps.store.DRIVE_INGESTER_PENDING_TAGGING_1).toBeUndefined()
+
+    // Clearing map deletes shard 0 cleanly
+    expect(writePendingTaggingMap_(quotaProps, {})).toBe(true)
+    expect(quotaProps.store.DRIVE_INGESTER_PENDING_TAGGING).toBeUndefined()
+    expect(writePendingTaggingMap_(null, {})).toBe(false)
+
+    // 2. Single oversized entry > 8000B returns false and never calls setProperty
+    const tinyEntryFail = writePendingTaggingMap_(quotaProps, {
+      oversize: { originalName: 'x', metadata: { title: 'x'.repeat(8500) } },
+    })
+    expect(tinyEntryFail).toBe(false)
+
+    // 3. > 25 shards returns false without overflowing ScriptProperties
+    const tooMany = {}
+    for (let j = 0; j < 26; j++) {
+      tooMany['big-' + j] = {
+        originalName: 'f.pdf',
+        metadata: { title: 't'.repeat(5000) },
+      }
+    }
+    expect(writePendingTaggingMap_(quotaProps, tooMany)).toBe(false)
+
+    // 4. completeFileFilingAndTagging_ aborts move/rename if ScriptProperties persistence throws
+    const throwingProps = {
+      getProperty: () => null,
+      setProperty: () => {
+        throw new Error('Properties quota exceeded')
+      },
+      deleteProperty: jest.fn(),
+    }
+    const setNameSpy = jest.fn()
+    const moveToSpy = jest.fn()
+    const inboxFile = {
+      getId: () => 'inbox-abort-1',
+      getName: () => 'scan0001.pdf',
+      getMimeType: () => 'application/pdf',
+      getLastUpdated: () => new Date('2026-10-15T12:00:00Z'),
+      getParents: () => mkIter([{ getName: () => '00_Inbox' }]),
+      setName: setNameSpy,
+      moveTo: moveToSpy,
+      getDescription: () => '',
+      setDescription: jest.fn(),
+    }
+    const ok = completeFileFilingAndTagging_(
+      inboxFile,
+      {
+        canonicalDomain: '05_Tech_Infrastructure',
+        subLabel: 'Tech/Alerts',
+        title: 'Alert',
+        docDate: '2026-10-15',
+        organization: ['Acme'],
+        tags: ['alert'],
+        summary: 'Very verbose AI summary '.repeat(40),
+      },
+      'scan0001.pdf',
+      { canonicalDomains: ['05_Tech_Infrastructure'] },
+      {},
+      throwingProps
+    )
+    expect(ok).toBe(false)
+    expect(setNameSpy).not.toHaveBeenCalled()
+    expect(moveToSpy).not.toHaveBeenCalled()
+    expect(inboxFile.setDescription).not.toHaveBeenCalled()
+  })
+
+  test('covers retry originalName preservation, 3-strike getFileById retirement, above-root exclusions, whitespace details escaping, and backtick tags', () => {
+    const {
+      processDriveFilesWithAiIngester,
+      readPendingTaggingMap_,
+      writePendingTaggingMap_,
+    } = require('../code.gs')
+    const mkIter = (list) => {
+      let i = 0
+      return { hasNext: () => i < list.length, next: () => list[i++] }
+    }
+
+    // 1. Excluded ancestor above configured driveRootFolderId still excludes
+    const backupParent = {
+      getId: () => 'backup-parent',
+      getName: () => 'Device_Backups',
+      getParents: () => mkIter([]),
+    }
+    const houseRootInsideBackup = {
+      getId: () => 'house-root',
+      getName: () => 'HouseDocs',
+      getParents: () => mkIter([backupParent]),
+    }
+    expect(
+      isExcludedDriveFile(
+        { getParents: () => mkIter([houseRootInsideBackup]) },
+        { driveRootFolderId: 'house-root' }
+      )
+    ).toBe(true)
+
+    // 2. Whitespace </details > escaping and backtick code spans in tags
+    const mdBacktick = formatDriveIngestionEntry(
+      '2026-10-15',
+      'Title </details   >',
+      'https://drive.example/f1',
+      'Body </details\t>',
+      ['foo`bar', '`edge`', 'plain'],
+      ['Bob </details >'],
+      null
+    )
+    expect(mdBacktick).toContain('Title &lt;/details&gt;')
+    expect(mdBacktick).toContain('Body &lt;/details&gt;')
+    expect(mdBacktick).toContain('Bob &lt;/details&gt;')
+    expect(mdBacktick).toContain('``foo`bar``')
+    expect(mdBacktick).toContain('`` `edge` ``')
+    expect(mdBacktick).toContain('`plain`')
+
+    // 3. Partial retry preserves originalName (does not double date/org prefix when title omitted)
+    // and retires missing getFileById after 3 consecutive lookup failures
+    const propStore = {}
+    global.PropertiesService = {
+      getScriptProperties: () => ({
+        getProperty: (k) =>
+          Object.prototype.hasOwnProperty.call(propStore, k)
+            ? propStore[k]
+            : null,
+        setProperty: (k, v) => {
+          propStore[k] = String(v)
+        },
+        deleteProperty: (k) => {
+          delete propStore[k]
+        },
+      }),
+    }
+    const inboxDir = { getId: () => 'inb-1', getName: () => '00_Inbox' }
+    const billsDir = {
+      getId: () => 'bills-1',
+      getName: () => 'Bills',
+      getFilesByName: () => mkIter([]),
+      getParents: () => mkIter([]),
+    }
+    const houseDir = {
+      getId: () => 'house-1',
+      getName: () => '01_Household',
+      getFoldersByName: () => mkIter([billsDir]),
+      createFolder: () => billsDir,
+      getParents: () => mkIter([]),
+    }
+    const rootDir = {
+      getFoldersByName: (n) =>
+        mkIter(
+          n === '00_Inbox' ? [inboxDir] : n === '01_Household' ? [houseDir] : []
+        ),
+      createFolder: () => houseDir,
+    }
+    let partialParent = inboxDir
+    let partialName = 'scan.pdf'
+    let failDesc = true
+    let savedPartialDesc = ''
+    const partialFile = {
+      getId: () => 'partial-1',
+      getName: () => partialName,
+      setName: (n) => {
+        partialName = n
+      },
+      moveTo: (d) => {
+        partialParent = d
+      },
+      getParents: () => mkIter([partialParent]),
+      getMimeType: () => 'text/plain',
+      getBlob: () => ({ getDataAsString: () => 'utility bill' }),
+      getLastUpdated: () => new Date('2026-10-15T12:00:00Z'),
+      getUrl: () => 'https://drive.google.com/file/d/partial-1',
+      isTrashed: () => false,
+      getDescription: () => savedPartialDesc,
+      setDescription: jest.fn((d) => {
+        if (failDesc) {
+          failDesc = false
+          throw new Error('desc write err')
+        }
+        savedPartialDesc = d
+      }),
+    }
+    global.getDriveIngesterConfig = () => ({
+      geminiApiKey: 'test-key',
+      githubToken: '',
+      canonicalDomains: ['01_Household'],
+      inboxFolderName: '00_Inbox',
+    })
+    global.LockService = {
+      getScriptLock: () => ({ tryLock: () => true, releaseLock: jest.fn() }),
+    }
+    global.MimeType = { GOOGLE_DOCS: 'gdoc', PLAIN_TEXT: 'text/plain' }
+    global.Utilities = {
+      sleep: jest.fn(),
+      formatDate: jest.fn(() => '2026-10-15'),
+    }
+    global.UrlFetchApp = {
+      fetch: () =>
+        makeResponse(
+          200,
+          geminiBody(
+            JSON.stringify({
+              canonicalDomain: '01_Household',
+              subLabel: 'Household/Bills',
+              docDate: '2026-10-15',
+              organization: ['Acme'],
+              tags: ['bills'],
+              people: [],
+              summary: 'Bill',
+            })
+          )
+        ),
+    }
+    global.Drive = { Files: { update: jest.fn() } }
+    let firstScan = true
+    global.DriveApp = {
+      getRootFolder: () => rootDir,
+      getFileById: (id) => {
+        if (id === 'partial-1') return partialFile
+        throw new Error('File not found: ' + id)
+      },
+      searchFiles: () => {
+        if (firstScan) {
+          firstScan = false
+          return mkIter([partialFile])
+        }
+        return mkIter([])
+      },
+    }
+
+    // Simulate previous partial move where setName already succeeded before failure
+    const scriptProps = global.PropertiesService.getScriptProperties()
+    writePendingTaggingMap_(scriptProps, {
+      'partial-1': {
+        originalName: 'scan.pdf',
+        metadata: {
+          canonicalDomain: '01_Household',
+          subLabel: 'Household/Bills',
+          docDate: '2026-10-15',
+          organization: ['Acme'],
+          tags: ['bills'],
+        },
+      },
+      'gone-1': {
+        originalName: 'deleted.pdf',
+        metadata: { canonicalDomain: '01_Household', title: 'Deleted' },
+      },
+    })
+    // Simulate partial run already renamed file to canonical name while still in inbox
+    partialName = '2026-10-15 - Acme - scan.pdf'
+    failDesc = false
+    // 1st run: completes partial-1 without doubling filename; gone-1 lookup failure 1/3
+    processDriveFilesWithAiIngester()
+    expect(partialParent).toBe(billsDir)
+    expect(partialName).toBe('2026-10-15 - Acme - scan.pdf')
+    expect(savedPartialDesc).toContain('[AI_INDEXED:v2]')
+    expect(readPendingTaggingMap_(scriptProps)['gone-1'].lookupFailures).toBe(1)
+
+    // 2nd run: gone-1 lookup failure 2/3
+    processDriveFilesWithAiIngester()
+    expect(readPendingTaggingMap_(scriptProps)['gone-1'].lookupFailures).toBe(2)
+
+    // 3rd run: gone-1 hits max 3 failures and is retired
+    processDriveFilesWithAiIngester()
+    expect(readPendingTaggingMap_(scriptProps)['gone-1']).toBeUndefined()
+  })
 })

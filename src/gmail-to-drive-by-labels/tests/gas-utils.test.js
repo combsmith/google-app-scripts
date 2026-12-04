@@ -217,4 +217,19 @@ describe('Unicode-safe Drive segment & property helpers', () => {
     }
     expect(nextVersionedDriveFilename(busyFolder, 'dup.pdf', 3)).toBeNull()
   })
+
+  test('sanitizeDriveSegment counts code points rather than UTF-16 length at word boundary', () => {
+    const tenEmoji = '\u{1F600}'.repeat(10)
+    const thirtyLetters = 'a'.repeat(30)
+    // 10 emoji before space is <= 18 (36 * 0.5), even though UTF-16 offset is 20 -> do not crop down to 10 emoji
+    expect(sanitizeDriveSegment(tenEmoji + ' ' + thirtyLetters, 36)).toBe(
+      tenEmoji + ' ' + 'a'.repeat(25)
+    )
+
+    const twentyEmoji = '\u{1F600}'.repeat(20)
+    // 20 emoji before space is > 18 -> crop cleanly at word boundary
+    expect(sanitizeDriveSegment(twentyEmoji + ' ' + 'b'.repeat(20), 36)).toBe(
+      twentyEmoji
+    )
+  })
 })

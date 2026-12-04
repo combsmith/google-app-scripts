@@ -140,8 +140,10 @@ function sanitizeDriveSegment(rawText, maxLen) {
   if (limit > 0 && cps.length > limit) {
     const sliced = cps.slice(0, limit).join('').trim()
     const lastSpace = sliced.lastIndexOf(' ')
+    const prefixCodePoints =
+      lastSpace > 0 ? Array.from(sliced.slice(0, lastSpace)).length : 0
     cleaned = trimEdgePunctuation(
-      lastSpace > limit * 0.5 ? sliced.slice(0, lastSpace) : sliced
+      prefixCodePoints > limit * 0.5 ? sliced.slice(0, lastSpace) : sliced
     )
   }
   return cleaned

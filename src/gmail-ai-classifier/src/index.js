@@ -4059,6 +4059,138 @@ function setDriveApiPropertiesSafe_(fileId, props, services) {
   return gasSetDriveApiPropertiesSafe(fileId, props, services)
 }
 
+function parseStoredAiDescription_(desc) {
+  const out = {
+    domain: '',
+    subLabel: '',
+    org: '',
+    docDate: '',
+    threadId: '',
+    originalName: '',
+  }
+  if (!desc) return out
+  const lines = String(desc).split(/\r?\n/)
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim()
+    const lower = trimmed.toLowerCase()
+    if (!out.domain && lower.startsWith('domain:')) {
+      out.domain = trimmed.slice('domain:'.length).trim()
+    } else if (!out.subLabel && lower.startsWith('sub-label:')) {
+      out.subLabel = trimmed.slice('sub-label:'.length).trim()
+    } else if (!out.org && lower.startsWith('org:')) {
+      out.org = trimmed.slice('org:'.length).trim()
+    } else if (!out.docDate && lower.startsWith('doc-date:')) {
+      out.docDate = trimmed.slice('doc-date:'.length).trim()
+    } else if (!out.threadId && lower.startsWith('thread-id:')) {
+      out.threadId = trimmed.slice('thread-id:'.length).trim()
+    } else if (!out.originalName && lower.startsWith('original-filename:')) {
+      out.originalName = trimmed.slice('original-filename:'.length).trim()
+    }
+  }
+  return out
+}
+
+function repairIndexedFileProperties_(
+  file,
+  desc,
+  currentDriveProps,
+  currentThreadId,
+  services
+) {
+  const foundId = file && typeof file.getId === 'function' ? file.getId() : ''
+  const driveApi =
+    (services && services.Drive) ||
+    (typeof Drive !== 'undefined' ? Drive : null)
+  if (
+    !foundId ||
+    !driveApi ||
+    !driveApi.Files ||
+    typeof driveApi.Files.get !== 'function'
+  ) {
+    return 'unchanged'
+  }
+  let fileMeta = null
+  let readErr = null
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      fileMeta = driveApi.Files.get(foundId, { fields: 'properties' })
+      readErr = null
+      break
+    } catch (err) {
+      readErr = err
+    }
+  }
+  if (readErr) {
+    console.warn(
+      '[repairIndexedFileProperties_] Could not read properties for ' +
+        foundId +
+        ': ' +
+        readErr.message
+    )
+    return 'error'
+  }
+
+  const existing = (fileMeta && fileMeta.properties) || {}
+  const parsed = parseStoredAiDescription_(desc)
+  const sharedWithOthers = isDriveFileSharedWithOtherThreads_(
+    file,
+    currentThreadId
+  )
+  const targetDomain =
+    (!sharedWithOthers && currentDriveProps.ai_domain) ||
+    parsed.domain ||
+    existing.ai_domain ||
+    currentDriveProps.ai_domain ||
+    ''
+  const targetSublabel =
+    (!sharedWithOthers && currentDriveProps.ai_sublabel) ||
+    parsed.subLabel ||
+    existing.ai_sublabel ||
+    currentDriveProps.ai_sublabel ||
+    ''
+  const samePrimaryThread =
+    !parsed.threadId || parsed.threadId === currentThreadId
+  const targetThreadId =
+    existing.ai_thread_id ||
+    parsed.threadId ||
+    currentDriveProps.ai_thread_id ||
+    ''
+  const targetDocDate =
+    existing.ai_doc_date ||
+    parsed.docDate ||
+    (samePrimaryThread ? currentDriveProps.ai_doc_date : '') ||
+    ''
+  const targetOrg =
+    existing.ai_org ||
+    parsed.org ||
+    (samePrimaryThread ? currentDriveProps.ai_org : '') ||
+    ''
+
+  const needsUpdate =
+    existing.ai_indexed !== 'v2' ||
+    (targetDomain && existing.ai_domain !== targetDomain) ||
+    (targetSublabel && existing.ai_sublabel !== targetSublabel)
+  if (!needsUpdate) {
+    return 'unchanged'
+  }
+
+  const nextProps = {
+    ai_indexed: 'v2',
+    ai_domain: targetDomain,
+    ai_sublabel: targetSublabel,
+    ai_org: targetOrg,
+    ai_doc_date: targetDocDate,
+    ai_thread_id: targetThreadId,
+  }
+  const origName = existing.ai_orig_name || parsed.originalName || ''
+  if (origName) {
+    nextProps.ai_orig_name = origName
+  }
+  return setDriveApiPropertiesSafe_(foundId, nextProps, services)
+    ? 'repaired'
+    : 'error'
+}
+
 /**
  * Evaluates whether an email attachment is an eligible canonical document
  * and filters out inline images, email signatures, tracking pixels, and non-document artifacts.
@@ -4634,19 +4766,19 @@ function queryFolderFilesWithFallback_(folder, searchQuery, state) {
   if (!folder || (!canSearch && !canList)) return null
   if (canSearch) {
     try {
-      const iter = folder.searchFiles(searchQuery)
-      state.anyLookupSucceeded = true
-      return iter
+      return folder.searchFiles(searchQuery)
     } catch (searchErr) {
       state.lastLookupError = searchErr
-      if (!canList) return null
+      if (!canList) {
+        state.incompleteLookup = true
+        return null
+      }
     }
   }
   try {
-    const iter = folder.getFiles()
-    state.anyLookupSucceeded = true
-    return iter
+    return folder.getFiles()
   } catch (listErr) {
+    state.incompleteLookup = true
     state.lastLookupError = listErr
     return null
   }
@@ -4666,7 +4798,7 @@ function queryFolderFilesWithFallback_(folder, searchQuery, state) {
 function collectCandidateDriveFiles_(folder, fileName, alternateNames) {
   const items = []
   const seenRefs = new Set()
-  const state = { anyLookupSucceeded: false, lastLookupError: null }
+  const state = { incompleteLookup: false, lastLookupError: null }
 
   function addFromIterator(iter, filterFn) {
     if (!iter || typeof iter.hasNext !== 'function') return
@@ -4699,7 +4831,6 @@ function collectCandidateDriveFiles_(folder, fileName, alternateNames) {
     if (folder && typeof folder.getFilesByName === 'function') {
       try {
         addFromIterator(folder.getFilesByName(clean))
-        state.anyLookupSucceeded = true
         if (FOLDER_FILENAME_ALIASES_) {
           const aliasMap = FOLDER_FILENAME_ALIASES_.get(folder)
           const aliases = aliasMap ? aliasMap.get(clean.toLowerCase()) : null
@@ -4710,6 +4841,7 @@ function collectCandidateDriveFiles_(folder, fileName, alternateNames) {
           }
         }
       } catch (exactErr) {
+        state.incompleteLookup = true
         state.lastLookupError = exactErr
       }
     }
@@ -4756,9 +4888,15 @@ function collectCandidateDriveFiles_(folder, fileName, alternateNames) {
         if (!desc) return false
         const lines = String(desc).split(/\r?\n/)
         for (let i = 0; i < lines.length; i++) {
-          const m = lines[i].trim().match(/^Original-Filename:\s*(.+)$/i)
-          if (m && altLowerSet.has(m[1].trim().toLowerCase())) {
-            return true
+          const trimmedLine = lines[i].trim()
+          if (trimmedLine.toLowerCase().startsWith('original-filename:')) {
+            const origVal = trimmedLine
+              .slice('original-filename:'.length)
+              .trim()
+              .toLowerCase()
+            if (origVal && altLowerSet.has(origVal)) {
+              return true
+            }
           }
         }
         return false
@@ -4766,18 +4904,18 @@ function collectCandidateDriveFiles_(folder, fileName, alternateNames) {
     }
   }
 
-  if (
-    items.length === 0 &&
-    !state.anyLookupSucceeded &&
-    state.lastLookupError
-  ) {
+  if (items.length === 0 && state.incompleteLookup && state.lastLookupError) {
     throw state.lastLookupError
   }
 
   let idx = 0
   return {
     hasNext: function () {
-      return idx < items.length
+      if (idx < items.length) return true
+      if (state.incompleteLookup && state.lastLookupError) {
+        throw state.lastLookupError
+      }
+      return false
     },
     next: function () {
       return items[idx++]
@@ -5250,14 +5388,42 @@ function persistCanonicalAttachmentsToDrive(
             '[persistCanonicalAttachmentsToDrive] Skipped exact duplicate attachment: ' +
               fileName
           )
-          // Record this thread as a co-owner so realigning the original thread
-          // copies rather than moves the shared file.
-          recordDriveFileCoOwner_(
-            duplicateFile,
+          const dupThreadId =
             typeof thread.getId === 'function'
               ? thread.getId()
               : thread.id || ''
-          )
+          const dupDesc =
+            typeof duplicateFile.getDescription === 'function'
+              ? duplicateFile.getDescription() || ''
+              : ''
+          // Record this thread as a co-owner so realigning the original thread
+          // copies rather than moves the shared file.
+          recordDriveFileCoOwner_(duplicateFile, dupThreadId)
+          if (dupDesc && dupDesc.includes('[AI_INDEXED]')) {
+            const dupFrom =
+              msg && typeof msg.getFrom === 'function' ? msg.getFrom() : ''
+            const dupOrg = dupFrom ? extractSenderOrg_(dupFrom) : ''
+            const dupDateObj =
+              msg && typeof msg.getDate === 'function' ? msg.getDate() : null
+            const dupDocDate =
+              dupDateObj instanceof Date && !Number.isNaN(dupDateObj.getTime())
+                ? formatMessageDocDate_(dupDateObj, services)
+                : ''
+            repairIndexedFileProperties_(
+              duplicateFile,
+              dupDesc,
+              {
+                ai_indexed: 'v2',
+                ai_domain: canonicalDomain,
+                ai_sublabel: subLabel,
+                ai_org: dupOrg,
+                ai_doc_date: dupDocDate,
+                ai_thread_id: dupThreadId,
+              },
+              dupThreadId,
+              services
+            )
+          }
           // Still report the already-saved file so retry completion can index every
           // attachment in the thread, not only newly uploaded ones.
           const dupId =
@@ -5807,36 +5973,16 @@ function auditAndBackfillCanonicalAttachments(options, config, services) {
         if (desc && desc.includes('[AI_INDEXED]')) {
           if (!isDryRun) {
             recordDriveFileCoOwner_(foundFile, threadId)
-            const foundId =
-              typeof foundFile.getId === 'function' ? foundFile.getId() : ''
-            const driveApi =
-              (services && services.Drive) ||
-              (typeof Drive !== 'undefined' ? Drive : null)
             if (
-              foundId &&
-              driveApi &&
-              driveApi.Files &&
-              typeof driveApi.Files.get === 'function'
+              repairIndexedFileProperties_(
+                foundFile,
+                desc,
+                driveProps,
+                threadId,
+                services
+              ) === 'repaired'
             ) {
-              let existingAiIndexed = ''
-              try {
-                const fileMeta = driveApi.Files.get(foundId, {
-                  fields: 'properties',
-                })
-                existingAiIndexed =
-                  (fileMeta &&
-                    fileMeta.properties &&
-                    fileMeta.properties.ai_indexed) ||
-                  ''
-              } catch {
-                existingAiIndexed = ''
-              }
-              if (
-                existingAiIndexed !== 'v2' &&
-                setDriveApiPropertiesSafe_(foundId, driveProps, services)
-              ) {
-                report.propertiesRepaired++
-              }
+              report.propertiesRepaired++
             }
           }
           report.alreadyStoredAndTagged++
@@ -6331,6 +6477,75 @@ function refreshRelocatedFileClassification_(
   }
 }
 
+function refreshSameFolderAttachmentsClassification_(
+  msgs,
+  threadId,
+  newDomain,
+  newSubLabel,
+  newSubfolder,
+  title,
+  drive,
+  cfg,
+  relocServices,
+  relocatedAtts
+) {
+  const sameFolder = findDriveTaxonomyFolder_(
+    newDomain,
+    newSubfolder,
+    drive,
+    driveRootOptions_(cfg)
+  )
+  if (!sameFolder) return
+  const helperFns = {
+    getFileHash: relocServices?.getFileHash || getFileHash,
+  }
+  msgs.forEach(function (msg) {
+    const atts = getMessageAttachments_(msg)
+    atts.forEach(function (att) {
+      if (
+        (relocatedAtts && relocatedAtts.has(att)) ||
+        !isEligibleAttachment(att)
+      ) {
+        return
+      }
+      const attName = typeof att.getName === 'function' ? att.getName() : ''
+      if (!attName) return
+      const canonicalAttName = computeMessageAttachmentName_(
+        attName,
+        msg,
+        title || '',
+        relocServices
+      )
+      const altNames = canonicalAttName !== attName ? [attName] : undefined
+      const existingFiles = collectCandidateDriveFiles_(
+        sameFolder,
+        canonicalAttName,
+        altNames
+      )
+      while (
+        existingFiles &&
+        typeof existingFiles.hasNext === 'function' &&
+        existingFiles.hasNext()
+      ) {
+        const cand = existingFiles.next()
+        if (
+          doesDriveFileMatchThreadAttachment_(cand, att, threadId, helperFns)
+        ) {
+          if (!isDriveFileSharedWithOtherThreads_(cand, threadId)) {
+            refreshRelocatedFileClassification_(
+              cand,
+              newDomain,
+              newSubLabel,
+              relocServices
+            )
+          }
+          break
+        }
+      }
+    })
+  })
+}
+
 function reclassifyThreadsByQuery(searchQuery, options, config, services) {
   const opts = Object.assign(
     { maxThreads: 20, dryRun: false, timeBudgetMs: 240000 },
@@ -6563,20 +6778,27 @@ function reclassifyThreadsByQuery(searchQuery, options, config, services) {
             oldSubLabel,
             cfg
           )
+          const preOverrideOldSub = resolveTaxonomySubfolderName(
+            oldDomain,
+            oldSubLabel,
+            Object.assign({}, cfg, { customSublabelFolderMap: null })
+          )
           const legacyOldSub = resolveTaxonomySubfolderName(
             oldDomain,
             oldSubLabel,
             Object.assign({}, cfg, { allowDynamicSubfolders: true })
           )
-          ;[currentOldSub, legacyOldSub].forEach(function (sf) {
-            if (
-              sf &&
-              candidateOldSubfolders.indexOf(sf) === -1 &&
-              (oldDomain !== newDomain || sf !== newSubfolder)
-            ) {
-              candidateOldSubfolders.push(sf)
+          ;[currentOldSub, preOverrideOldSub, legacyOldSub].forEach(
+            function (sf) {
+              if (
+                sf &&
+                candidateOldSubfolders.indexOf(sf) === -1 &&
+                (oldDomain !== newDomain || sf !== newSubfolder)
+              ) {
+                candidateOldSubfolders.push(sf)
+              }
             }
-          })
+          )
         }
 
         const relocServices = Object.assign({}, services || {}, {
@@ -6596,6 +6818,7 @@ function reclassifyThreadsByQuery(searchQuery, options, config, services) {
         })
 
         // Relocate existing attachments if folder path changed (including legacy dynamic folders)
+        const relocatedAtts = new Set()
         if (oldDomain && candidateOldSubfolders.length > 0) {
           try {
             const oldFolderEntries = []
@@ -6751,6 +6974,7 @@ function reclassifyThreadsByQuery(searchQuery, options, config, services) {
                             '/' +
                             newSubfolder
                         )
+                        relocatedAtts.add(att)
                         relocated = true
                         break
                       }
@@ -6763,6 +6987,33 @@ function reclassifyThreadsByQuery(searchQuery, options, config, services) {
             console.warn(
               '[reclassifyThreadsByQuery] Drive relocation warning: ' +
                 e.message
+            )
+          }
+        }
+
+        if (
+          oldDomain &&
+          oldDomain === newDomain &&
+          String(oldSubLabel || '').toLowerCase() !==
+            String(newSubLabel || '').toLowerCase()
+        ) {
+          try {
+            refreshSameFolderAttachmentsClassification_(
+              msgs,
+              threadId,
+              newDomain,
+              newSubLabel,
+              newSubfolder,
+              classification?.title || '',
+              drive,
+              cfg,
+              relocServices,
+              relocatedAtts
+            )
+          } catch (sameErr) {
+            console.warn(
+              '[reclassifyThreadsByQuery] Same-folder refresh warning: ' +
+                sameErr.message
             )
           }
         }

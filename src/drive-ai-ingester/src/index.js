@@ -109,7 +109,6 @@ function hasExcludedAncestor_(file, excludedSet, rootId) {
       if (!parent) continue
       const pid =
         typeof parent.getId === 'function' ? String(parent.getId() || '') : ''
-      if (pid && rootId && pid === rootId) continue
       if (pid) {
         if (visitedIds.has(pid)) continue
         visitedIds.add(pid)
@@ -124,8 +123,14 @@ function hasExcludedAncestor_(file, excludedSet, rootId) {
   enqueueParents(file)
   while (queue.length > 0) {
     const folder = queue.shift()
+    const folderId =
+      typeof folder.getId === 'function' ? String(folder.getId() || '') : ''
     const name = typeof folder.getName === 'function' ? folder.getName() : ''
-    if (name && excludedSet.has(String(name).trim().toLowerCase())) {
+    if (
+      (!rootId || folderId !== rootId) &&
+      name &&
+      excludedSet.has(String(name).trim().toLowerCase())
+    ) {
       return true
     }
     enqueueParents(folder)
@@ -638,8 +643,9 @@ function autoFileInboxItem(file, metadata, config, services) {
   const domainFolder = getOrCreateFolder_(root, targetDomain)
   const destFolder = getOrCreateFolder_(domainFolder, targetSubfolder)
 
+  const baseInputName = (metadata && metadata.originalName) || file.getName()
   const desiredName = formatInboxCanonicalFilename(
-    file.getName(),
+    baseInputName,
     typeof file.getMimeType === 'function' ? file.getMimeType() : '',
     metadata,
     typeof file.getLastUpdated === 'function' ? file.getLastUpdated() : null,
@@ -744,7 +750,20 @@ function getNotePathForDomain(domain, _subLabel, dateStr, shardingMode) {
 }
 
 function escapeDetailsTag_(text) {
-  return String(text || '').replace(/<\/details>/gi, '&lt;/details&gt;')
+  return String(text || '').replace(
+    /<\/details[\t\n\f\r ]*>/gi,
+    '&lt;/details&gt;'
+  )
+}
+
+function formatInlineCodeSpan_(raw) {
+  const safe = escapeDetailsTag_(raw).replace(/\r?\n/g, ' ')
+  let fence = '`'
+  while (safe.indexOf(fence) !== -1) {
+    fence += '`'
+  }
+  const pad = safe.startsWith('`') || safe.endsWith('`') ? ' ' : ''
+  return fence + pad + safe + pad + fence
 }
 
 /**
@@ -786,9 +805,9 @@ function formatDriveIngestionEntry(
   const tags = Array.isArray(tagsList) ? tagsList : []
   if (tags.length > 0) {
     entry +=
-      '- **Tags**: `' +
-      tags.map((t) => escapeDetailsTag_(t)).join('`, `') +
-      '`\n'
+      '- **Tags**: ' +
+      tags.map((t) => formatInlineCodeSpan_(t)).join(', ') +
+      '\n'
   }
   if (summaryText) {
     entry +=
