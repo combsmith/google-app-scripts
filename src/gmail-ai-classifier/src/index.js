@@ -3064,7 +3064,11 @@ function auditClassifications(threads, config, services) {
           }
           return isSubLabelOfDomain_(l, domain)
         }) || ''
-      const subfolderName = resolveTaxonomySubfolderName(domain, subLabel)
+      const subfolderName = resolveTaxonomySubfolderName(
+        domain,
+        subLabel,
+        config
+      )
       const msgs = thread.getMessages() || []
       msgs.forEach((msg) => {
         const atts = getMessageAttachments_(msg)
@@ -3081,10 +3085,23 @@ function auditClassifications(threads, config, services) {
                 driveApp,
                 driveRootOptions_(config)
               )
+              const canonicalAttName = computeMessageAttachmentName_(
+                attName,
+                msg,
+                subject,
+                config
+              )
+              const altNames =
+                canonicalAttName !== attName ? [attName] : undefined
               // Reuse the backfill's content-matching lookup (including conflict-renamed
-              // candidates) so a same-named unrelated file cannot hide a missing attachment.
+              // and canonical ISO-named candidates) so a same-named unrelated file cannot
+              // hide a missing attachment.
               const candidates = targetFolder
-                ? collectCandidateDriveFiles_(targetFolder, attName)
+                ? collectCandidateDriveFiles_(
+                    targetFolder,
+                    canonicalAttName,
+                    altNames
+                  )
                 : null
               const auditHelperFns = {
                 getFileHash: config?.getFileHash || getFileHash,
@@ -3522,27 +3539,48 @@ const CANONICAL_TAXONOMY_SUBFOLDERS = {
     'Archive_Property',
     'Bills',
     'Maintenance',
+    'Reference_Library',
   ],
   '02_Finance_Legal': [
     'Taxes',
     'Insurance',
+    'Insurance_EOBs',
     'Banking',
     'Legal_Court',
     'Estate_Planning',
     'Bills',
     'Purchases',
   ],
-  '03_Vehicles': ['Car_Hunt', 'Vehicle_Fleet', 'Maintenance'],
+  '03_Vehicles': [
+    'Car_Hunt',
+    'Vehicle_Fleet',
+    'Tractors_Trailers',
+    'Archive_Vehicles',
+    'Insurance',
+    'Maintenance',
+  ],
   '04_Family_Health': [
     'Family_General',
+    'Kids_Students',
     'Students',
     'Adults',
     'Medical_Records',
+    'Insurance_EOBs',
     'Activities_Camps',
   ],
-  '05_Tech_Infrastructure': ['NAS_Backups', 'Tasker', 'Hardware_Licenses'],
+  '05_Tech_Infrastructure': [
+    'Device_Backups',
+    'NAS_Backups',
+    'System_Archives',
+    'Tasker',
+    'Hardware_Licenses',
+  ],
   '06_Work_Career': ['Career_Interviews', 'Employer', 'Expenses_Admin'],
-  '07_Community_NonProfit': ['Community_BOD', 'Projects_Telemetry'],
+  '07_Community_NonProfit': [
+    'Community_BOD',
+    'Projects_Telemetry',
+    'Volunteering',
+  ],
 }
 
 const DEFAULT_DOMAIN_SUBLABEL_MAP = {
@@ -3583,6 +3621,8 @@ const SUBLABEL_TO_FOLDER_MAP = {
   'household/shop-build': 'Shop_Build',
   'household/travel': 'Primary_House',
   'household/supplies': 'Primary_House',
+  'household/deliveries': 'Maintenance',
+  'household/packages': 'Maintenance',
 
   // 02_Finance_Legal
   'finance/banking': 'Banking',
@@ -3625,6 +3665,10 @@ const SUBLABEL_TO_FOLDER_MAP = {
   'family/activities': 'Activities_Camps',
   'family/camps': 'Activities_Camps',
   'family/sisters': 'Family_General',
+  'family/eob': 'Insurance_EOBs',
+  'family/eobs': 'Insurance_EOBs',
+  'family/insurance-eobs': 'Insurance_EOBs',
+  'family/couple': 'Family_General',
 
   // 05_Tech_Infrastructure
   'tech/infrastructure': 'Hardware_Licenses',
@@ -3657,6 +3701,8 @@ const SUBLABEL_TO_FOLDER_MAP = {
   'projects/hog': 'Community_BOD',
   'community/nonprofit-bod': 'Community_BOD',
   'community/charity': 'Community_BOD',
+  'community/volunteering': 'Volunteering',
+  'community/sponsorship': 'Volunteering',
 }
 
 /**
@@ -3698,9 +3744,32 @@ function isCanonicalClassification(classification, config) {
  * @param {string} [subLabel] - e.g. "Finance/Banking" or "Bills"
  * @returns {string} Subfolder name
  */
-function resolveTaxonomySubfolderName(canonicalDomain, subLabel) {
+function resolveTaxonomySubfolderName(canonicalDomain, subLabel, options) {
   if (subLabel && typeof subLabel === 'string') {
     const normalized = subLabel.trim().toLowerCase()
+    const customMap =
+      options &&
+      options.customSublabelFolderMap &&
+      typeof options.customSublabelFolderMap === 'object'
+        ? options.customSublabelFolderMap
+        : null
+    if (customMap) {
+      const customKeys = Object.keys(customMap)
+      const exactKey = customKeys.find(
+        (k) => String(k).trim().toLowerCase() === normalized
+      )
+      if (exactKey && customMap[exactKey]) {
+        return String(customMap[exactKey]).trim()
+      }
+      const prefixKey = customKeys.find((k) => {
+        const lk = String(k).trim().toLowerCase()
+        return lk.endsWith('/*') && normalized.startsWith(lk.slice(0, -1))
+      })
+      if (prefixKey && customMap[prefixKey]) {
+        return String(customMap[prefixKey]).trim()
+      }
+    }
+
     if (SUBLABEL_TO_FOLDER_MAP[normalized]) {
       return SUBLABEL_TO_FOLDER_MAP[normalized]
     }
@@ -3736,7 +3805,13 @@ function resolveTaxonomySubfolderName(canonicalDomain, subLabel) {
     )
     if (match) return match
 
-    if (sanitized.length > 0) return sanitized
+    if (
+      options &&
+      options.allowDynamicSubfolders === true &&
+      sanitized.length > 0
+    ) {
+      return sanitized
+    }
   }
 
   const defaults = {
@@ -3749,6 +3824,299 @@ function resolveTaxonomySubfolderName(canonicalDomain, subLabel) {
     '07_Community_NonProfit': 'Community_BOD',
   }
   return defaults[canonicalDomain] || 'General'
+}
+
+/**
+ * Strips OneDrive/Windows/HBS3-reserved characters (`/\:*?"<>|$…` and control chars),
+ * collapses whitespace, and removes trailing dots/spaces so filenames sync cleanly across
+ * Google Drive, QNAP HBS3, and OneDrive without `convert_reserved_character`.
+ *
+ * @param {string} rawText - Unsanitized filename stem or segment
+ * @param {number} [maxLen=90] - Optional max character length (<= 0 disables truncation)
+ * @returns {string} Sanitized OneDrive-safe segment
+ */
+function sanitizeDriveSegment(rawText, maxLen) {
+  if (rawText === null || rawText === undefined) return ''
+  let cleaned = String(rawText)
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .replace(/[/\\:*?"<>|$…]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[.\s-]+|[.\s-]+$/g, '')
+
+  const limit = maxLen === undefined ? 90 : maxLen
+  if (limit > 0 && cleaned.length > limit) {
+    const sliced = cleaned.slice(0, limit).trim()
+    const lastSpace = sliced.lastIndexOf(' ')
+    cleaned = (lastSpace > limit * 0.5 ? sliced.slice(0, lastSpace) : sliced)
+      .trim()
+      .replace(/[.\s-]+$/g, '')
+  }
+  return cleaned
+}
+
+/**
+ * Extracts a concise organization or sender name from an RFC-5322 `From` header.
+ *
+ * @param {string} fromHeader - Email From header (e.g. `"Acme Insurance <noreply@acme.com>"`)
+ * @returns {string} OneDrive-safe organization segment
+ */
+function extractSenderOrg_(fromHeader) {
+  const raw = String(fromHeader || '').trim()
+  if (!raw) return 'Email'
+
+  const angleMatch = raw.match(/^(.*?)<([^>]+)>$/)
+  const displayPart = angleMatch
+    ? angleMatch[1].replace(/["']/g, '').trim()
+    : ''
+  const emailPart = (angleMatch ? angleMatch[2] : raw).trim().toLowerCase()
+
+  const genericNames = new Set([
+    'no-reply',
+    'noreply',
+    'do-not-reply',
+    'donotreply',
+    'notifications',
+    'notification',
+    'info',
+    'support',
+    'billing',
+    'admin',
+    'service',
+    'customer service',
+    'mailer',
+  ])
+
+  if (
+    displayPart &&
+    displayPart.indexOf('@') === -1 &&
+    !genericNames.has(displayPart.toLowerCase())
+  ) {
+    const safeDisplay = sanitizeDriveSegment(displayPart, 36)
+    if (safeDisplay) return safeDisplay
+  }
+
+  const atIdx = emailPart.lastIndexOf('@')
+  if (atIdx !== -1) {
+    const host = emailPart.slice(atIdx + 1)
+    const parts = host.split('.').filter(Boolean)
+    const skipSubs = new Set([
+      'mail',
+      'email',
+      'mg',
+      'em',
+      'e',
+      'notify',
+      'notifications',
+      'noreply',
+      'billing',
+      'support',
+      'www',
+    ])
+    let domainLabel = ''
+    if (parts.length >= 2) {
+      const candidateParts = parts.slice(0, -1).filter((p) => !skipSubs.has(p))
+      domainLabel =
+        candidateParts[candidateParts.length - 1] || parts[parts.length - 2]
+    } else if (parts.length === 1) {
+      domainLabel = parts[0]
+    }
+    if (domainLabel) {
+      const titled = domainLabel.charAt(0).toUpperCase() + domainLabel.slice(1)
+      const safeDomain = sanitizeDriveSegment(titled, 36)
+      if (safeDomain) return safeDomain
+    }
+  }
+
+  return sanitizeDriveSegment(raw, 36) || 'Email'
+}
+
+/**
+ * Formats an email attachment filename into `YYYY-MM-DD - <Org> - <Subject>.<ext>`.
+ * Preserves already-dated `YYYY-MM-DD - ...` filenames and always strips OneDrive-reserved chars.
+ *
+ * @param {string} originalName - Original attachment filename
+ * @param {Date|string|null} messageDate - Message timestamp
+ * @param {string} [senderHeader] - Email From header
+ * @param {string} [subject] - Email subject or document description
+ * @param {Object} [options] - Optional { Utilities, Session }
+ * @returns {string} Canonical OneDrive-safe filename
+ */
+function formatCanonicalAttachmentName(
+  originalName,
+  messageDate,
+  senderHeader,
+  subject,
+  options
+) {
+  const rawName = String(originalName || 'attachment').trim()
+  const dotIdx = rawName.lastIndexOf('.')
+  const rawStem = dotIdx > 0 ? rawName.slice(0, dotIdx) : rawName
+  const rawExt = dotIdx > 0 ? rawName.slice(dotIdx).toLowerCase() : ''
+  const cleanExt = rawExt.replace(/[^.a-z0-9_-]/gi, '')
+  const cleanStem = sanitizeDriveSegment(rawStem, 110) || 'Attachment'
+
+  if (/^\d{4}-\d{2}-\d{2}\s*-\s*/.test(cleanStem)) {
+    return cleanStem + cleanExt
+  }
+
+  let dateObj = null
+  if (messageDate instanceof Date && !Number.isNaN(messageDate.getTime())) {
+    dateObj = messageDate
+  } else if (messageDate && typeof messageDate === 'string') {
+    const parsed = new Date(messageDate)
+    if (!Number.isNaN(parsed.getTime())) dateObj = parsed
+  }
+
+  if (!dateObj) {
+    return cleanStem + cleanExt
+  }
+
+  const utils = options && options.Utilities ? options.Utilities : null
+  const session = options && options.Session ? options.Session : null
+  let datePrefix = ''
+  if (utils && typeof utils.formatDate === 'function') {
+    const tz =
+      session && typeof session.getScriptTimeZone === 'function'
+        ? session.getScriptTimeZone()
+        : 'America/Chicago'
+    const formatted = String(utils.formatDate(dateObj, tz, 'yyyy-MM-dd') || '')
+    if (/^\d{4}-\d{2}-\d{2}$/.test(formatted)) {
+      datePrefix = formatted
+    }
+  }
+  if (!datePrefix) {
+    datePrefix = dateObj.toISOString().slice(0, 10)
+  }
+
+  const org = extractSenderOrg_(senderHeader)
+  const strippedSubj = String(subject || '')
+    .replace(/^(re|fwd|fw):\s*/gi, '')
+    .trim()
+  const cleanSubj = sanitizeDriveSegment(strippedSubj, 70)
+  const genericStems =
+    /^(doc|document|file|scan|scanned|img|image|attachment|download|invoice|receipt|statement|\d+)$/i
+  let desc = cleanSubj || cleanStem
+  if (
+    cleanSubj &&
+    !genericStems.test(cleanStem) &&
+    cleanStem.length > 2 &&
+    cleanSubj.toLowerCase().indexOf(cleanStem.toLowerCase()) === -1
+  ) {
+    desc = sanitizeDriveSegment(cleanSubj + ' - ' + cleanStem, 85)
+  }
+
+  return datePrefix + ' - ' + org + ' - ' + (desc || cleanStem) + cleanExt
+}
+
+function computeMessageAttachmentName_(
+  rawName,
+  msg,
+  fallbackSubject,
+  services
+) {
+  if (!msg || typeof msg.getDate !== 'function') {
+    return rawName
+  }
+  const msgDate = msg.getDate()
+  if (!(msgDate instanceof Date) || Number.isNaN(msgDate.getTime())) {
+    return rawName
+  }
+  const fromHeader = typeof msg.getFrom === 'function' ? msg.getFrom() : ''
+  const msgSubject =
+    typeof msg.getSubject === 'function'
+      ? msg.getSubject() || fallbackSubject
+      : fallbackSubject
+  return formatCanonicalAttachmentName(
+    rawName,
+    msgDate,
+    fromHeader,
+    msgSubject,
+    services
+  )
+}
+
+function truncateUtf8ByBytes_(str, maxBytes) {
+  let s = String(str || '')
+  const byteLen = (v) =>
+    encodeURIComponent(v).replace(/%[A-F\d]{2}/gi, 'U').length
+  while (s.length > 0 && byteLen(s) > maxBytes) {
+    s = s.slice(0, -1)
+  }
+  return s
+}
+
+/**
+ * Formats an `AI_INDEXED:v2` native Drive description block while preserving
+ * `[AI_INDEXED]`, `Domain:`, `Sub-label:`, and `Thread-ID:` lines for v1 readers.
+ *
+ * @param {Object} meta - Tag metadata fields
+ * @returns {string} Multi-line description block
+ */
+function formatAiDescriptionBlock_(meta) {
+  const m = meta || {}
+  const lines = [
+    '[AI_INDEXED] [AI_INDEXED:v2] ' + (m.indexedAt || new Date().toISOString()),
+    'Domain: ' + (m.domain || ''),
+    'Sub-label: ' + (m.subLabel || ''),
+    'Source: ' + (m.source || 'Gmail Attachment'),
+  ]
+  if (m.org) lines.push('Org: ' + m.org)
+  if (m.docDate) lines.push('Doc-Date: ' + m.docDate)
+  if (m.threadId) lines.push('Thread-ID: ' + m.threadId)
+  if (m.subject) lines.push('Email-Subject: ' + m.subject)
+  if (m.originalName) lines.push('Original-Filename: ' + m.originalName)
+  return lines.join('\n')
+}
+
+/**
+ * Best-effort persistence of structured Drive `properties` via Advanced Drive Service (`Drive.Files.update`).
+ * Enforces Drive's 120-byte UTF-8 per-pair limit and never blocks attachment persistence on error.
+ *
+ * @param {string} fileId - Drive file ID
+ * @param {Object} props - Key/value property map
+ * @param {Object} [services] - Optional `{ Drive }` service injection
+ * @returns {boolean} True when `Drive.Files.update` succeeded
+ */
+function setDriveApiPropertiesSafe_(fileId, props, services) {
+  const driveApi =
+    (services && services.Drive) ||
+    (typeof Drive !== 'undefined' ? Drive : null)
+  if (
+    !fileId ||
+    !props ||
+    !driveApi ||
+    !driveApi.Files ||
+    typeof driveApi.Files.update !== 'function'
+  ) {
+    return false
+  }
+  const cleanProps = {}
+  const keys = Object.keys(props).slice(0, 30)
+  for (let i = 0; i < keys.length; i++) {
+    const k = truncateUtf8ByBytes_(String(keys[i]).trim(), 40)
+    if (!k) continue
+    const kBytes = encodeURIComponent(k).replace(/%[A-F\d]{2}/gi, 'U').length
+    const maxValBytes = Math.max(0, 120 - kBytes)
+    const v = truncateUtf8ByBytes_(
+      String(props[keys[i]] || '').trim(),
+      maxValBytes
+    )
+    if (v) cleanProps[k] = v
+  }
+  if (Object.keys(cleanProps).length === 0) return false
+  try {
+    driveApi.Files.update({ properties: cleanProps }, fileId)
+    return true
+  } catch (err) {
+    console.warn(
+      '[setDriveApiPropertiesSafe_] Could not set Drive properties on ' +
+        fileId +
+        ': ' +
+        err.message
+    )
+    return false
+  }
 }
 
 /**
@@ -4329,7 +4697,7 @@ function registerFolderFileNameAlias_(folder, originalName, resolvedName) {
  * @param {string} fileName - Original attachment filename
  * @returns {{ hasNext: function(): boolean, next: function(): Object }} Iterator over candidate files
  */
-function collectCandidateDriveFiles_(folder, fileName) {
+function collectCandidateDriveFiles_(folder, fileName, alternateNames) {
   const items = []
   const seenRefs = new Set()
 
@@ -4344,50 +4712,62 @@ function collectCandidateDriveFiles_(folder, fileName) {
     }
   }
 
-  if (folder && typeof folder.getFilesByName === 'function') {
-    addFromIterator(folder.getFilesByName(fileName))
-    if (FOLDER_FILENAME_ALIASES_ && fileName) {
-      const aliasMap = FOLDER_FILENAME_ALIASES_.get(folder)
-      const aliases = aliasMap
-        ? aliasMap.get(String(fileName).trim().toLowerCase())
-        : null
-      if (aliases) {
-        for (let a = 0; a < aliases.length; a++) {
-          addFromIterator(folder.getFilesByName(aliases[a]))
-        }
+  const nameList = []
+  if (fileName) nameList.push(String(fileName).trim())
+  if (Array.isArray(alternateNames)) {
+    for (let i = 0; i < alternateNames.length; i++) {
+      const alt = String(alternateNames[i] || '').trim()
+      if (alt && nameList.indexOf(alt) === -1) {
+        nameList.push(alt)
       }
     }
   }
 
-  const canSearch = folder && typeof folder.searchFiles === 'function'
-  if (
-    folder &&
-    (canSearch || typeof folder.getFiles === 'function') &&
-    fileName
-  ) {
-    const clean = String(fileName).trim()
-    const dotIdx = clean.lastIndexOf('.')
-    const stem = (dotIdx > 0 ? clean.slice(0, dotIdx) : clean).toLowerCase()
-    const ext = dotIdx > 0 ? clean.slice(dotIdx).toLowerCase() : ''
+  for (let n = 0; n < nameList.length; n++) {
+    const clean = nameList[n]
+    if (folder && typeof folder.getFilesByName === 'function') {
+      addFromIterator(folder.getFilesByName(clean))
+      if (FOLDER_FILENAME_ALIASES_) {
+        const aliasMap = FOLDER_FILENAME_ALIASES_.get(folder)
+        const aliases = aliasMap ? aliasMap.get(clean.toLowerCase()) : null
+        if (aliases) {
+          for (let a = 0; a < aliases.length; a++) {
+            addFromIterator(folder.getFilesByName(aliases[a]))
+          }
+        }
+      }
+    }
 
-    // Prefer a targeted Drive query over enumerating every file in the folder,
-    // which grows unbounded as taxonomy folders accumulate documents.
-    const candidates = canSearch
-      ? folder.searchFiles(
-          "title contains '" +
-            (stem + '_').replace(/\\/g, '\\\\').replace(/'/g, "\\'") +
-            "'"
+    const canSearch = folder && typeof folder.searchFiles === 'function'
+    if (folder && (canSearch || typeof folder.getFiles === 'function')) {
+      const dotIdx = clean.lastIndexOf('.')
+      const stem = (dotIdx > 0 ? clean.slice(0, dotIdx) : clean).toLowerCase()
+      const ext = dotIdx > 0 ? clean.slice(dotIdx).toLowerCase() : ''
+
+      // Prefer a targeted Drive query over enumerating every file in the folder,
+      // which grows unbounded as taxonomy folders accumulate documents.
+      const candidates = canSearch
+        ? folder.searchFiles(
+            "title contains '" +
+              stem.replace(/\\/g, '\\\\').replace(/'/g, "\\'") +
+              "'"
+          )
+        : folder.getFiles()
+
+      addFromIterator(candidates, function (f) {
+        const fName = (
+          typeof f.getName === 'function' ? f.getName() : f.name || ''
+        ).toLowerCase()
+        if (!fName) return false
+        if (fName === clean.toLowerCase()) return true
+        if (ext && !fName.endsWith(ext)) return false
+        const fStem = ext ? fName.slice(0, fName.length - ext.length) : fName
+        return (
+          fName.startsWith(stem + '_') ||
+          (fStem.startsWith(stem + ' (v') && /\s\(v\d+\)$/.test(fStem))
         )
-      : folder.getFiles()
-
-    addFromIterator(candidates, function (f) {
-      const fName = (
-        typeof f.getName === 'function' ? f.getName() : f.name || ''
-      ).toLowerCase()
-      if (!fName) return false
-      if (fName === clean.toLowerCase()) return true
-      return fName.startsWith(stem + '_') && (ext === '' || fName.endsWith(ext))
-    })
+      })
+    }
   }
 
   let idx = 0
@@ -4467,15 +4847,15 @@ function isDuplicateAttachment(existingFiles, newFileBlob, helperFns) {
 
 /**
  * Resolves naming conflicts for attachments. If a file of the same name exists
- * with different content, appends a timestamp before the extension.
+ * with different content, appends ` (v2)`, ` (v3)`, ... before the extension.
  *
  * @param {Object} folder - Target Drive folder
  * @param {string} fileName - Attachment filename
  * @param {Object} newFileBlob - Blob being saved
- * @param {Object} [options] - Injected GAS services ({ Utilities, Session })
+ * @param {Object} [_options] - Unused legacy options parameter (kept for signature stability)
  * @returns {string} Safe filename
  */
-function resolveAttachmentName(folder, fileName, newFileBlob, options) {
+function resolveAttachmentName(folder, fileName, newFileBlob, _options) {
   const existingFiles =
     folder && typeof folder.getFilesByName === 'function'
       ? folder.getFilesByName(fileName)
@@ -4488,25 +4868,24 @@ function resolveAttachmentName(folder, fileName, newFileBlob, options) {
     return fileName
   }
 
-  const utils =
-    options?.Utilities || (typeof Utilities !== 'undefined' ? Utilities : null)
-  const session =
-    options?.Session || (typeof Session !== 'undefined' ? Session : null)
+  const dotIdx = fileName.lastIndexOf('.')
+  const stem = dotIdx > 0 ? fileName.slice(0, dotIdx) : fileName
+  const ext = dotIdx > 0 ? fileName.slice(dotIdx) : ''
 
-  let timeTag =
-    utils &&
-    session &&
-    typeof utils.formatDate === 'function' &&
-    typeof session.getScriptTimeZone === 'function'
-      ? utils.formatDate(new Date(), session.getScriptTimeZone(), '_HHmmssSSS')
-      : '_' + Date.now()
-
-  if (typeof timeTag === 'string' && !timeTag.startsWith('_')) {
-    timeTag = '_' + timeTag.replace(/[^a-zA-Z0-9]/g, '')
+  let version = 2
+  let finalName = stem + ' (v' + version + ')' + ext
+  while (true) {
+    const existingVersion = folder.getFilesByName(finalName)
+    if (
+      !existingVersion ||
+      typeof existingVersion.hasNext !== 'function' ||
+      !existingVersion.hasNext()
+    ) {
+      break
+    }
+    version++
+    finalName = stem + ' (v' + version + ')' + ext
   }
-
-  const renamed = fileName.replace(/(\.[\w-]+)$/i, timeTag + '$1')
-  const finalName = renamed === fileName ? fileName + timeTag : renamed
 
   if (newFileBlob && typeof newFileBlob.setName === 'function') {
     newFileBlob.setName(finalName)
@@ -4812,7 +5191,11 @@ function persistCanonicalAttachmentsToDrive(
   const canonicalDomain =
     classification.canonicalDomain || classification.canonical_label
   const subLabel = classification.subLabel || ''
-  const subfolderName = resolveTaxonomySubfolderName(canonicalDomain, subLabel)
+  const subfolderName = resolveTaxonomySubfolderName(
+    canonicalDomain,
+    subLabel,
+    config
+  )
 
   let targetFolder
   try {
@@ -4858,14 +5241,22 @@ function persistCanonicalAttachmentsToDrive(
 
       const fileName =
         typeof att.getName === 'function' ? att.getName() : att.name
-      let finalName = fileName
+      const targetName = computeMessageAttachmentName_(
+        fileName,
+        msg,
+        subject,
+        services
+      )
+      let finalName = targetName
 
       try {
         const newFileBlob =
           typeof att.copyBlob === 'function' ? att.copyBlob() : att
+        const altNames = targetName !== fileName ? [fileName] : undefined
         const existingFiles = collectCandidateDriveFiles_(
           targetFolder,
-          fileName
+          targetName,
+          altNames
         )
 
         const duplicateFile = findMatchingDuplicateFile_(
@@ -4932,9 +5323,16 @@ function persistCanonicalAttachmentsToDrive(
           return
         }
 
+        if (
+          targetName !== fileName &&
+          newFileBlob &&
+          typeof newFileBlob.setName === 'function'
+        ) {
+          newFileBlob.setName(targetName)
+        }
         finalName = resolveAttachmentName(
           targetFolder,
-          fileName,
+          targetName,
           newFileBlob,
           services
         )
@@ -4963,19 +5361,28 @@ function persistCanonicalAttachmentsToDrive(
                 "yyyy-MM-dd'T'HH:mm:ss'Z'"
               )
             : new Date().toISOString()
-        const tagBlock =
-          '[AI_INDEXED] ' +
-          tagDate +
-          '\nDomain: ' +
-          canonicalDomain +
-          '\nSub-label: ' +
-          (classification.subLabel || '') +
-          '\nSource: Gmail Attachment' +
-          '\nThread-ID: ' +
-          (typeof thread.getId === 'function'
-            ? thread.getId()
-            : thread.id || '') +
-          (subject ? '\nEmail-Subject: ' + subject : '')
+        const threadId =
+          typeof thread.getId === 'function' ? thread.getId() : thread.id || ''
+        const fromHeader =
+          typeof msg.getFrom === 'function' ? msg.getFrom() : ''
+        const orgName = fromHeader ? extractSenderOrg_(fromHeader) : ''
+        const msgDateObj =
+          typeof msg.getDate === 'function' ? msg.getDate() : null
+        const docDate =
+          msgDateObj instanceof Date && !Number.isNaN(msgDateObj.getTime())
+            ? msgDateObj.toISOString().slice(0, 10)
+            : ''
+        const tagBlock = formatAiDescriptionBlock_({
+          indexedAt: tagDate,
+          domain: canonicalDomain,
+          subLabel: classification.subLabel || '',
+          source: 'Gmail Attachment',
+          org: orgName,
+          docDate: docDate,
+          threadId: threadId,
+          subject: subject,
+          originalName: targetName !== fileName ? fileName : '',
+        })
 
         if (typeof file.setDescription === 'function') {
           try {
@@ -4984,6 +5391,18 @@ function persistCanonicalAttachmentsToDrive(
             // Non-blocking metadata description tagging
           }
         }
+        setDriveApiPropertiesSafe_(
+          fileId,
+          {
+            ai_indexed: 'v2',
+            ai_domain: canonicalDomain,
+            ai_sublabel: classification.subLabel || '',
+            ai_org: orgName,
+            ai_doc_date: docDate,
+            ai_thread_id: threadId,
+          },
+          services
+        )
 
         savedFiles.push({
           name: typeof file.getName === 'function' ? file.getName() : finalName,
@@ -5253,7 +5672,8 @@ function auditAndBackfillCanonicalAttachments(options, config, services) {
       ''
     const subfolderName = resolveTaxonomySubfolderName(
       canonicalDomain,
-      subLabel
+      subLabel,
+      cfg
     )
 
     const msgs =
@@ -5274,7 +5694,7 @@ function auditAndBackfillCanonicalAttachments(options, config, services) {
             (report.filteredByReason[reasonKey] || 0) + 1
           return
         }
-        eligibleAtts.push(att)
+        eligibleAtts.push({ att: att, msg: msg })
       })
     })
 
@@ -5315,13 +5735,21 @@ function auditAndBackfillCanonicalAttachments(options, config, services) {
 
     report.threadsWithEligibleAttachments++
 
-    eligibleAtts.forEach((att) => {
+    eligibleAtts.forEach((item) => {
+      const att = item.att
+      const msg = item.msg
       report.totalEligibleAttachments++
       const fileName =
         typeof att.getName === 'function'
           ? att.getName()
           : att.name || 'unnamed'
-      const cleanName = fileName.trim()
+      const targetName = computeMessageAttachmentName_(
+        fileName,
+        msg,
+        subject,
+        services
+      )
+      const cleanName = targetName.trim()
       const dotIndex = cleanName.lastIndexOf('.')
       const ext =
         dotIndex > 0 ? cleanName.slice(dotIndex + 1).toLowerCase() : 'other'
@@ -5340,9 +5768,9 @@ function auditAndBackfillCanonicalAttachments(options, config, services) {
 
       const newFileBlob =
         typeof att.copyBlob === 'function' ? att.copyBlob() : att
-
+      const altNames = targetName !== fileName ? [fileName] : undefined
       const existingFiles = targetFolder
-        ? collectCandidateDriveFiles_(targetFolder, fileName)
+        ? collectCandidateDriveFiles_(targetFolder, targetName, altNames)
         : null
       const helperFns = {
         getFileHash: getFileHash,
@@ -5359,18 +5787,34 @@ function auditAndBackfillCanonicalAttachments(options, config, services) {
         utils && typeof utils.formatDate === 'function'
           ? utils.formatDate(new Date(), 'GMT', "yyyy-MM-dd'T'HH:mm:ss'Z'")
           : new Date().toISOString()
-      const tagBlock =
-        '[AI_INDEXED] ' +
-        tagDate +
-        '\nDomain: ' +
-        canonicalDomain +
-        '\nSub-label: ' +
-        subLabel +
-        '\nSource: Gmail Attachment Backfill' +
-        '\nThread-ID: ' +
-        threadId +
-        '\nEmail-Subject: ' +
-        subject
+      const fromHeader =
+        msg && typeof msg.getFrom === 'function' ? msg.getFrom() : ''
+      const orgName = fromHeader ? extractSenderOrg_(fromHeader) : ''
+      const msgDateObj =
+        msg && typeof msg.getDate === 'function' ? msg.getDate() : null
+      const docDate =
+        msgDateObj instanceof Date && !Number.isNaN(msgDateObj.getTime())
+          ? msgDateObj.toISOString().slice(0, 10)
+          : ''
+      const tagBlock = formatAiDescriptionBlock_({
+        indexedAt: tagDate,
+        domain: canonicalDomain,
+        subLabel: subLabel,
+        source: 'Gmail Attachment Backfill',
+        org: orgName,
+        docDate: docDate,
+        threadId: threadId,
+        subject: subject,
+        originalName: targetName !== fileName ? fileName : '',
+      })
+      const driveProps = {
+        ai_indexed: 'v2',
+        ai_domain: canonicalDomain,
+        ai_sublabel: subLabel,
+        ai_org: orgName,
+        ai_doc_date: docDate,
+        ai_thread_id: threadId,
+      }
 
       if (foundFile) {
         const desc =
@@ -5401,6 +5845,13 @@ function auditAndBackfillCanonicalAttachments(options, config, services) {
               const nextDesc = desc ? desc + '\n' + tagBlock : tagBlock
               foundFile.setDescription(nextDesc)
               recordDriveFileCoOwner_(foundFile, threadId)
+              if (typeof foundFile.getId === 'function') {
+                setDriveApiPropertiesSafe_(
+                  foundFile.getId(),
+                  driveProps,
+                  services
+                )
+              }
               report.taggedCount++
             } catch {
               // Non-blocking
@@ -5422,9 +5873,16 @@ function auditAndBackfillCanonicalAttachments(options, config, services) {
         report.missingFromDrive++
         if (!isDryRun && targetFolder) {
           try {
+            if (
+              targetName !== fileName &&
+              newFileBlob &&
+              typeof newFileBlob.setName === 'function'
+            ) {
+              newFileBlob.setName(targetName)
+            }
             const finalName = resolveAttachmentName(
               targetFolder,
-              fileName,
+              targetName,
               newFileBlob,
               services
             )
@@ -5434,6 +5892,13 @@ function auditAndBackfillCanonicalAttachments(options, config, services) {
               typeof createdFile.setDescription === 'function'
             ) {
               createdFile.setDescription(tagBlock)
+            }
+            if (createdFile && typeof createdFile.getId === 'function') {
+              setDriveApiPropertiesSafe_(
+                createdFile.getId(),
+                driveProps,
+                services
+              )
             }
             report.backfilledCount++
             report.items.push({
@@ -6029,11 +6494,12 @@ function reclassifyThreadsByQuery(searchQuery, options, config, services) {
         (typeof DriveApp !== 'undefined' ? DriveApp : null)
       if (drive && isCanonicalClassification(classification, cfg)) {
         const oldSubfolder = oldDomain
-          ? resolveTaxonomySubfolderName(oldDomain, oldSubLabel)
+          ? resolveTaxonomySubfolderName(oldDomain, oldSubLabel, cfg)
           : null
         const newSubfolder = resolveTaxonomySubfolderName(
           newDomain,
-          newSubLabel
+          newSubLabel,
+          cfg
         )
 
         // Relocate existing attachments if folder path changed
@@ -6074,9 +6540,18 @@ function reclassifyThreadsByQuery(searchQuery, options, config, services) {
                   typeof att.getName === 'function' ? att.getName() : ''
                 if (!attName || !oldFolder) return
 
+                const canonicalAttName = computeMessageAttachmentName_(
+                  attName,
+                  msg,
+                  classification?.title || '',
+                  services
+                )
+                const altNames =
+                  canonicalAttName !== attName ? [attName] : undefined
                 const existingFiles = collectCandidateDriveFiles_(
                   oldFolder,
-                  attName
+                  canonicalAttName,
+                  altNames
                 )
                 while (
                   existingFiles &&
@@ -7416,6 +7891,12 @@ if (typeof module !== 'undefined' && module.exports) {
     stopAllTriggers,
     isCanonicalClassification,
     resolveTaxonomySubfolderName,
+    sanitizeDriveSegment,
+    extractSenderOrg_,
+    formatCanonicalAttachmentName,
+    computeMessageAttachmentName_,
+    formatAiDescriptionBlock_,
+    setDriveApiPropertiesSafe_,
     evaluateAttachmentEligibility,
     isEligibleAttachment,
     getMessageAttachments_,

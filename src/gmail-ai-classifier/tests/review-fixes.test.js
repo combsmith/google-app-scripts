@@ -2219,8 +2219,8 @@ describe.each([
         }
       )
 
-      expect(zipFileB.getName()).toBe('documents_091500222.zip')
-      expect(oldExtractedFolderB.getName()).toBe('documents_091500222')
+      expect(zipFileB.getName()).toBe('documents (v2).zip')
+      expect(oldExtractedFolderB.getName()).toBe('documents (v2)')
       expect(existingDocsFolderA.createFile).not.toHaveBeenCalled()
       expect(newFolder.createFile).not.toHaveBeenCalled()
     })

@@ -1,7 +1,15 @@
 const {
+  sanitizeDriveSegment,
+  setDriveApiPropertiesSafe_,
+  getFolderPathForFile,
+  isExcludedDriveFile,
   extractFileContentText,
+  buildGeminiInlinePart_,
   analyzeDocumentWithAi,
   applyDualLayerTagsToDriveFile,
+  resolveIngesterSubfolderName,
+  formatInboxCanonicalFilename,
+  autoFileInboxItem,
   extractJsonSubstring,
   parseRetryDelayMs,
   getNotePathForDomain,
@@ -118,7 +126,7 @@ describe('analyzeDocumentWithAi', () => {
     )
     expect(fetch).toHaveBeenNthCalledWith(
       2,
-      expect.stringContaining('gemini-2.0-flash:generateContent'),
+      expect.stringContaining('gemini-2.5-flash-lite:generateContent'),
       expect.any(Object)
     )
   })
@@ -146,14 +154,49 @@ describe('analyzeDocumentWithAi', () => {
     )
     expect(fetch).toHaveBeenNthCalledWith(
       2,
-      expect.stringContaining('gemini-2.0-flash:generateContent'),
+      expect.stringContaining('gemini-2.5-flash-lite:generateContent'),
       expect.any(Object)
     )
     expect(fetch).toHaveBeenNthCalledWith(
       3,
-      expect.stringContaining('gemini-1.5-flash:generateContent'),
+      expect.stringContaining('gemma-4-31b-it:generateContent'),
       expect.any(Object)
     )
+  })
+
+  test('attaches inlineData for PDFs and images <= 15MB and passes folderPath in prompt', () => {
+    const fetch = jest.fn(() =>
+      makeResponse(200, geminiBody('{"canonicalDomain":"02_Finance_Legal"}'))
+    )
+    const pdfFile = {
+      getName: () => 'scan.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 100,
+      getBlob: () => ({ getBytes: () => [1, 2, 3] }),
+    }
+    const res = analyzeDocumentWithAi(
+      'scan.pdf',
+      'scan.pdf',
+      {
+        canonicalDomains: ['02_Finance_Legal'],
+        geminiApiKey: 'k',
+        geminiModels: ['gemini-2.5-flash'],
+      },
+      {
+        UrlFetchApp: { fetch },
+        Utilities: { sleep: jest.fn(), base64Encode: () => 'AQID' },
+        file: pdfFile,
+        folderPath: '00_Inbox',
+      }
+    )
+    expect(res).toEqual({ canonicalDomain: '02_Finance_Legal' })
+    const sentBody = JSON.parse(fetch.mock.calls[0][1].payload)
+    expect(sentBody.contents[0].parts[0].text).toContain(
+      'FOLDER PATH: 00_Inbox'
+    )
+    expect(sentBody.contents[0].parts[1]).toEqual({
+      inlineData: { mimeType: 'application/pdf', data: 'AQID' },
+    })
   })
 
   test('handles 200 response with missing candidates', () => {
@@ -177,10 +220,11 @@ describe('applyDualLayerTagsToDriveFile', () => {
   })
   afterEach(() => jest.restoreAllMocks())
 
-  const Utilities = { formatDate: () => '2026-01-01' }
+  const Utilities = { formatDate: () => '2026-01-01T00:00:00Z' }
   const meta = {
     canonicalDomain: '01_Household',
-    subLabel: 'x',
+    subLabel: 'Household/Property',
+    docDate: '2026-01-01',
     tags: ['a', 'b'],
     people: ['P', 'Acme, Inc.'],
     organization: ['Org, LLC'],
@@ -200,78 +244,59 @@ describe('applyDualLayerTagsToDriveFile', () => {
     )
   }
 
-  test('sets description and inserts front matter into docs with properly escaped JSON arrays', () => {
+  test('sets AI_INDEXED:v2 description and Drive properties without mutating Google Doc body', () => {
     const body = { getText: () => 'text', insertParagraph: jest.fn() }
     const DocumentApp = { openById: () => ({ getBody: () => body }) }
+    const update = jest.fn()
     const file = makeFile({ getMimeType: () => 'gdoc' })
     expect(
       applyDualLayerTagsToDriveFile(file, meta, {
         DocumentApp,
         MimeType,
         Utilities,
+        Drive: { Files: { update } },
       })
     ).toBe(true)
     expect(file.setDescription).toHaveBeenCalledWith(
-      expect.stringContaining('old\n\n[AI_INDEXED]')
+      expect.stringContaining('old\n\n[AI_INDEXED] [AI_INDEXED:v2]')
     )
-    expect(body.insertParagraph).toHaveBeenCalledWith(
-      0,
-      expect.stringContaining('people: ["P","Acme, Inc."]')
+    expect(file.setDescription).toHaveBeenCalledWith(
+      expect.stringContaining('Org: Org, LLC')
     )
-    expect(body.insertParagraph).toHaveBeenCalledWith(
-      0,
-      expect.stringContaining('organization: ["Org, LLC"]')
+    expect(update).toHaveBeenCalledWith(
+      {
+        properties: {
+          ai_indexed: 'v2',
+          ai_domain: '01_Household',
+          ai_sublabel: 'Household/Property',
+          ai_org: 'Org, LLC',
+          ai_doc_date: '2026-01-01',
+        },
+      },
+      'id'
     )
+    expect(body.insertParagraph).not.toHaveBeenCalled()
   })
 
-  test('uses empty description, skips existing marker and header', () => {
-    const body = { getText: () => '---x', insertParagraph: jest.fn() }
-    const DocumentApp = { openById: () => ({ getBody: () => body }) }
+  test('uses empty description and skips existing [AI_INDEXED] marker', () => {
     const file = makeFile({
       getDescription: () => '[AI_INDEXED] already',
       getMimeType: () => 'gdoc',
     })
     expect(
-      applyDualLayerTagsToDriveFile(
-        file,
-        {},
-        { DocumentApp, MimeType, Utilities }
-      )
+      applyDualLayerTagsToDriveFile(file, {}, { MimeType, Utilities })
     ).toBe(true)
     expect(file.setDescription).not.toHaveBeenCalled()
-    expect(body.insertParagraph).not.toHaveBeenCalled()
 
     const f2 = makeFile({ getDescription: () => null })
-    applyDualLayerTagsToDriveFile(f2, meta, { MimeType, Utilities })
+    applyDualLayerTagsToDriveFile(f2, meta, { MimeType, Utilities: {} })
     expect(f2.setDescription).toHaveBeenCalledWith(
-      expect.stringMatching(/^\[AI_INDEXED\]/)
+      expect.stringMatching(/^\[AI_INDEXED\] \[AI_INDEXED:v2\]/)
     )
   })
 
-  test('skips header insertion when existing header has leading whitespace', () => {
-    const body = {
-      getText: () => '  \n\n---\ndomain: "01_Household"\n---',
-      insertParagraph: jest.fn(),
-    }
-    const DocumentApp = { openById: () => ({ getBody: () => body }) }
-    const file = makeFile({
-      getDescription: () => 'desc',
-      getMimeType: () => 'gdoc',
-    })
-    expect(
-      applyDualLayerTagsToDriveFile(file, meta, {
-        DocumentApp,
-        MimeType,
-        Utilities,
-      })
-    ).toBe(true)
-    expect(body.insertParagraph).not.toHaveBeenCalled()
-  })
-
   test('handles non-array metadata tags, people, and organization gracefully', () => {
-    const body = { getText: () => 'text', insertParagraph: jest.fn() }
-    const DocumentApp = { openById: () => ({ getBody: () => body }) }
-    const file = makeFile({ getMimeType: () => 'gdoc' })
+    const file = makeFile({ getMimeType: () => 'gdoc', getId: undefined })
     const nonArrayMeta = {
       canonicalDomain: '01_Household',
       subLabel: 'x',
@@ -281,15 +306,12 @@ describe('applyDualLayerTagsToDriveFile', () => {
     }
     expect(
       applyDualLayerTagsToDriveFile(file, nonArrayMeta, {
-        DocumentApp,
         MimeType,
         Utilities,
       })
     ).toBe(true)
-    expect(file.setDescription).toHaveBeenCalled()
-    expect(body.insertParagraph).toHaveBeenCalledWith(
-      0,
-      expect.stringContaining('people: []')
+    expect(file.setDescription).toHaveBeenCalledWith(
+      expect.stringContaining('Domain: 01_Household')
     )
   })
 
@@ -302,22 +324,6 @@ describe('applyDualLayerTagsToDriveFile', () => {
     expect(
       applyDualLayerTagsToDriveFile(file, meta, { MimeType, Utilities })
     ).toBe(false)
-  })
-
-  test('layer 2 failure is non-fatal', () => {
-    const DocumentApp = {
-      openById: () => {
-        throw new Error('x')
-      },
-    }
-    const file = makeFile({ getMimeType: () => 'gdoc' })
-    expect(
-      applyDualLayerTagsToDriveFile(file, meta, {
-        DocumentApp,
-        MimeType,
-        Utilities,
-      })
-    ).toBe(true)
   })
 })
 
@@ -350,8 +356,19 @@ describe('parseRetryDelayMs', () => {
 })
 
 describe('getNotePathForDomain', () => {
-  test('maps known and unknown domains', () => {
+  test('maps known and unknown domains and supports quarterly sharding', () => {
     expect(getNotePathForDomain('03_Vehicles')).toBe('03_Vehicles/index.md')
+    expect(
+      getNotePathForDomain(
+        '02_Finance_Legal',
+        'Finance/Taxes',
+        '2026-10-15',
+        'quarterly'
+      )
+    ).toBe('02_Finance_Legal/activity/2026-Q4.md')
+    expect(
+      getNotePathForDomain('02_Finance_Legal', '', 'bad-date', 'quarterly')
+    ).toBe('02_Finance_Legal/index.md')
     expect(getNotePathForDomain('nope')).toBeNull()
   })
 })
@@ -466,16 +483,93 @@ describe('config and gitHubSync validation', () => {
   })
   afterEach(() => jest.restoreAllMocks())
 
-  test('getDriveIngesterConfig defaults github repo owner and name to empty string', () => {
+  test('getDriveIngesterConfig parses defaults, GEMINI_MODELS, CUSTOM_SUBLABEL_FOLDER_MAP, and EXCLUDED_DRIVE_FOLDERS', () => {
     global.PropertiesService = {
       getScriptProperties: () => ({
-        getProperty: () => null,
+        getProperty: (k) => {
+          if (k === 'GEMINI_MODELS') return 'gemini-2.5-flash, gemma-4-31b-it'
+          if (k === 'CUSTOM_SUBLABEL_FOLDER_MAP')
+            return '{"Tech/Alerts":"System_Archives"}'
+          if (k === 'EXCLUDED_DRIVE_FOLDERS') return 'Device_Backups, Tasker'
+          return null
+        },
       }),
     }
     const config = getDriveIngesterConfig()
     expect(config.githubRepoOwner).toBe('')
     expect(config.githubRepoName).toBe('')
     expect(config.githubToken).toBe('')
+    expect(config.inboxFolderName).toBe('00_Inbox')
+    expect(config.noteLogSharding).toBe('quarterly')
+    expect(config.geminiModels).toEqual(['gemini-2.5-flash', 'gemma-4-31b-it'])
+    expect(config.customSublabelFolderMap).toEqual({
+      'Tech/Alerts': 'System_Archives',
+    })
+    expect(config.excludedFolders).toEqual(['Device_Backups', 'Tasker'])
+
+    global.PropertiesService = {
+      getScriptProperties: () => ({
+        getProperty: (k) =>
+          k === 'CUSTOM_SUBLABEL_FOLDER_MAP' ? '{bad-json' : null,
+      }),
+    }
+    const configDefaults = getDriveIngesterConfig()
+    expect(configDefaults.customSublabelFolderMap).toEqual({})
+    expect(console.warn).toHaveBeenCalled()
+  })
+
+  test('gitHubSync initializes 404 quarterly shards with 3-layer header and inserts into </details>', () => {
+    const { insertEntryIntoLogSection } = require('../gitHubSync.gs')
+    expect(insertEntryIntoLogSection('', '')).toBe('')
+    expect(insertEntryIntoLogSection('', 'entry')).toBe('entry')
+    expect(insertEntryIntoLogSection('body', '')).toBe('body')
+    const merged = insertEntryIntoLogSection(
+      '# Doc\n## 3. Ingested Activity Logs\n<details open><summary><b>Activity Logs</b></summary>\n</details>\n',
+      '### 2026-10-01 — Item'
+    )
+    expect(merged).toContain('### 2026-10-01 — Item\n</details>')
+    expect(insertEntryIntoLogSection('# Plain Doc', '### Entry')).toContain(
+      '# Plain Doc\n### Entry'
+    )
+
+    global.PropertiesService = {
+      getScriptProperties: () => ({
+        getProperty: (k) => {
+          if (k === 'GITHUB_PAT') return 'tok'
+          if (k === 'GITHUB_REPO_OWNER') return 'owner'
+          if (k === 'GITHUB_REPO_NAME') return 'repo'
+          return null
+        },
+      }),
+    }
+    global.Utilities = {
+      formatDate: () => '2026-10-01',
+      base64Encode: (b) => Buffer.from(b).toString('base64'),
+      base64Decode: (s) => Buffer.from(s, 'base64'),
+      newBlob: (v) => ({
+        getBytes: () => Buffer.from(String(v)),
+        getDataAsString: () => Buffer.from(v).toString('utf8'),
+      }),
+    }
+    global.UrlFetchApp = {
+      fetch: jest
+        .fn()
+        .mockReturnValueOnce(makeResponse(404, 'Not found'))
+        .mockReturnValueOnce(makeResponse(201, '{}')),
+    }
+    const ok = appendMarkdownEntryToGitHubRepo(
+      '02_Finance_Legal/activity/2026-Q4.md',
+      '### 2026-10-01 — [Test](http://u)',
+      'feat: add test'
+    )
+    expect(ok).toBe(true)
+    const putPayload = JSON.parse(
+      global.UrlFetchApp.fetch.mock.calls[1][1].payload
+    )
+    const decoded = Buffer.from(putPayload.content, 'base64').toString('utf8')
+    expect(decoded).toContain('02_Finance_Legal — 2026-Q4')
+    expect(decoded).toContain('## 3. Ingested Activity Logs')
+    expect(decoded).toContain('### 2026-10-01 — [Test](http://u)')
   })
 
   test('appendMarkdownEntryToGitHubRepo returns false when destination repo coordinates are missing', () => {
@@ -728,5 +822,356 @@ describe('processDriveFilesWithAiIngester runner & functional validation', () =>
     expect(newTrigger).toHaveBeenCalledWith('processDriveFilesWithAiIngester')
     expect(everyMinutes).toHaveBeenCalledWith(15)
     expect(create).toHaveBeenCalled()
+  })
+})
+
+describe('v2 ingester helpers: sanitization, Drive properties, inline binary, folder exclusion, & 00_Inbox auto-filing', () => {
+  beforeEach(() => {
+    jest.spyOn(console, 'warn').mockImplementation(() => {})
+    jest.spyOn(console, 'log').mockImplementation(() => {})
+  })
+  afterEach(() => jest.restoreAllMocks())
+
+  test('sanitizeDriveSegment removes reserved chars and truncates cleanly', () => {
+    expect(sanitizeDriveSegment(null)).toBe('')
+    expect(sanitizeDriveSegment('  $100 / Invoice: "Q4"?  ')).toBe(
+      '100 Invoice Q4'
+    )
+    expect(
+      sanitizeDriveSegment('Alpha Beta Gamma Delta Epsilon Zeta Eta', 24)
+    ).toBe('Alpha Beta Gamma Delta')
+    expect(sanitizeDriveSegment('Superlongtokenwithoutspaces', 10)).toBe(
+      'Superlongt'
+    )
+  })
+
+  test('setDriveApiPropertiesSafe_ enforces UTF-8 limits and catches errors', () => {
+    expect(setDriveApiPropertiesSafe_('', { a: '1' })).toBe(false)
+    expect(
+      setDriveApiPropertiesSafe_(
+        'f1',
+        { '': '1', blank: '' },
+        {
+          Drive: { Files: { update: jest.fn() } },
+        }
+      )
+    ).toBe(false)
+
+    const update = jest.fn()
+    expect(
+      setDriveApiPropertiesSafe_(
+        'f1',
+        { k: 'é'.repeat(80) },
+        { Drive: { Files: { update } } }
+      )
+    ).toBe(true)
+    expect(
+      Buffer.byteLength('k' + update.mock.calls[0][0].properties.k, 'utf8')
+    ).toBeLessThanOrEqual(120)
+
+    expect(
+      setDriveApiPropertiesSafe_(
+        'f2',
+        { k: 'v' },
+        {
+          Drive: {
+            Files: {
+              update: () => {
+                throw new Error('api error')
+              },
+            },
+          },
+        }
+      )
+    ).toBe(false)
+    expect(console.warn).toHaveBeenCalled()
+  })
+
+  test('getFolderPathForFile and isExcludedDriveFile walk ancestors and skip excluded subtrees', () => {
+    const mkIter = (list) => {
+      let i = 0
+      return { hasNext: () => i < list.length, next: () => list[i++] }
+    }
+    const myDrive = { getName: () => 'My Drive', getParents: () => mkIter([]) }
+    const domain = {
+      getName: () => '05_Tech_Infrastructure',
+      getParents: () => mkIter([myDrive]),
+    }
+    const backup = {
+      getName: () => 'Device_Backups',
+      getParents: () => mkIter([domain]),
+    }
+    const f = { getParents: () => mkIter([backup]) }
+    expect(getFolderPathForFile(f)).toEqual([
+      '05_Tech_Infrastructure',
+      'Device_Backups',
+    ])
+    expect(isExcludedDriveFile(f, {})).toBe(true)
+    expect(
+      isExcludedDriveFile(
+        { getParents: () => mkIter([{ getName: () => '00_Inbox' }]) },
+        { excludedFolders: ['System_Archives'] }
+      )
+    ).toBe(false)
+  })
+
+  test('buildGeminiInlinePart_ validates mime, <=15MB threshold, empty blobs, and errors', () => {
+    const utils = { base64Encode: () => 'AQID' }
+    expect(buildGeminiInlinePart_(null, { Utilities: utils })).toBeNull()
+    expect(
+      buildGeminiInlinePart_(
+        { getMimeType: () => 'application/pdf' },
+        { Utilities: {} }
+      )
+    ).toBeNull()
+    expect(
+      buildGeminiInlinePart_(
+        { getMimeType: () => 'text/plain' },
+        { Utilities: utils }
+      )
+    ).toBeNull()
+    expect(
+      buildGeminiInlinePart_(
+        {
+          getMimeType: () => 'image/png',
+          getSize: () => 20 * 1024 * 1024,
+        },
+        { Utilities: utils }
+      )
+    ).toBeNull()
+    expect(
+      buildGeminiInlinePart_(
+        {
+          getMimeType: () => 'application/pdf',
+          getBlob: () => ({ getBytes: () => [] }),
+        },
+        { Utilities: utils }
+      )
+    ).toBeNull()
+    expect(
+      buildGeminiInlinePart_(
+        {
+          getName: () => 'bad.pdf',
+          getMimeType: () => 'application/pdf',
+          getSize: () => 100,
+          getBlob: () => {
+            throw new Error('blob err')
+          },
+        },
+        { Utilities: utils }
+      )
+    ).toBeNull()
+    expect(console.warn).toHaveBeenCalled()
+  })
+
+  test('resolveIngesterSubfolderName & formatInboxCanonicalFilename cover custom overrides, evergreen docs, and dated records', () => {
+    const cfg = {
+      customSublabelFolderMap: {
+        'Tech/Alerts': 'System_Archives',
+        'Family/School/*': 'Kids_Students',
+      },
+    }
+    expect(
+      resolveIngesterSubfolderName('05_Tech_Infrastructure', 'Tech/Alerts', cfg)
+    ).toBe('System_Archives')
+    expect(
+      resolveIngesterSubfolderName(
+        '04_Family_Health',
+        'Family/School/Jordan',
+        cfg
+      )
+    ).toBe('Kids_Students')
+    expect(
+      resolveIngesterSubfolderName('02_Finance_Legal', 'Finance/Taxes', cfg)
+    ).toBe('Taxes')
+    expect(resolveIngesterSubfolderName('06_Work_Career')).toBe('Career_Search')
+    expect(resolveIngesterSubfolderName('99_Other')).toBe('Primary_House')
+
+    expect(
+      formatInboxCanonicalFilename(
+        'Notes',
+        'application/vnd.google-apps.document',
+        { organization: ['Acme'], title: 'Emergency Plan' },
+        new Date('2026-10-01T12:00:00Z'),
+        {}
+      )
+    ).toBe('Acme \u2014 Emergency Plan')
+
+    expect(
+      formatInboxCanonicalFilename(
+        '',
+        'application/vnd.google-apps.document',
+        { organization: 'Acme', title: 'Acme Handbook', docKind: 'evergreen' },
+        null,
+        {}
+      )
+    ).toBe('Acme Handbook')
+
+    expect(
+      formatInboxCanonicalFilename(
+        'scan.pdf',
+        'application/pdf',
+        { docDate: '2026-10-02', organization: ['City Water'], title: 'Bill' },
+        new Date('2026-10-03T12:00:00Z'),
+        {}
+      )
+    ).toBe('2026-10-02 - City Water - Bill.pdf')
+
+    expect(
+      formatInboxCanonicalFilename(
+        'receipt.jpg',
+        'image/jpeg',
+        { title: 'Hardware Receipt' },
+        new Date('2026-10-05T12:00:00Z'),
+        { Utilities: { formatDate: () => '2026-10-05' } }
+      )
+    ).toBe('2026-10-05 - Household - Hardware Receipt.jpg')
+  })
+
+  test('autoFileInboxItem skips files outside 00_Inbox and renames/moves Inbox files with (v2) collision safety', () => {
+    expect(autoFileInboxItem(null, {}, {}, {})).toEqual({
+      moved: false,
+      reason: 'missing-drive-or-file',
+    })
+
+    const mkIter = (list) => {
+      let i = 0
+      return { hasNext: () => i < list.length, next: () => list[i++] }
+    }
+    const notInboxFile = {
+      getParents: () => mkIter([{ getName: () => 'Taxes' }]),
+    }
+    expect(autoFileInboxItem(notInboxFile, {}, {}, { DriveApp: {} })).toEqual({
+      moved: false,
+      reason: 'not-in-inbox',
+    })
+
+    const makeMockDir = (name, existingFiles = new Set()) => {
+      const subs = new Map()
+      return {
+        getName: () => name,
+        getFoldersByName: (n) => mkIter(subs.has(n) ? [subs.get(n)] : []),
+        createFolder: (n) => {
+          const child = makeMockDir(n)
+          subs.set(n, child)
+          return child
+        },
+        getFilesByName: (fn) =>
+          mkIter(existingFiles.has(fn) ? [{ getName: () => fn }] : []),
+      }
+    }
+
+    const rootDir = makeMockDir('Root')
+    const taxesDir = makeMockDir(
+      'Taxes',
+      new Set([
+        '2026-10-10 - IRS - Notice.pdf',
+        '2026-10-10 - IRS - Notice (v2).pdf',
+      ])
+    )
+    const finDir = rootDir.createFolder('02_Finance_Legal')
+    finDir.getFoldersByName = (n) => mkIter(n === 'Taxes' ? [taxesDir] : [])
+
+    const setName = jest.fn()
+    const moveTo = jest.fn()
+    const inboxFile = {
+      getName: () => 'scan001.pdf',
+      getMimeType: () => 'application/pdf',
+      getLastUpdated: () => new Date('2026-10-10T12:00:00Z'),
+      getParents: () => mkIter([{ getName: () => '00_Inbox' }]),
+      setName,
+      moveTo,
+    }
+    const res = autoFileInboxItem(
+      inboxFile,
+      {
+        canonicalDomain: '02_Finance_Legal',
+        subLabel: 'Finance/Taxes',
+        docDate: '2026-10-10',
+        organization: ['IRS'],
+        title: 'Notice',
+      },
+      {
+        canonicalDomains: ['02_Finance_Legal'],
+        driveRootFolderName: 'HouseDocs',
+      },
+      {
+        DriveApp: {
+          getRootFolder: () => ({
+            getFoldersByName: () => mkIter([]),
+            createFolder: () => rootDir,
+          }),
+        },
+      }
+    )
+    expect(res).toEqual({
+      moved: true,
+      domain: '02_Finance_Legal',
+      subfolder: 'Taxes',
+      fileName: '2026-10-10 - IRS - Notice (v3).pdf',
+    })
+    expect(setName).toHaveBeenCalledWith('2026-10-10 - IRS - Notice (v3).pdf')
+    expect(moveTo).toHaveBeenCalledWith(taxesDir)
+
+    const noFilesDest = { getName: () => 'Primary_House' }
+    const idFolder = {
+      getName: () => '01_Household',
+      getFoldersByName: () => mkIter([noFilesDest]),
+      createFolder: () => noFilesDest,
+    }
+    const folderByIdRoot = {
+      getFoldersByName: () => mkIter([idFolder]),
+      createFolder: () => idFolder,
+    }
+    const inboxFile2 = {
+      getName: () => 'plain.txt',
+      getMimeType: () => 'text/plain',
+      getLastUpdated: () => new Date('2026-10-10T12:00:00Z'),
+      getParents: () => mkIter([{ getName: () => '00_Inbox' }]),
+      setName: jest.fn(),
+      moveTo: jest.fn(),
+    }
+    const res2 = autoFileInboxItem(
+      inboxFile2,
+      { canonicalDomain: 'unknown', organization: ['Acme'], title: 'plain' },
+      { driveRootFolderId: 'shared-root-id' },
+      { DriveApp: { getFolderById: () => folderByIdRoot } }
+    )
+    expect(res2.moved).toBe(true)
+    expect(res2.domain).toBe('01_Household')
+
+    const cleanDest = makeMockDir('Primary_House')
+    const inboxFile3 = {
+      getName: () => 'unique.txt',
+      getMimeType: () => 'text/plain',
+      getLastUpdated: () => new Date('2026-10-11T12:00:00Z'),
+      getParents: () => mkIter([{ getName: () => '00_Inbox' }]),
+      setName: jest.fn(),
+      moveTo: jest.fn(),
+    }
+    const res3 = autoFileInboxItem(
+      inboxFile3,
+      {
+        canonicalDomain: '01_Household',
+        organization: ['Acme'],
+        title: 'Unique Note',
+      },
+      { canonicalDomains: ['01_Household'] },
+      {
+        DriveApp: {
+          getRootFolder: () => ({
+            getFoldersByName: () =>
+              mkIter([
+                {
+                  getFoldersByName: () => mkIter([cleanDest]),
+                  createFolder: () => cleanDest,
+                },
+              ]),
+            createFolder: () => cleanDest,
+          }),
+        },
+      }
+    )
+    expect(res3.fileName).toBe('2026-10-11 - Acme - Unique Note.txt')
   })
 })

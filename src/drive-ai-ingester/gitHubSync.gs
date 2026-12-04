@@ -161,12 +161,27 @@ function executeGitHubCommit(filePath, entryContent, commitMessage, config) {
         return 'IDEMPOTENT_SKIP'
       }
     } else if (statusCode === 404) {
+      var parts = String(filePath || '')
+        .split('/')
+        .filter(Boolean)
+      var rawTopic = parts.length > 0 ? parts[0] : 'Ingested Records'
+      var shardName =
+        parts.length > 1
+          ? parts[parts.length - 1].replace(/\.[^.]+$/, '')
+          : 'index'
+      var title =
+        shardName && shardName !== 'index'
+          ? rawTopic + ' — ' + shardName
+          : rawTopic
       existingContent =
         '---\ntitle: ' +
-        filePath.split('/')[0] +
+        title +
         '\ncreated: ' +
         Utilities.formatDate(new Date(), 'GMT', 'yyyy-MM-dd') +
-        '\nnotebook: self-private\nsection: index\n---\n\n## Key References & Logs\n'
+        '\nnotebook: self-private\nsection: activity\n---\n\n' +
+        '# ' +
+        title +
+        '\n\n## 3. Ingested Activity Logs\n<details open><summary><b>Activity Logs</b></summary>\n</details>\n'
     } else {
       console.error(
         '[gitHubSync] GitHub GET HTTP ' +
@@ -177,7 +192,10 @@ function executeGitHubCommit(filePath, entryContent, commitMessage, config) {
       return false
     }
 
-    var updatedContent = existingContent + '\n' + entryContent
+    var updatedContent = insertEntryIntoLogSection(
+      existingContent,
+      entryContent
+    )
 
     // Rule 6 Guard: refuse to commit an entry that already shows U+FFFD mojibake.
     assertClean_(entryContent, 'new entry for ' + filePath)
@@ -235,10 +253,36 @@ function executeGitHubCommit(filePath, entryContent, commitMessage, config) {
   return false
 }
 
+function insertEntryIntoLogSection(fullContent, newEntry) {
+  if (!fullContent && !newEntry) return ''
+  if (!fullContent) return String(newEntry)
+  if (!newEntry) return String(fullContent)
+
+  var section3Marker = '## 3. Ingested Activity'
+  var section3Index = fullContent.indexOf(section3Marker)
+  var detailsMarker = '</details>'
+  var detailsIndex =
+    section3Index !== -1
+      ? fullContent.indexOf(detailsMarker, section3Index)
+      : fullContent.indexOf(detailsMarker)
+
+  if (detailsIndex !== -1) {
+    return (
+      fullContent.substring(0, detailsIndex) +
+      newEntry +
+      '\n' +
+      fullContent.substring(detailsIndex)
+    )
+  }
+
+  return fullContent + '\n' + newEntry
+}
+
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     appendMarkdownEntryToGitHubRepo: appendMarkdownEntryToGitHubRepo,
     executeGitHubCommit: executeGitHubCommit,
+    insertEntryIntoLogSection: insertEntryIntoLogSection,
     assertClean_: assertClean_,
     assertNoAsciiReplacement_: assertNoAsciiReplacement_,
     RULE6_PATTERNS: RULE6_PATTERNS,
