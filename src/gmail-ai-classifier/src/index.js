@@ -3758,6 +3758,54 @@ const SUBLABEL_TO_FOLDER_MAP = {
   'community/sponsorship': 'Volunteering',
 }
 
+const V2_NEW_SUBLABEL_MAP_KEYS_ = {
+  'household/deliveries': true,
+  'household/packages': true,
+  'family/eob': true,
+  'family/eobs': true,
+  'family/insurance-eobs': true,
+  'family/couple': true,
+  'community/volunteering': true,
+  'community/sponsorship': true,
+}
+
+const V2_NEW_CANONICAL_SUBFOLDERS_ = {
+  Reference_Library: true,
+  Insurance_EOBs: true,
+  Tractors_Trailers: true,
+  Archive_Vehicles: true,
+  Kids_Students: true,
+  Device_Backups: true,
+  System_Archives: true,
+  Volunteering: true,
+}
+
+function hasBuiltInSublabelMapping_(normalized, options) {
+  if (!SUBLABEL_TO_FOLDER_MAP[normalized]) return false
+  if (
+    options &&
+    options.preV2Routing === true &&
+    V2_NEW_SUBLABEL_MAP_KEYS_[normalized]
+  ) {
+    return false
+  }
+  return true
+}
+
+function findCanonicalSubfolderMatch_(canonicalDomain, sanitized, options) {
+  const knownSubfolders = CANONICAL_TAXONOMY_SUBFOLDERS[canonicalDomain] || []
+  const preV2 = Boolean(options && options.preV2Routing === true)
+  const target = sanitized.toLowerCase()
+  return (
+    knownSubfolders.find((sf) => {
+      if (sf.toLowerCase() !== target) return false
+      if (!preV2) return true
+      if (V2_NEW_CANONICAL_SUBFOLDERS_[sf]) return false
+      return !(canonicalDomain === '03_Vehicles' && sf === 'Insurance')
+    }) || null
+  )
+}
+
 /**
  * Validates whether an email classification represents a canonical domain.
  * Non-canonical emails (promotions, newsletters, spam) return null/empty for canonicalDomain.
@@ -3808,7 +3856,7 @@ function resolveTaxonomySubfolderName(canonicalDomain, subLabel, options) {
       return customMatch
     }
 
-    if (SUBLABEL_TO_FOLDER_MAP[normalized]) {
+    if (hasBuiltInSublabelMapping_(normalized, options)) {
       return SUBLABEL_TO_FOLDER_MAP[normalized]
     }
 
@@ -3837,9 +3885,10 @@ function resolveTaxonomySubfolderName(canonicalDomain, subLabel, options) {
     const subPart = (parts.length > 1 ? parts[1] : parts[0]).trim()
     const sanitized = subPart.replace(/[-\s]+/g, '_')
 
-    const knownSubfolders = CANONICAL_TAXONOMY_SUBFOLDERS[canonicalDomain] || []
-    const match = knownSubfolders.find(
-      (sf) => sf.toLowerCase() === sanitized.toLowerCase()
+    const match = findCanonicalSubfolderMatch_(
+      canonicalDomain,
+      sanitized,
+      options
     )
     if (match) return match
 
@@ -4137,6 +4186,30 @@ function parseStoredAiDescription_(desc) {
   return out
 }
 
+function readRepairLiveDescription_(file, fallbackDesc, foundId) {
+  if (file && typeof file.getDescription === 'function') {
+    try {
+      const currentDesc = file.getDescription()
+      return {
+        ok: true,
+        desc:
+          typeof currentDesc === 'string' && currentDesc
+            ? currentDesc
+            : fallbackDesc || '',
+      }
+    } catch (err) {
+      console.warn(
+        '[repairIndexedFileProperties_] Could not read description for ' +
+          foundId +
+          ': ' +
+          err.message
+      )
+      return { ok: false, desc: '' }
+    }
+  }
+  return { ok: true, desc: (file && file.description) || fallbackDesc || '' }
+}
+
 function repairIndexedFileProperties_(
   file,
   desc,
@@ -4181,20 +4254,14 @@ function repairIndexedFileProperties_(
   }
 
   const existing = (fileMeta && fileMeta.properties) || {}
-  let liveDesc = desc || ''
-  if (file && typeof file.getDescription === 'function') {
-    try {
-      const currentDesc = file.getDescription()
-      if (typeof currentDesc === 'string' && currentDesc) {
-        liveDesc = currentDesc
-      }
-    } catch {
-      // Fall back to caller-supplied description when live read fails
-    }
+  const descRead = readRepairLiveDescription_(file, desc, foundId)
+  if (!descRead.ok) {
+    return 'error'
   }
+  const liveDesc = descRead.desc
   const parsed = parseStoredAiDescription_(liveDesc)
-  const sharedWithOthers = isDriveFileSharedWithOtherThreads_(
-    file,
+  const sharedWithOthers = isDescriptionSharedWithOtherThreads_(
+    liveDesc,
     currentThreadId
   )
   const targetDomain =
@@ -5398,6 +5465,11 @@ function resolveLegacySubfolderCandidates_(
       customSublabelFolderMap: null,
       allowDynamicSubfolders: true,
     }),
+    Object.assign({}, cfg, {
+      customSublabelFolderMap: null,
+      preV2Routing: true,
+      allowDynamicSubfolders: true,
+    }),
   ]
   const candidates = []
   for (let i = 0; i < variants.length; i++) {
@@ -5565,6 +5637,106 @@ function relocateLegacyBackfillFileIfOwned_(
   })
 }
 
+function pushUniqueZipStem_(stems, rawZipName) {
+  const clean = String(rawZipName || '').trim()
+  if (!clean.toLowerCase().endsWith('.zip')) return
+  const stem = clean.slice(0, -4)
+  if (stem && stems.indexOf(stem) === -1) {
+    stems.push(stem)
+  }
+}
+
+function collectCandidateLegacyZipStems_(
+  foundZipFile,
+  destZipStem,
+  lookupSpec
+) {
+  const stems = []
+  if (destZipStem) {
+    stems.push(destZipStem)
+    const unversioned = destZipStem.replace(/ \(v\d+\)$/i, '')
+    if (unversioned && stems.indexOf(unversioned) === -1) {
+      stems.push(unversioned)
+    }
+  }
+  const desc =
+    typeof foundZipFile.getDescription === 'function'
+      ? foundZipFile.getDescription() || ''
+      : ''
+  const parsedOrig = desc ? parseStoredAiDescription_(desc).originalName : ''
+  pushUniqueZipStem_(stems, parsedOrig)
+  pushUniqueZipStem_(stems, lookupSpec && lookupSpec.fileName)
+  pushUniqueZipStem_(stems, lookupSpec && lookupSpec.targetName)
+  return stems
+}
+
+function hasZipArchiveWithStemInFolder_(folder, stem) {
+  if (!folder || !stem || typeof folder.getFilesByName !== 'function') {
+    return false
+  }
+  const iter = folder.getFilesByName(stem + '.zip')
+  return Boolean(iter && typeof iter.hasNext === 'function' && iter.hasNext())
+}
+
+function retryStemsInLegacyFolder_(
+  legacyFolder,
+  targetFolder,
+  stems,
+  destZipStem
+) {
+  for (let j = 0; j < stems.length; j++) {
+    const stem = stems[j]
+    if (!hasZipArchiveWithStemInFolder_(legacyFolder, stem)) {
+      relocateZipExtractedFolder_(
+        legacyFolder,
+        targetFolder,
+        stem,
+        destZipStem,
+        false
+      )
+    }
+  }
+}
+
+function retryOrphanedLegacyZipCompanion_(
+  foundFile,
+  targetFolder,
+  legacyFolders,
+  lookupSpec,
+  services
+) {
+  if (
+    lookupSpec.isDryRun ||
+    !targetFolder ||
+    !legacyFolders ||
+    legacyFolders.length === 0
+  ) {
+    return
+  }
+  const curZipName =
+    typeof foundFile.getName === 'function' ? foundFile.getName() || '' : ''
+  if (!curZipName.toLowerCase().endsWith('.zip')) return
+  const destZipStem = curZipName.slice(0, -4)
+  const stems = collectCandidateLegacyZipStems_(
+    foundFile,
+    destZipStem,
+    lookupSpec
+  )
+  withDriveAttachmentLock_(services, function () {
+    if (isDriveFileSharedWithOtherThreads_(foundFile, lookupSpec.threadId)) {
+      return
+    }
+    for (let i = 0; i < legacyFolders.length; i++) {
+      retryStemsInLegacyFolder_(
+        legacyFolders[i].folder,
+        targetFolder,
+        stems,
+        destZipStem
+      )
+    }
+  })
+}
+
 function findBackfillAttachmentAcrossFolders_(
   targetFolder,
   legacyFolders,
@@ -5579,6 +5751,13 @@ function findBackfillAttachmentAcrossFolders_(
     lookupSpec.helperFns
   )
   if (foundInTarget) {
+    retryOrphanedLegacyZipCompanion_(
+      foundInTarget,
+      targetFolder,
+      legacyFolders,
+      lookupSpec,
+      services
+    )
     return { file: foundInTarget, effectiveSubfolder: null }
   }
   for (let i = 0; i < legacyFolders.length; i++) {
@@ -5612,41 +5791,265 @@ function findBackfillAttachmentAcrossFolders_(
   return { file: null, effectiveSubfolder: null }
 }
 
-function backfillRepairExistingFile_(
-  foundFile,
-  desc,
-  driveProps,
-  threadId,
-  services
+function pushBackfillReportItem_(report, itemCtx, status, extra) {
+  const row = {
+    threadId: itemCtx.threadId,
+    subject: itemCtx.subject,
+    fileName: itemCtx.fileName,
+    fileSizeKb: itemCtx.fileSizeKb,
+    mimeType: itemCtx.mimeType,
+    extension: itemCtx.ext,
+    domain: itemCtx.canonicalDomain,
+    subfolder: itemCtx.subfolder,
+    status: status,
+  }
+  if (extra && extra.error) {
+    row.error = extra.error
+  }
+  report.items.push(row)
+}
+
+function extractBackfillAttachmentMetrics_(att, msg, subject, services) {
+  const fileName =
+    typeof att.getName === 'function' ? att.getName() : att.name || 'unnamed'
+  const targetName = computeMessageAttachmentName_(
+    fileName,
+    msg,
+    subject,
+    services
+  )
+  const cleanName = targetName.trim()
+  const dotIndex = cleanName.lastIndexOf('.')
+  const ext =
+    dotIndex > 0 ? cleanName.slice(dotIndex + 1).toLowerCase() : 'other'
+
+  let fileSize = extractFileSize_(att)
+  if (!fileSize && typeof att.getBytes === 'function') {
+    const b = att.getBytes()
+    fileSize = b ? b.length : 0
+  }
+  const fileSizeKb = Math.round((fileSize / 1024) * 10) / 10
+  const mimeType =
+    typeof att.getContentType === 'function'
+      ? att.getContentType()
+      : att.contentType || ''
+
+  return {
+    fileName: fileName,
+    targetName: targetName,
+    ext: ext,
+    fileSizeKb: fileSizeKb,
+    mimeType: mimeType,
+    newFileBlob: typeof att.copyBlob === 'function' ? att.copyBlob() : att,
+    altNames: targetName !== fileName ? [fileName] : undefined,
+  }
+}
+
+function recordThreadLookupErrorItems_(
+  report,
+  eligibleAtts,
+  threadCtx,
+  services,
+  errMessage
 ) {
-  return withDriveAttachmentLock_(services, function () {
-    recordDriveFileCoOwner_(foundFile, threadId)
-    return repairIndexedFileProperties_(
-      foundFile,
-      desc,
-      driveProps,
-      threadId,
+  report.threadsWithEligibleAttachments++
+  eligibleAtts.forEach((item) => {
+    report.totalEligibleAttachments++
+    const meta = extractBackfillAttachmentMetrics_(
+      item.att,
+      item.msg,
+      threadCtx.subject,
       services
+    )
+    report.eligibleByType[meta.ext] = (report.eligibleByType[meta.ext] || 0) + 1
+    pushBackfillReportItem_(
+      report,
+      {
+        threadId: threadCtx.threadId,
+        subject: threadCtx.subject,
+        fileName: meta.fileName,
+        fileSizeKb: meta.fileSizeKb,
+        mimeType: meta.mimeType,
+        ext: meta.ext,
+        canonicalDomain: threadCtx.canonicalDomain,
+        subfolder: threadCtx.subfolderName,
+      },
+      'LOOKUP_ERROR',
+      { error: errMessage }
     )
   })
 }
 
-function tagUntaggedExistingBackfillFile_(
+function isAlreadyIndexedSafe_(file) {
+  try {
+    const desc =
+      file && typeof file.getDescription === 'function'
+        ? file.getDescription() || ''
+        : ''
+    return Boolean(desc && desc.includes('[AI_INDEXED]'))
+  } catch {
+    return false
+  }
+}
+
+function repairIndexedFileUnderLock_(
   foundFile,
-  desc,
-  tagBlock,
-  threadId,
-  driveProps,
+  liveDesc,
+  itemCtx,
+  report,
   services
 ) {
-  withDriveAttachmentLock_(services, function () {
-    const nextDesc = desc ? desc + '\n' + tagBlock : tagBlock
-    foundFile.setDescription(nextDesc)
-    recordDriveFileCoOwner_(foundFile, threadId)
-    if (typeof foundFile.getId === 'function') {
-      setDriveApiPropertiesSafe_(foundFile.getId(), driveProps, services)
+  recordDriveFileCoOwner_(foundFile, itemCtx.threadId)
+  if (
+    repairIndexedFileProperties_(
+      foundFile,
+      liveDesc,
+      itemCtx.driveProps,
+      itemCtx.threadId,
+      services
+    ) === 'repaired'
+  ) {
+    report.propertiesRepaired++
+  }
+  report.alreadyStoredAndTagged++
+  pushBackfillReportItem_(report, itemCtx, 'ALREADY_STORED_AND_TAGGED')
+}
+
+function tagUntaggedFileUnderLock_(
+  foundFile,
+  liveDesc,
+  itemCtx,
+  report,
+  services
+) {
+  if (typeof foundFile.setDescription !== 'function') {
+    report.alreadyStoredUntagged++
+    pushBackfillReportItem_(report, itemCtx, 'TAG_ERROR', {
+      error: 'File description is not writable',
+    })
+    return
+  }
+  const nextDesc = liveDesc
+    ? liveDesc + '\n' + itemCtx.tagBlock
+    : itemCtx.tagBlock
+  foundFile.setDescription(nextDesc)
+  recordDriveFileCoOwner_(foundFile, itemCtx.threadId)
+  if (typeof foundFile.getId === 'function') {
+    setDriveApiPropertiesSafe_(foundFile.getId(), itemCtx.driveProps, services)
+  }
+  report.alreadyStoredUntagged++
+  report.taggedCount++
+  pushBackfillReportItem_(report, itemCtx, 'TAGGED_EXISTING')
+}
+
+function reconcileFoundBackfillFileLive_(foundFile, itemCtx, report, services) {
+  let sawIndexed = null
+  try {
+    withDriveAttachmentLock_(services, function () {
+      const liveDesc =
+        typeof foundFile.getDescription === 'function'
+          ? foundFile.getDescription() || ''
+          : ''
+      sawIndexed = liveDesc.includes('[AI_INDEXED]')
+      if (sawIndexed) {
+        repairIndexedFileUnderLock_(
+          foundFile,
+          liveDesc,
+          itemCtx,
+          report,
+          services
+        )
+        return
+      }
+      tagUntaggedFileUnderLock_(foundFile, liveDesc, itemCtx, report, services)
+    })
+  } catch (err) {
+    const alreadyIndexed =
+      sawIndexed !== null ? sawIndexed : isAlreadyIndexedSafe_(foundFile)
+    if (alreadyIndexed) {
+      console.warn(
+        '[auditAndBackfillCanonicalAttachments] Could not repair properties: ' +
+          err.message
+      )
+      report.alreadyStoredAndTagged++
+      pushBackfillReportItem_(report, itemCtx, 'ALREADY_STORED_AND_TAGGED')
+      return
     }
-  })
+    report.alreadyStoredUntagged++
+    pushBackfillReportItem_(report, itemCtx, 'TAG_ERROR', {
+      error: err.message,
+    })
+  }
+}
+
+function createOrReconcileMissingBackfillFileLive_(
+  targetFolder,
+  legacyFolders,
+  lookupSpec,
+  itemCtx,
+  report,
+  services
+) {
+  try {
+    withDriveAttachmentLock_(services, function () {
+      const recheck = findBackfillAttachmentAcrossFolders_(
+        targetFolder,
+        legacyFolders,
+        lookupSpec,
+        services
+      )
+      if (recheck && recheck.file) {
+        const liveItemCtx = recheck.effectiveSubfolder
+          ? Object.assign({}, itemCtx, {
+              subfolder: recheck.effectiveSubfolder,
+            })
+          : itemCtx
+        reconcileFoundBackfillFileLive_(
+          recheck.file,
+          liveItemCtx,
+          report,
+          services
+        )
+        return
+      }
+      if (
+        itemCtx.targetName !== itemCtx.fileName &&
+        lookupSpec.newFileBlob &&
+        typeof lookupSpec.newFileBlob.setName === 'function'
+      ) {
+        lookupSpec.newFileBlob.setName(itemCtx.targetName)
+      }
+      const finalName = resolveAttachmentName(
+        targetFolder,
+        itemCtx.targetName,
+        lookupSpec.newFileBlob,
+        services
+      )
+      const createdFile = targetFolder.createFile(lookupSpec.newFileBlob)
+      if (createdFile && typeof createdFile.setDescription === 'function') {
+        createdFile.setDescription(itemCtx.tagBlock)
+      }
+      if (createdFile && typeof createdFile.getId === 'function') {
+        setDriveApiPropertiesSafe_(
+          createdFile.getId(),
+          itemCtx.driveProps,
+          services
+        )
+      }
+      report.missingFromDrive++
+      report.backfilledCount++
+      pushBackfillReportItem_(
+        report,
+        Object.assign({}, itemCtx, { fileName: finalName }),
+        'BACKFILLED_TO_DRIVE'
+      )
+    })
+  } catch (saveErr) {
+    report.missingFromDrive++
+    pushBackfillReportItem_(report, itemCtx, 'BACKFILL_ERROR', {
+      error: saveErr.message,
+    })
+  }
 }
 
 function relocateMatchedAttachmentFile_(
@@ -6314,54 +6717,65 @@ function auditAndBackfillCanonicalAttachments(options, config, services) {
       }
     }
 
-    const legacyFolders = resolveBackfillLegacyFolders_(
-      canonicalDomain,
-      subLabel,
-      subfolderName,
-      drive,
-      cfg,
-      folderCache
-    )
+    let legacyFolders = []
+    try {
+      legacyFolders = resolveBackfillLegacyFolders_(
+        canonicalDomain,
+        subLabel,
+        subfolderName,
+        drive,
+        cfg,
+        folderCache
+      )
+    } catch (legacyErr) {
+      console.warn(
+        '[auditAndBackfillCanonicalAttachments] Legacy folder lookup failed for ' +
+          canonicalDomain +
+          '/' +
+          subfolderName +
+          ': ' +
+          legacyErr.message
+      )
+      recordThreadLookupErrorItems_(
+        report,
+        eligibleAtts,
+        {
+          threadId: threadId,
+          subject: subject,
+          canonicalDomain: canonicalDomain,
+          subfolderName: subfolderName,
+        },
+        services,
+        legacyErr.message
+      )
+      continue
+    }
 
     report.threadsWithEligibleAttachments++
 
     eligibleAtts.forEach((item) => {
-      const att = item.att
       const msg = item.msg
       report.totalEligibleAttachments++
-      const fileName =
-        typeof att.getName === 'function'
-          ? att.getName()
-          : att.name || 'unnamed'
-      const targetName = computeMessageAttachmentName_(
-        fileName,
+      const metrics = extractBackfillAttachmentMetrics_(
+        item.att,
         msg,
         subject,
         services
       )
-      const cleanName = targetName.trim()
-      const dotIndex = cleanName.lastIndexOf('.')
-      const ext =
-        dotIndex > 0 ? cleanName.slice(dotIndex + 1).toLowerCase() : 'other'
-      report.eligibleByType[ext] = (report.eligibleByType[ext] || 0) + 1
+      report.eligibleByType[metrics.ext] =
+        (report.eligibleByType[metrics.ext] || 0) + 1
 
-      let fileSize = extractFileSize_(att)
-      if (!fileSize && typeof att.getBytes === 'function') {
-        const b = att.getBytes()
-        fileSize = b ? b.length : 0
-      }
-      const fileSizeKb = Math.round((fileSize / 1024) * 10) / 10
-      const mimeType =
-        typeof att.getContentType === 'function'
-          ? att.getContentType()
-          : att.contentType || ''
-
-      const newFileBlob =
-        typeof att.copyBlob === 'function' ? att.copyBlob() : att
-      const altNames = targetName !== fileName ? [fileName] : undefined
-      const helperFns = {
-        getFileHash: getFileHash,
-        Utilities: utils,
+      const lookupSpec = {
+        targetName: metrics.targetName,
+        fileName: metrics.fileName,
+        altNames: metrics.altNames,
+        newFileBlob: metrics.newFileBlob,
+        helperFns: {
+          getFileHash: getFileHash,
+          Utilities: utils,
+        },
+        threadId: threadId,
+        isDryRun: isDryRun,
       }
 
       let foundFile = null
@@ -6370,15 +6784,7 @@ function auditAndBackfillCanonicalAttachments(options, config, services) {
         const lookupMatch = findBackfillAttachmentAcrossFolders_(
           targetFolder,
           legacyFolders,
-          {
-            targetName: targetName,
-            fileName: fileName,
-            altNames: altNames,
-            newFileBlob: newFileBlob,
-            helperFns: helperFns,
-            threadId: threadId,
-            isDryRun: isDryRun,
-          },
+          lookupSpec,
           services
         )
         foundFile = lookupMatch.file
@@ -6386,18 +6792,21 @@ function auditAndBackfillCanonicalAttachments(options, config, services) {
           itemSubfolder = lookupMatch.effectiveSubfolder
         }
       } catch (lookupErr) {
-        report.items.push({
-          threadId: threadId,
-          subject: subject,
-          fileName: fileName,
-          fileSizeKb: fileSizeKb,
-          mimeType: mimeType,
-          extension: ext,
-          domain: canonicalDomain,
-          subfolder: subfolderName,
-          status: 'LOOKUP_ERROR',
-          error: lookupErr.message,
-        })
+        pushBackfillReportItem_(
+          report,
+          {
+            threadId: threadId,
+            subject: subject,
+            fileName: metrics.fileName,
+            fileSizeKb: metrics.fileSizeKb,
+            mimeType: metrics.mimeType,
+            ext: metrics.ext,
+            canonicalDomain: canonicalDomain,
+            subfolder: subfolderName,
+          },
+          'LOOKUP_ERROR',
+          { error: lookupErr.message }
+        )
         return
       }
 
@@ -6423,7 +6832,8 @@ function auditAndBackfillCanonicalAttachments(options, config, services) {
         docDate: docDate,
         threadId: threadId,
         subject: subject,
-        originalName: targetName !== fileName ? fileName : '',
+        originalName:
+          metrics.targetName !== metrics.fileName ? metrics.fileName : '',
       })
       const driveProps = {
         ai_indexed: 'v2',
@@ -6433,146 +6843,51 @@ function auditAndBackfillCanonicalAttachments(options, config, services) {
         ai_doc_date: docDate,
         ai_thread_id: threadId,
       }
+      const itemCtx = {
+        threadId: threadId,
+        subject: subject,
+        fileName: metrics.fileName,
+        targetName: metrics.targetName,
+        fileSizeKb: metrics.fileSizeKb,
+        mimeType: metrics.mimeType,
+        ext: metrics.ext,
+        canonicalDomain: canonicalDomain,
+        subfolder: itemSubfolder,
+        tagBlock: tagBlock,
+        driveProps: driveProps,
+      }
 
-      if (foundFile) {
+      if (foundFile && isDryRun) {
         const desc =
           typeof foundFile.getDescription === 'function'
             ? foundFile.getDescription()
             : ''
-
         if (desc && desc.includes('[AI_INDEXED]')) {
-          if (!isDryRun) {
-            try {
-              if (
-                backfillRepairExistingFile_(
-                  foundFile,
-                  desc,
-                  driveProps,
-                  threadId,
-                  services
-                ) === 'repaired'
-              ) {
-                report.propertiesRepaired++
-              }
-            } catch (repairErr) {
-              console.warn(
-                '[auditAndBackfillCanonicalAttachments] Could not repair properties: ' +
-                  repairErr.message
-              )
-            }
-          }
           report.alreadyStoredAndTagged++
-          report.items.push({
-            threadId: threadId,
-            subject: subject,
-            fileName: fileName,
-            fileSizeKb: fileSizeKb,
-            mimeType: mimeType,
-            extension: ext,
-            domain: canonicalDomain,
-            subfolder: itemSubfolder,
-            status: 'ALREADY_STORED_AND_TAGGED',
-          })
+          pushBackfillReportItem_(report, itemCtx, 'ALREADY_STORED_AND_TAGGED')
         } else {
           report.alreadyStoredUntagged++
-          if (!isDryRun && typeof foundFile.setDescription === 'function') {
-            try {
-              tagUntaggedExistingBackfillFile_(
-                foundFile,
-                desc,
-                tagBlock,
-                threadId,
-                driveProps,
-                services
-              )
-              report.taggedCount++
-            } catch {
-              // Non-blocking
-            }
-          }
-          report.items.push({
-            threadId: threadId,
-            subject: subject,
-            fileName: fileName,
-            fileSizeKb: fileSizeKb,
-            mimeType: mimeType,
-            extension: ext,
-            domain: canonicalDomain,
-            subfolder: itemSubfolder,
-            status: isDryRun ? 'STORED_BUT_UNTAGGED' : 'TAGGED_EXISTING',
-          })
+          pushBackfillReportItem_(report, itemCtx, 'STORED_BUT_UNTAGGED')
         }
-      } else {
-        report.missingFromDrive++
-        if (!isDryRun && targetFolder) {
-          try {
-            if (
-              targetName !== fileName &&
-              newFileBlob &&
-              typeof newFileBlob.setName === 'function'
-            ) {
-              newFileBlob.setName(targetName)
-            }
-            const finalName = resolveAttachmentName(
-              targetFolder,
-              targetName,
-              newFileBlob,
-              services
-            )
-            const createdFile = targetFolder.createFile(newFileBlob)
-            if (
-              createdFile &&
-              typeof createdFile.setDescription === 'function'
-            ) {
-              createdFile.setDescription(tagBlock)
-            }
-            if (createdFile && typeof createdFile.getId === 'function') {
-              setDriveApiPropertiesSafe_(
-                createdFile.getId(),
-                driveProps,
-                services
-              )
-            }
-            report.backfilledCount++
-            report.items.push({
-              threadId: threadId,
-              subject: subject,
-              fileName: finalName,
-              fileSizeKb: fileSizeKb,
-              mimeType: mimeType,
-              extension: ext,
-              domain: canonicalDomain,
-              subfolder: subfolderName,
-              status: 'BACKFILLED_TO_DRIVE',
-            })
-          } catch (saveErr) {
-            report.items.push({
-              threadId: threadId,
-              subject: subject,
-              fileName: fileName,
-              fileSizeKb: fileSizeKb,
-              mimeType: mimeType,
-              extension: ext,
-              domain: canonicalDomain,
-              subfolder: subfolderName,
-              status: 'BACKFILL_ERROR',
-              error: saveErr.message,
-            })
-          }
-        } else {
-          report.items.push({
-            threadId: threadId,
-            subject: subject,
-            fileName: fileName,
-            fileSizeKb: fileSizeKb,
-            mimeType: mimeType,
-            extension: ext,
-            domain: canonicalDomain,
-            subfolder: subfolderName,
-            status: 'MISSING_FROM_DRIVE',
-          })
-        }
+        return
       }
+      if (foundFile) {
+        reconcileFoundBackfillFileLive_(foundFile, itemCtx, report, services)
+        return
+      }
+      if (!isDryRun && targetFolder) {
+        createOrReconcileMissingBackfillFileLive_(
+          targetFolder,
+          legacyFolders,
+          lookupSpec,
+          itemCtx,
+          report,
+          services
+        )
+        return
+      }
+      report.missingFromDrive++
+      pushBackfillReportItem_(report, itemCtx, 'MISSING_FROM_DRIVE')
     })
   }
 
@@ -6778,15 +7093,19 @@ function recordDriveFileCoOwner_(file, threadId) {
  * @param {string} threadId - Thread being realigned
  * @returns {boolean}
  */
+function isDescriptionSharedWithOtherThreads_(desc, threadId) {
+  const ids = String(desc || '').match(/Thread-ID: *(\S+)/g) || []
+  return ids.some(function (m) {
+    return m.replace(/Thread-ID: */, '') !== threadId
+  })
+}
+
 function isDriveFileSharedWithOtherThreads_(file, threadId) {
   const desc =
     typeof file.getDescription === 'function'
       ? file.getDescription() || ''
       : file.description || ''
-  const ids = desc.match(/Thread-ID: *(\S+)/g) || []
-  return ids.some(function (m) {
-    return m.replace(/Thread-ID: */, '') !== threadId
-  })
+  return isDescriptionSharedWithOtherThreads_(desc, threadId)
 }
 
 /**

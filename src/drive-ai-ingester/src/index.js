@@ -10,9 +10,57 @@ const {
 const DRIVE_INGESTER_PENDING_KEY_ = 'DRIVE_INGESTER_PENDING_TAGGING'
 const DRIVE_INGESTER_PENDING_GEN_KEY_ = 'DRIVE_INGESTER_PENDING_TAGGING_GEN'
 const DRIVE_INGESTER_PENDING_CURSOR_KEY_ = 'DRIVE_INGESTER_PENDING_CURSOR'
+const DRIVE_INGESTER_LOOKUP_RESET_KEY_ = 'DRIVE_INGESTER_PENDING_LOOKUP_RESET'
 const DRIVE_INGESTER_PENDING_SHARD_LIMIT_BYTES_ = 8000
 const DRIVE_INGESTER_MAX_PENDING_SHARDS_ = 25
 const DRIVE_INGESTER_MAX_LOOKUP_FAILURES_ = 3
+
+function normalizeOrganizationList_(org) {
+  if (Array.isArray(org)) {
+    return org.map((x) => String(x || '').trim()).filter((x) => x.length > 0)
+  }
+  if (typeof org === 'string' && org.trim().length > 0) {
+    return [org.trim()]
+  }
+  return []
+}
+
+function resolveFrozenIngestionDocDate_(metadata, file, mimeType, services) {
+  const explicitDate =
+    metadata &&
+    metadata.docDate &&
+    /^\d{4}-\d{2}-\d{2}$/.test(String(metadata.docDate).trim())
+      ? String(metadata.docDate).trim()
+      : ''
+  if (explicitDate) return explicitDate
+
+  const isNativeWorkspace = String(mimeType || '').startsWith(
+    'application/vnd.google-apps.'
+  )
+  if (isNativeWorkspace || (metadata && metadata.docKind === 'evergreen')) {
+    return ''
+  }
+
+  const lastUpdated =
+    file && typeof file.getLastUpdated === 'function'
+      ? file.getLastUpdated()
+      : null
+  const dt =
+    lastUpdated instanceof Date && !Number.isNaN(lastUpdated.getTime())
+      ? lastUpdated
+      : new Date()
+  const utils = services && services.Utilities
+  return utils && typeof utils.formatDate === 'function'
+    ? utils.formatDate(dt, 'America/Chicago', 'yyyy-MM-dd')
+    : dt.toISOString().slice(0, 10)
+}
+
+function normalizeIngestionMetadata_(metadata, file, mimeType, services) {
+  return Object.assign({}, metadata || {}, {
+    organization: normalizeOrganizationList_(metadata && metadata.organization),
+    docDate: resolveFrozenIngestionDocDate_(metadata, file, mimeType, services),
+  })
+}
 
 /**
  * Drive AI Ingester - Extracted testable logic with service injection.
@@ -389,9 +437,7 @@ function applyDualLayerTagsToDriveFile(file, metadata, services) {
   const utils = services?.Utilities
   const tagsList = Array.isArray(metadata?.tags) ? metadata.tags : []
   const peopleList = Array.isArray(metadata?.people) ? metadata.people : []
-  const orgList = Array.isArray(metadata?.organization)
-    ? metadata.organization
-    : []
+  const orgList = normalizeOrganizationList_(metadata?.organization)
   const tagsStr = tagsList.join(', ')
   const peopleStr = peopleList.join(', ')
   const orgStr = orgList.join(', ')
@@ -874,7 +920,12 @@ function clearGenShards_(props, gen, startIdx) {
   }
 }
 
-function compactPendingEntry_(originalName, metadata, lookupFailures) {
+function compactPendingEntry_(
+  originalName,
+  metadata,
+  lookupFailures,
+  quarantined
+) {
   const src = metadata && typeof metadata === 'object' ? metadata : {}
   const entry = {
     originalName: String(originalName || ''),
@@ -884,7 +935,7 @@ function compactPendingEntry_(originalName, metadata, lookupFailures) {
       title: src.title || '',
       docDate: src.docDate || '',
       docKind: src.docKind || '',
-      organization: Array.isArray(src.organization) ? src.organization : [],
+      organization: normalizeOrganizationList_(src.organization),
       people: Array.isArray(src.people) ? src.people : [],
       tags: Array.isArray(src.tags) ? src.tags : [],
     },
@@ -892,6 +943,9 @@ function compactPendingEntry_(originalName, metadata, lookupFailures) {
   const failCount = Number(lookupFailures) || 0
   if (failCount > 0) {
     entry.lookupFailures = failCount
+  }
+  if (quarantined === true) {
+    entry.quarantined = true
   }
   return entry
 }
@@ -972,6 +1026,62 @@ function buildPendingShards_(map) {
   return shards.length <= DRIVE_INGESTER_MAX_PENDING_SHARDS_ ? shards : null
 }
 
+function readLookupResetMarkers_(props) {
+  if (!props || typeof props.getProperty !== 'function') return {}
+  try {
+    const raw = props.getProperty(DRIVE_INGESTER_LOOKUP_RESET_KEY_)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed
+      : null
+  } catch {
+    return null
+  }
+}
+
+function markUncommittedLookupReset_(props, fileId, entry) {
+  if (entry && typeof entry === 'object') {
+    entry.lookupResetPending = true
+  }
+  if (!props || typeof props.setProperty !== 'function' || !fileId) return
+  try {
+    const markers = readLookupResetMarkers_(props) || {}
+    markers[fileId] = true
+    props.setProperty(DRIVE_INGESTER_LOOKUP_RESET_KEY_, JSON.stringify(markers))
+  } catch {
+    // Non-blocking fallback flag already set on entry
+  }
+}
+
+function clearUncommittedLookupReset_(props, fileId, entry) {
+  if (entry && typeof entry === 'object') {
+    delete entry.lookupResetPending
+  }
+  if (!props || !fileId) return
+  try {
+    const markers = readLookupResetMarkers_(props)
+    if (!markers || !markers[fileId]) return
+    delete markers[fileId]
+    if (Object.keys(markers).length > 0) {
+      if (typeof props.setProperty === 'function') {
+        props.setProperty(
+          DRIVE_INGESTER_LOOKUP_RESET_KEY_,
+          JSON.stringify(markers)
+        )
+      }
+      return
+    }
+    if (typeof props.deleteProperty === 'function') {
+      props.deleteProperty(DRIVE_INGESTER_LOOKUP_RESET_KEY_)
+    } else if (typeof props.setProperty === 'function') {
+      props.setProperty(DRIVE_INGESTER_LOOKUP_RESET_KEY_, '{}')
+    }
+  } catch {
+    // Best-effort cleanup
+  }
+}
+
 function clearEmptyPendingQueue_(props, curGen) {
   const altGen = curGen === 'B' ? 'A' : 'B'
   clearGenShards_(props, curGen, 0)
@@ -979,6 +1089,12 @@ function clearEmptyPendingQueue_(props, curGen) {
   if (typeof props.deleteProperty === 'function') {
     props.deleteProperty(DRIVE_INGESTER_PENDING_GEN_KEY_)
     props.deleteProperty(DRIVE_INGESTER_PENDING_CURSOR_KEY_)
+    props.deleteProperty(DRIVE_INGESTER_LOOKUP_RESET_KEY_)
+    return true
+  }
+  if (typeof props.setProperty === 'function') {
+    props.setProperty(pendingShardKey_(0, curGen), '{}')
+    props.setProperty(DRIVE_INGESTER_LOOKUP_RESET_KEY_, '{}')
   }
   return true
 }
@@ -1070,7 +1186,11 @@ function clearPendingTagging_(props, fileId) {
     const map = readPendingTaggingMap_(props)
     if (!Object.prototype.hasOwnProperty.call(map, fileId)) return true
     delete map[fileId]
-    return writePendingTaggingMap_(props, map)
+    const saved = writePendingTaggingMap_(props, map)
+    if (saved) {
+      clearUncommittedLookupReset_(props, fileId, null)
+    }
+    return saved
   } catch (e) {
     console.warn(
       '[processDriveFilesWithAiIngester] Could not read pending tagging state before clear: ' +
@@ -1113,6 +1233,10 @@ function completeFileFilingAndTagging_(
   const alreadyPending = Boolean(
     fileId && Object.prototype.hasOwnProperty.call(pendingMap, fileId)
   )
+  const mime = typeof file.getMimeType === 'function' ? file.getMimeType() : ''
+  const normalizedMeta = alreadyPending
+    ? metadata
+    : normalizeIngestionMetadata_(metadata, file, mime, services)
   const savedOriginalName =
     (alreadyPending && pendingMap[fileId].originalName) ||
     originalNameBeforeMove ||
@@ -1120,7 +1244,7 @@ function completeFileFilingAndTagging_(
 
   if (
     !alreadyPending &&
-    !recordPendingTagging_(props, fileId, savedOriginalName, metadata)
+    !recordPendingTagging_(props, fileId, savedOriginalName, normalizedMeta)
   ) {
     console.warn(
       '[processDriveFilesWithAiIngester] Skipping filing because pending retry state could not be persisted: ' +
@@ -1130,8 +1254,8 @@ function completeFileFilingAndTagging_(
   }
 
   const filingMeta = savedOriginalName
-    ? Object.assign({}, metadata, { originalName: savedOriginalName })
-    : metadata
+    ? Object.assign({}, normalizedMeta, { originalName: savedOriginalName })
+    : normalizedMeta
   const filingResult = autoFileInboxItem(file, filingMeta, config, services)
   if (filingResult && filingResult.reason === 'collision-cap-exhausted') {
     console.warn(
@@ -1147,8 +1271,8 @@ function completeFileFilingAndTagging_(
     filingResult,
     savedOriginalName
   )
-    ? Object.assign({}, metadata, { originalName: savedOriginalName })
-    : metadata
+    ? Object.assign({}, normalizedMeta, { originalName: savedOriginalName })
+    : normalizedMeta
 
   const tagged = applyDualLayerTagsToDriveFile(file, metadataForTag, services)
   if (!tagged) {
@@ -1166,15 +1290,40 @@ function completeFileFilingAndTagging_(
   return true
 }
 
-function updatePendingLookupFailures_(props, fileId, entry, failureCount) {
+function updatePendingEntryState_(
+  props,
+  fileId,
+  entry,
+  failureCount,
+  quarantined
+) {
   try {
     const latestMap = readPendingTaggingMap_(props)
+    if (!Object.prototype.hasOwnProperty.call(latestMap, fileId)) {
+      clearUncommittedLookupReset_(props, fileId, entry)
+      return true
+    }
+    const cur = latestMap[fileId] || entry
     latestMap[fileId] = compactPendingEntry_(
-      entry.originalName,
-      entry.metadata,
-      failureCount
+      cur.originalName || entry.originalName,
+      cur.metadata || entry.metadata,
+      failureCount,
+      quarantined
     )
-    writePendingTaggingMap_(props, latestMap)
+    const saved = writePendingTaggingMap_(props, latestMap)
+    if (!saved) {
+      console.warn(
+        '[processDriveFilesWithAiIngester] Could not persist pending state update for "' +
+          fileId +
+          '".'
+      )
+      if (failureCount === 0 && !quarantined) {
+        markUncommittedLookupReset_(props, fileId, entry)
+      }
+      return false
+    }
+    clearUncommittedLookupReset_(props, fileId, entry)
+    return true
   } catch (updateErr) {
     console.warn(
       '[processDriveFilesWithAiIngester] Could not update lookup failure count for "' +
@@ -1182,24 +1331,35 @@ function updatePendingLookupFailures_(props, fileId, entry, failureCount) {
         '": ' +
         updateErr.message
     )
+    if (failureCount === 0 && !quarantined) {
+      markUncommittedLookupReset_(props, fileId, entry)
+    }
+    return false
   }
 }
 
 function handlePendingLookupFailure_(props, fileId, entry, lookupErr) {
-  const nextFailures = (Number(entry.lookupFailures) || 0) + 1
+  const markers = readLookupResetMarkers_(props)
+  const hasPendingReset = Boolean(
+    (entry && entry.lookupResetPending) ||
+    markers === null ||
+    (markers && markers[fileId])
+  )
+  const priorFailures = hasPendingReset ? 0 : Number(entry.lookupFailures) || 0
+  const nextFailures = priorFailures + 1
   if (nextFailures >= DRIVE_INGESTER_MAX_LOOKUP_FAILURES_) {
+    updatePendingEntryState_(props, fileId, entry, nextFailures, true)
     console.error(
-      '[processDriveFilesWithAiIngester] Retiring pending tagging entry "' +
+      '[processDriveFilesWithAiIngester] Quarantining pending tagging entry "' +
         fileId +
         '" after ' +
         nextFailures +
         ' failed getFileById lookups: ' +
         lookupErr.message
     )
-    clearPendingTagging_(props, fileId)
     return
   }
-  updatePendingLookupFailures_(props, fileId, entry, nextFailures)
+  updatePendingEntryState_(props, fileId, entry, nextFailures, false)
   console.warn(
     '[processDriveFilesWithAiIngester] Pending getFileById lookup failed (' +
       nextFailures +
@@ -1210,6 +1370,30 @@ function handlePendingLookupFailure_(props, fileId, entry, lookupErr) {
       '": ' +
       lookupErr.message
   )
+}
+
+function isPendingFileMissingOrTrashed_(props, fileId, file) {
+  if (!file) {
+    clearPendingTagging_(props, fileId)
+    return true
+  }
+  let trashed = false
+  try {
+    trashed = typeof file.isTrashed === 'function' && file.isTrashed()
+  } catch (trashErr) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Trash check failed for "' +
+        fileId +
+        '": ' +
+        trashErr.message
+    )
+    return true
+  }
+  if (trashed) {
+    clearPendingTagging_(props, fileId)
+    return true
+  }
+  return false
 }
 
 function retrySinglePendingEntry_(props, fileId, entry, config, services) {
@@ -1224,8 +1408,7 @@ function retrySinglePendingEntry_(props, fileId, entry, config, services) {
     handlePendingLookupFailure_(props, fileId, entry, lookupErr)
     return false
   }
-  if (!file || (typeof file.isTrashed === 'function' && file.isTrashed())) {
-    clearPendingTagging_(props, fileId)
+  if (isPendingFileMissingOrTrashed_(props, fileId, file)) {
     return false
   }
   let completed = false
@@ -1246,8 +1429,8 @@ function retrySinglePendingEntry_(props, fileId, entry, config, services) {
         pendingErr.message
     )
   }
-  if (!completed && Number(entry.lookupFailures) > 0) {
-    updatePendingLookupFailures_(props, fileId, entry, 0)
+  if (!completed && (Number(entry.lookupFailures) > 0 || entry.quarantined)) {
+    updatePendingEntryState_(props, fileId, entry, 0, false)
   }
   return completed
 }
@@ -1290,7 +1473,9 @@ function processPendingTagging_(props, config, services, maxFiles) {
     )
     return 0
   }
-  const pendingIds = Object.keys(pendingMap)
+  const pendingIds = Object.keys(pendingMap).filter(
+    (id) => !pendingMap[id] || !pendingMap[id].quarantined
+  )
   if (pendingIds.length === 0) return 0
   const driveApp = services && services.DriveApp
   if (!driveApp || typeof driveApp.getFileById !== 'function') return 0
@@ -1320,6 +1505,54 @@ function processPendingTagging_(props, config, services, maxFiles) {
   return completed
 }
 
+function resumeQuarantinedPendingTagging(props, config, services, options) {
+  let pendingMap = {}
+  try {
+    pendingMap = readPendingTaggingMap_(props)
+  } catch (e) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Could not read pending tagging state for quarantine resume: ' +
+        e.message
+    )
+    return 0
+  }
+  const driveApp = services && services.DriveApp
+  if (!driveApp || typeof driveApp.getFileById !== 'function') return 0
+
+  const targetFileId =
+    typeof options === 'string' ? options : (options && options.fileId) || ''
+  const rawLimit =
+    options && typeof options === 'object' ? Number(options.maxFiles) : 0
+  const maxLimit = rawLimit > 0 ? Math.floor(rawLimit) : 0
+
+  const quarantinedIds = Object.keys(pendingMap).filter(
+    (id) =>
+      pendingMap[id] &&
+      pendingMap[id].quarantined === true &&
+      (!targetFileId || id === targetFileId)
+  )
+  const limit =
+    maxLimit > 0
+      ? Math.min(quarantinedIds.length, maxLimit)
+      : quarantinedIds.length
+  let completed = 0
+  for (let i = 0; i < limit; i++) {
+    const fileId = quarantinedIds[i]
+    if (
+      retrySinglePendingEntry_(
+        props,
+        fileId,
+        pendingMap[fileId],
+        config,
+        services
+      )
+    ) {
+      completed++
+    }
+  }
+  return completed
+}
+
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     utf8ByteLength,
@@ -1346,5 +1579,7 @@ if (typeof module !== 'undefined' && module.exports) {
     clearPendingTagging_,
     completeFileFilingAndTagging_,
     processPendingTagging_,
+    resumeQuarantinedPendingTagging,
+    normalizeIngestionMetadata_,
   }
 }

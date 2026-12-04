@@ -3657,7 +3657,8 @@ describe.each([
         expect(resUnchanged).toBe('unchanged')
         expect(longFileUpdates).toHaveLength(0)
 
-        // Live description fallback when getDescription() throws preserves caller desc
+        // Live description-read failure aborts repair without overwriting current Drive classification
+        const failDescUpdateSpy = jest.fn()
         const resThrowDesc = mod.repairIndexedFileProperties_(
           {
             getId: () => 'f-throw-desc-repair',
@@ -3666,10 +3667,15 @@ describe.each([
               .mockImplementationOnce(() => {
                 throw new Error('desc read err')
               })
-              .mockReturnValue('Thread-ID: th-orig'),
+              .mockReturnValue(
+                '[AI_INDEXED]\nDomain: 01_Household\nSub-label: Household/Travel\nThread-ID: th-orig'
+              ),
           },
-          '[AI_INDEXED]\nDomain: 02_Finance_Legal\nSub-label: Finance/Taxes\nThread-ID: th-orig',
-          { ai_domain: '02_Finance_Legal', ai_sublabel: 'Finance/Taxes' },
+          '[AI_INDEXED]\nDomain: 01_Household\nSub-label: Household/Property\nThread-ID: th-orig\nThread-ID: th-two',
+          {
+            ai_domain: '01_Household',
+            ai_sublabel: 'Household/Property',
+          },
           'th-orig',
           {
             Drive: {
@@ -3677,16 +3683,41 @@ describe.each([
                 get: () => ({
                   properties: {
                     ai_indexed: 'v2',
-                    ai_domain: '02_Finance_Legal',
-                    ai_sublabel: 'Finance/Taxes',
+                    ai_domain: '01_Household',
+                    ai_sublabel: 'Household/Travel',
                   },
                 }),
-                update: jest.fn(),
+                update: failDescUpdateSpy,
               },
             },
           }
         )
-        expect(resThrowDesc).toBe('unchanged')
+        expect(resThrowDesc).toBe('error')
+        expect(failDescUpdateSpy).not.toHaveBeenCalled()
+
+        // Plain file.description fallback when getDescription is absent
+        const plainDescUpdateSpy = jest.fn()
+        expect(
+          mod.repairIndexedFileProperties_(
+            {
+              getId: () => 'f-plain-desc',
+              description:
+                '[AI_INDEXED]\nDomain: 01_Household\nSub-label: Household/Property\nThread-ID: th-orig',
+            },
+            '',
+            { ai_domain: '01_Household', ai_sublabel: 'Household/Property' },
+            'th-orig',
+            {
+              Drive: {
+                Files: {
+                  get: () => ({ properties: { ai_indexed: 'v1' } }),
+                  update: plainDescUpdateSpy,
+                },
+              },
+            }
+          )
+        ).toBe('repaired')
+        expect(plainDescUpdateSpy).toHaveBeenCalled()
 
         // 4. reclassifyThreadsByQuery searches historical dynamic folder ('Mortgage') ignoring current map override
         const mortgageFiles = []
@@ -4303,6 +4334,713 @@ describe.each([
         expect(extractedSubfolder.setName).toHaveBeenCalledWith('bundle (v2)')
         expect(extractedSubfolder.moveTo).toHaveBeenCalledWith(zipBankDir)
         expect(zipBankDir.createFile).not.toHaveBeenCalled()
+
+        // 9. Newly mapped v2 sublabels (Household/Deliveries -> Deliveries->Maintenance, Family/EOB -> EOB->Insurance_EOBs)
+        //    plus preV2Routing canonical check (Vehicles/Insurance & newly added canonical folders)
+        expect(
+          mod.resolveTaxonomySubfolderName(
+            '01_Household',
+            'Household/Deliveries',
+            {
+              preV2Routing: true,
+              allowDynamicSubfolders: true,
+            }
+          )
+        ).toBe('Deliveries')
+        expect(
+          mod.resolveTaxonomySubfolderName(
+            '03_Vehicles',
+            'Vehicles/Insurance',
+            {
+              preV2Routing: true,
+            }
+          )
+        ).toBe('Insurance')
+        expect(
+          mod.resolveTaxonomySubfolderName(
+            '03_Vehicles',
+            'Vehicles/Tractors_Trailers',
+            { preV2Routing: true, allowDynamicSubfolders: true }
+          )
+        ).toBe('Tractors_Trailers')
+        expect(
+          mod.resolveTaxonomySubfolderName(
+            '03_Vehicles',
+            'Vehicles/UnmappedIns',
+            { preV2Routing: true, allowDynamicSubfolders: false }
+          )
+        ).toBe('Maintenance')
+        expect(
+          mod.resolveTaxonomySubfolderName(
+            '03_Vehicles',
+            'Vehicles/Insurance',
+            {
+              preV2Routing: true,
+              customSublabelFolderMap: null,
+            }
+          )
+        ).toBe('Insurance')
+
+        let deliveryMovedTo = null
+        let eobMovedTo = null
+        const delFile = {
+          getId: () => 'f-del-legacy',
+          getName: () => 'delivery.pdf',
+          setName: jest.fn(),
+          getSize: () => bytes.length,
+          getBytes: () => bytes,
+          getBlob: () => ({ getBytes: () => bytes }),
+          getDescription: () =>
+            '[AI_INDEXED] [AI_INDEXED:v2]\nDomain: 01_Household\nSub-label: Household/Deliveries\nThread-ID: th-del',
+          setDescription: jest.fn(),
+          moveTo: (f) => {
+            deliveryMovedTo = f
+          },
+        }
+        const eobFile = {
+          getId: () => 'f-eob-legacy',
+          getName: () => 'eob.pdf',
+          setName: jest.fn(),
+          getSize: () => bytes.length,
+          getBytes: () => bytes,
+          getBlob: () => ({ getBytes: () => bytes }),
+          getDescription: () =>
+            '[AI_INDEXED] [AI_INDEXED:v2]\nDomain: 04_Family_Health\nSub-label: Family/EOB\nThread-ID: th-eob',
+          setDescription: jest.fn(),
+          moveTo: (f) => {
+            eobMovedTo = f
+          },
+        }
+        const delLegacyDir = {
+          getName: () => 'Deliveries',
+          getFilesByName: (n) => mkIter(n === 'delivery.pdf' ? [delFile] : []),
+          getFiles: () => mkIter([delFile]),
+        }
+        const maintDestDir = {
+          getName: () => 'Maintenance',
+          getFilesByName: (n) =>
+            mkIter(
+              deliveryMovedTo === maintDestDir && n === 'delivery.pdf'
+                ? [delFile]
+                : []
+            ),
+          getFiles: () =>
+            mkIter(deliveryMovedTo === maintDestDir ? [delFile] : []),
+          createFile: jest.fn(),
+        }
+        const eobLegacyDir = {
+          getName: () => 'EOB',
+          getFilesByName: (n) => mkIter(n === 'eob.pdf' ? [eobFile] : []),
+          getFiles: () => mkIter([eobFile]),
+        }
+        const insEobDestDir = {
+          getName: () => 'Insurance_EOBs',
+          getFilesByName: (n) =>
+            mkIter(
+              eobMovedTo === insEobDestDir && n === 'eob.pdf' ? [eobFile] : []
+            ),
+          getFiles: () => mkIter(eobMovedTo === insEobDestDir ? [eobFile] : []),
+          createFile: jest.fn(),
+        }
+        const housePreV2Root = {
+          getFoldersByName: (n) =>
+            mkIter(
+              n === 'Deliveries'
+                ? [delLegacyDir]
+                : n === 'Maintenance'
+                  ? [maintDestDir]
+                  : []
+            ),
+          createFolder: () => maintDestDir,
+        }
+        const famPreV2Root = {
+          getFoldersByName: (n) =>
+            mkIter(
+              n === 'EOB'
+                ? [eobLegacyDir]
+                : n === 'Insurance_EOBs'
+                  ? [insEobDestDir]
+                  : []
+            ),
+          createFolder: () => insEobDestDir,
+        }
+        const preV2DriveApp = {
+          getRootFolder: () => ({
+            getFoldersByName: (n) =>
+              mkIter(
+                n === '01_Household'
+                  ? [housePreV2Root]
+                  : n === '04_Family_Health'
+                    ? [famPreV2Root]
+                    : []
+              ),
+            createFolder: (n) =>
+              n === '01_Household' ? housePreV2Root : famPreV2Root,
+          }),
+        }
+        const lbl = (name) => ({ getName: () => name })
+        const delThread = {
+          getId: () => 'th-del',
+          getFirstMessageSubject: () => 'Delivery Notice',
+          labels: ['01_Household', 'Household/Deliveries'],
+          getLabels: () => [lbl('01_Household'), lbl('Household/Deliveries')],
+          addLabel: jest.fn(),
+          removeLabel: jest.fn(),
+          getMessages: () => [
+            {
+              getFrom: () => 'Carrier <noreply@carrier.example>',
+              getSubject: () => 'Delivery Notice',
+              getPlainBody: () => 'delivered',
+              getAttachments: () => [
+                {
+                  getName: () => 'delivery.pdf',
+                  getContentType: () => 'application/pdf',
+                  getSize: () => bytes.length,
+                  getBytes: () => bytes,
+                },
+              ],
+            },
+          ],
+        }
+        const eobThread = {
+          getId: () => 'th-eob',
+          getFirstMessageSubject: () => 'EOB Notice',
+          labels: ['04_Family_Health', 'Family/EOB'],
+          getLabels: () => [lbl('04_Family_Health'), lbl('Family/EOB')],
+          addLabel: jest.fn(),
+          removeLabel: jest.fn(),
+          getMessages: () => [
+            {
+              getFrom: () => 'Insurer <claims@insurer.example>',
+              getSubject: () => 'EOB Notice',
+              getPlainBody: () => 'eob ready',
+              getAttachments: () => [
+                {
+                  getName: () => 'eob.pdf',
+                  getContentType: () => 'application/pdf',
+                  getSize: () => bytes.length,
+                  getBytes: () => bytes,
+                },
+              ],
+            },
+          ],
+        }
+        // auditClassifications finds historical Deliveries/ & EOB/ files before relocation
+        const preMoveAudit = mod.auditClassifications([delThread, eobThread], {
+          driveApp: preV2DriveApp,
+        })
+        expect(preMoveAudit.flaggedCount).toBe(0)
+
+        // auditAndBackfillCanonicalAttachments finds & relocates them to Maintenance & Insurance_EOBs without uploading duplicates
+        const preV2Backfill = mod.auditAndBackfillCanonicalAttachments(
+          { dryRun: false, maxThreads: 10 },
+          {
+            canonicalDomains: ['01_Household', '04_Family_Health'],
+            allowDynamicSubfolders: false,
+          },
+          {
+            GmailApp: { search: () => [delThread, eobThread] },
+            DriveApp: preV2DriveApp,
+            Drive: {
+              Files: {
+                get: () => ({ properties: { ai_indexed: 'v2' } }),
+                update: jest.fn(),
+              },
+            },
+          }
+        )
+        expect(preV2Backfill.alreadyStoredAndTagged).toBe(2)
+        expect(maintDestDir.createFile).not.toHaveBeenCalled()
+        expect(insEobDestDir.createFile).not.toHaveBeenCalled()
+        expect(deliveryMovedTo).toBe(maintDestDir)
+        expect(eobMovedTo).toBe(insEobDestDir)
+
+        // reclassifyThreadsByQuery relocates fresh Deliveries/ & EOB/ legacy attachments across route changes
+        deliveryMovedTo = null
+        eobMovedTo = null
+        mod.reclassifyThreadsByQuery(
+          'q',
+          { dryRun: false, maxThreads: 5 },
+          {
+            canonicalDomains: ['01_Household', '04_Family_Health'],
+            processedLabel: 'Processed',
+            retryLabel: 'AI/Needs-Retry',
+          },
+          {
+            GmailApp: {
+              search: () => [delThread, eobThread],
+              getUserLabelByName: (n) => lbl(n),
+            },
+            DriveApp: preV2DriveApp,
+            classifyFn: (_s, subj) =>
+              subj.includes('Delivery')
+                ? {
+                    canonicalDomain: '01_Household',
+                    subLabel: 'Household/Deliveries',
+                    action: 'archive',
+                    category: 'Updates',
+                  }
+                : {
+                    canonicalDomain: '04_Family_Health',
+                    subLabel: 'Family/EOB',
+                    action: 'archive',
+                    category: 'Updates',
+                  },
+          }
+        )
+        expect(deliveryMovedTo).toBe(maintDestDir)
+        expect(eobMovedTo).toBe(insEobDestDir)
+
+        // 10. Orphaned ZIP companion-folder retry when ZIP already moved in prior run + shared guard
+        let orphanCompanionMovedTo = null
+        const orphanCompanion = {
+          getName: () => 'bundle',
+          setName: jest.fn(),
+          moveTo: (f) => {
+            orphanCompanionMovedTo = f
+          },
+        }
+        const sharedCompanion = {
+          getName: () => 'sharedpkg',
+          setName: jest.fn(),
+          moveTo: jest.fn(),
+        }
+        const alreadyMovedZip = {
+          getId: () => 'z-orphan',
+          getName: () => 'bundle (v2).zip',
+          getSize: () => bytes.length,
+          getBytes: () => bytes,
+          getBlob: () => ({ getBytes: () => bytes }),
+          getDescription: () =>
+            '[AI_INDEXED] [AI_INDEXED:v2]\nDomain: 02_Finance_Legal\nSub-label: Finance/Mortgage\nThread-ID: th-z1\nOriginal-Filename: bundle.zip',
+          setDescription: jest.fn(),
+        }
+        const activeZipStillInLegacy = {
+          getId: () => 'z-active',
+          getName: () => 'sharedpkg.zip',
+          getSize: () => bytes.length,
+          getBytes: () => bytes,
+          getBlob: () => ({ getBytes: () => bytes }),
+          getDescription: () =>
+            '[AI_INDEXED] [AI_INDEXED:v2]\nDomain: 02_Finance_Legal\nSub-label: Finance/Mortgage\nThread-ID: th-z2\nThread-ID: th-other',
+          setDescription: jest.fn(),
+        }
+        const legacyZipDir2 = {
+          getName: () => 'Mortgage',
+          getFilesByName: (n) =>
+            mkIter(n === 'sharedpkg.zip' ? [activeZipStillInLegacy] : []),
+          getFiles: () => mkIter([]),
+          getFoldersByName: (n) =>
+            mkIter(
+              n === 'bundle'
+                ? [orphanCompanion]
+                : n === 'sharedpkg'
+                  ? [sharedCompanion]
+                  : []
+            ),
+        }
+        const bankZipDir2 = {
+          getName: () => 'Banking',
+          getFilesByName: (n) =>
+            mkIter(
+              n === 'bundle.zip' || n === 'bundle (v2).zip'
+                ? [alreadyMovedZip]
+                : n === 'sharedpkg.zip'
+                  ? [activeZipStillInLegacy]
+                  : []
+            ),
+          getFiles: () => mkIter([alreadyMovedZip, activeZipStillInLegacy]),
+          getFoldersByName: () => mkIter([]),
+          createFolder: jest.fn(),
+        }
+        const finZipRoot2 = {
+          getFoldersByName: (n) =>
+            mkIter(
+              n === 'Mortgage'
+                ? [legacyZipDir2]
+                : n === 'Banking'
+                  ? [bankZipDir2]
+                  : []
+            ),
+          createFolder: () => bankZipDir2,
+        }
+        mod.auditAndBackfillCanonicalAttachments(
+          { dryRun: false, maxThreads: 5 },
+          {
+            canonicalDomains: ['02_Finance_Legal'],
+            allowDynamicSubfolders: false,
+          },
+          {
+            GmailApp: {
+              search: () => [
+                {
+                  getId: () => 'th-z1',
+                  getFirstMessageSubject: () => 'Bundle 1',
+                  labels: ['02_Finance_Legal', 'Finance/Mortgage'],
+                  getMessages: () => [
+                    {
+                      getAttachments: () => [
+                        {
+                          getName: () => 'bundle.zip',
+                          getContentType: () => 'application/zip',
+                          getSize: () => bytes.length,
+                          getBytes: () => bytes,
+                        },
+                      ],
+                    },
+                  ],
+                },
+                {
+                  getId: () => 'th-z2',
+                  getFirstMessageSubject: () => 'Bundle 2',
+                  labels: ['02_Finance_Legal', 'Finance/Mortgage'],
+                  getMessages: () => [
+                    {
+                      getAttachments: () => [
+                        {
+                          getName: () => 'sharedpkg.zip',
+                          getContentType: () => 'application/zip',
+                          getSize: () => bytes.length,
+                          getBytes: () => bytes,
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+            DriveApp: {
+              getRootFolder: () => ({
+                getFoldersByName: () => mkIter([finZipRoot2]),
+                createFolder: () => finZipRoot2,
+              }),
+            },
+            Drive: {
+              Files: {
+                get: () => ({ properties: { ai_indexed: 'v2' } }),
+                update: jest.fn(),
+              },
+            },
+          }
+        )
+        expect(orphanCompanion.setName).toHaveBeenCalledWith('bundle (v2)')
+        expect(orphanCompanionMovedTo).toBe(bankZipDir2)
+        expect(sharedCompanion.moveTo).not.toHaveBeenCalled()
+
+        // 11. Backfill lock contention, live-description switch inside lock, TAG_ERROR, legacy-folder LOOKUP_ERROR boundary, and locked recheck
+        let liveLockHeld = 0
+        let raceGetDescInsideLockCalls = 0
+        let raceGetDescOutsideLockCalls = 0
+        let concurrentDesc =
+          '[AI_INDEXED] [AI_INDEXED:v2]\nDomain: 02_Finance_Legal\nSub-label: Finance/Banking\nThread-ID: th-race-idx'
+        const raceIndexedFile = {
+          getId: () => 'f-race-indexed',
+          getName: () => 'race.pdf',
+          getSize: () => bytes.length,
+          getBytes: () => bytes,
+          getBlob: () => ({ getBytes: () => bytes }),
+          getDescription: jest.fn(() => {
+            if (liveLockHeld > 0) {
+              raceGetDescInsideLockCalls++
+              return concurrentDesc
+            }
+            raceGetDescOutsideLockCalls++
+            return ''
+          }),
+          setDescription: jest.fn((d) => {
+            concurrentDesc = d
+          }),
+        }
+        let untaggedLiveDesc = 'Concurrent human note'
+        const raceUntaggedFile = {
+          getId: () => 'f-race-untag',
+          getName: () => 'note.pdf',
+          getSize: () => bytes.length,
+          getBytes: () => bytes,
+          getBlob: () => ({ getBytes: () => bytes }),
+          getDescription: jest.fn(() =>
+            liveLockHeld > 0 ? untaggedLiveDesc : ''
+          ),
+          setDescription: jest.fn((d) => {
+            untaggedLiveDesc = d
+          }),
+        }
+        const nonWritableFile = {
+          getId: () => 'f-nowrite',
+          getName: () => 'nowrite.pdf',
+          getSize: () => bytes.length,
+          getBytes: () => bytes,
+          getBlob: () => ({ getBytes: () => bytes }),
+          getDescription: () => '',
+        }
+        let delayedCreated = false
+        const createdConcurrentFile = {
+          getId: () => 'f-concurrent-created',
+          getName: () => 'created.pdf',
+          getSize: () => bytes.length,
+          getBytes: () => bytes,
+          getBlob: () => ({ getBytes: () => bytes }),
+          getDescription: () => '',
+          setDescription: jest.fn(),
+        }
+        const liveBankDir = {
+          getName: () => 'Banking',
+          getFilesByName: (n) => {
+            if (n === 'race.pdf') return mkIter([raceIndexedFile])
+            if (n === 'note.pdf') return mkIter([raceUntaggedFile])
+            if (n === 'nowrite.pdf') return mkIter([nonWritableFile])
+            if (n === 'created.pdf') {
+              // First check (initial lookup) misses; second check (inside lock!) sees createdConcurrentFile!
+              const hit = delayedCreated ? [createdConcurrentFile] : []
+              delayedCreated = true
+              return mkIter(hit)
+            }
+            return mkIter([])
+          },
+          getFiles: () => mkIter([]),
+          createFile: jest.fn(),
+        }
+        const lockLiveRoot = {
+          getFoldersByName: (n) => {
+            if (n === 'CustomLegacy') {
+              throw new Error('legacy getFoldersByName outage')
+            }
+            return mkIter(n === 'Banking' ? [liveBankDir] : [])
+          },
+          createFolder: () => liveBankDir,
+        }
+        const liveReport = mod.auditAndBackfillCanonicalAttachments(
+          { dryRun: false, maxThreads: 10 },
+          {
+            canonicalDomains: ['02_Finance_Legal'],
+            allowDynamicSubfolders: false,
+          },
+          {
+            GmailApp: {
+              search: () => [
+                {
+                  getId: () => 'th-legacy-err',
+                  getFirstMessageSubject: () => 'Legacy Err',
+                  labels: ['02_Finance_Legal', 'Finance/CustomLegacy'],
+                  getMessages: () => [
+                    {
+                      getAttachments: () => [
+                        {
+                          getName: () => 'legacy.pdf',
+                          getContentType: () => 'application/pdf',
+                          getSize: () => bytes.length,
+                          getBytes: () => bytes,
+                        },
+                      ],
+                    },
+                  ],
+                },
+                {
+                  getId: () => 'th-race-idx',
+                  getFirstMessageSubject: () => 'Race Idx',
+                  labels: ['02_Finance_Legal', 'Finance/Banking'],
+                  getMessages: () => [
+                    {
+                      getAttachments: () => [
+                        {
+                          getName: () => 'race.pdf',
+                          getContentType: () => 'application/pdf',
+                          getSize: () => bytes.length,
+                          getBytes: () => bytes,
+                        },
+                      ],
+                    },
+                  ],
+                },
+                {
+                  getId: () => 'th-race-untag',
+                  getFirstMessageSubject: () => 'Race Untag',
+                  labels: ['02_Finance_Legal', 'Finance/Banking'],
+                  getMessages: () => [
+                    {
+                      getAttachments: () => [
+                        {
+                          getName: () => 'note.pdf',
+                          getContentType: () => 'application/pdf',
+                          getSize: () => bytes.length,
+                          getBytes: () => bytes,
+                        },
+                      ],
+                    },
+                  ],
+                },
+                {
+                  getId: () => 'th-nowrite',
+                  getFirstMessageSubject: () => 'NoWrite',
+                  labels: ['02_Finance_Legal', 'Finance/Banking'],
+                  getMessages: () => [
+                    {
+                      getAttachments: () => [
+                        {
+                          getName: () => 'nowrite.pdf',
+                          getContentType: () => 'application/pdf',
+                          getSize: () => bytes.length,
+                          getBytes: () => bytes,
+                        },
+                      ],
+                    },
+                  ],
+                },
+                {
+                  getId: () => 'th-recheck',
+                  getFirstMessageSubject: () => 'Recheck',
+                  labels: ['02_Finance_Legal', 'Finance/Banking'],
+                  getMessages: () => [
+                    {
+                      getAttachments: () => [
+                        {
+                          getName: () => 'created.pdf',
+                          getContentType: () => 'application/pdf',
+                          getSize: () => bytes.length,
+                          getBytes: () => bytes,
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+            DriveApp: {
+              getRootFolder: () => ({
+                getFoldersByName: () => mkIter([lockLiveRoot]),
+                createFolder: () => lockLiveRoot,
+              }),
+            },
+            Drive: {
+              Files: {
+                get: () => ({ properties: { ai_indexed: 'v1' } }),
+                update: jest.fn(),
+              },
+            },
+            LockService: {
+              getScriptLock: () => ({
+                tryLock: () => {
+                  liveLockHeld++
+                  return true
+                },
+                releaseLock: () => {
+                  liveLockHeld = Math.max(0, liveLockHeld - 1)
+                },
+              }),
+            },
+          }
+        )
+        expect(liveBankDir.createFile).not.toHaveBeenCalled()
+        expect(raceGetDescOutsideLockCalls).toBe(0)
+        expect(raceGetDescInsideLockCalls).toBeGreaterThan(0)
+        expect(
+          liveReport.items.find((i) => i.fileName === 'legacy.pdf')
+        ).toEqual(expect.objectContaining({ status: 'LOOKUP_ERROR' }))
+        // race.pdf switched cleanly to repair path instead of writing duplicate [AI_INDEXED] tag!
+        expect(raceIndexedFile.setDescription).not.toHaveBeenCalled()
+        expect(liveReport.items.find((i) => i.fileName === 'race.pdf')).toEqual(
+          expect.objectContaining({ status: 'ALREADY_STORED_AND_TAGGED' })
+        )
+        expect(untaggedLiveDesc).toContain('Concurrent human note')
+        expect(untaggedLiveDesc).toContain('[AI_INDEXED:v2]')
+        expect(
+          liveReport.items.find((i) => i.fileName === 'nowrite.pdf')
+        ).toEqual(expect.objectContaining({ status: 'TAG_ERROR' }))
+        expect(
+          liveReport.items.find((i) => i.fileName === 'created.pdf')
+        ).toEqual(expect.objectContaining({ status: 'TAGGED_EXISTING' }))
+
+        // Lock contention on untagged existing file -> TAG_ERROR (never TAGGED_EXISTING);
+        // Lock contention on missing new file -> BACKFILL_ERROR
+        const contendedUntaggedFile = {
+          getId: () => 'f-lock-fail-untag',
+          getName: () => 'contend.pdf',
+          getSize: () => bytes.length,
+          getBytes: () => bytes,
+          getBlob: () => ({ getBytes: () => bytes }),
+          getDescription: () => {
+            throw new Error('desc unavailable')
+          },
+          setDescription: jest.fn(),
+        }
+        const contendBankDir = {
+          getName: () => 'Banking',
+          getFilesByName: (n) =>
+            mkIter(n === 'contend.pdf' ? [contendedUntaggedFile] : []),
+          getFiles: () => mkIter([]),
+          createFile: jest.fn(),
+        }
+        const contendRoot = {
+          getFoldersByName: (n) =>
+            mkIter(n === 'Banking' ? [contendBankDir] : []),
+          createFolder: () => contendBankDir,
+        }
+        const contendReport = mod.auditAndBackfillCanonicalAttachments(
+          { dryRun: false, maxThreads: 5 },
+          {
+            canonicalDomains: ['02_Finance_Legal'],
+            allowDynamicSubfolders: false,
+          },
+          {
+            GmailApp: {
+              search: () => [
+                {
+                  getId: () => 'th-c-untag',
+                  getFirstMessageSubject: () => 'Contend Untag',
+                  labels: ['02_Finance_Legal', 'Finance/Banking'],
+                  getMessages: () => [
+                    {
+                      getAttachments: () => [
+                        {
+                          getName: () => 'contend.pdf',
+                          getContentType: () => 'application/pdf',
+                          getSize: () => bytes.length,
+                          getBytes: () => bytes,
+                        },
+                      ],
+                    },
+                  ],
+                },
+                {
+                  getId: () => 'th-c-new',
+                  getFirstMessageSubject: () => 'Contend New',
+                  labels: ['02_Finance_Legal', 'Finance/Banking'],
+                  getMessages: () => [
+                    {
+                      getAttachments: () => [
+                        {
+                          getName: () => 'newcontend.pdf',
+                          getContentType: () => 'application/pdf',
+                          getSize: () => bytes.length,
+                          getBytes: () => bytes,
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+            DriveApp: {
+              getRootFolder: () => ({
+                getFoldersByName: () => mkIter([contendRoot]),
+                createFolder: () => contendBankDir,
+              }),
+            },
+            LockService: {
+              getScriptLock: () => ({
+                tryLock: () => false,
+                releaseLock: jest.fn(),
+              }),
+            },
+          }
+        )
+        expect(contendReport.taggedCount).toBe(0)
+        expect(
+          contendReport.items.find((i) => i.fileName === 'contend.pdf')
+        ).toEqual(expect.objectContaining({ status: 'TAG_ERROR' }))
+        expect(
+          contendReport.items.find((i) => i.fileName === 'newcontend.pdf')
+        ).toEqual(expect.objectContaining({ status: 'BACKFILL_ERROR' }))
       } finally {
         warnSpy.mockRestore()
         logSpy.mockRestore()

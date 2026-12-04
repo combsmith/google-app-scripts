@@ -2118,21 +2118,28 @@ describe('v2 ingester helpers: sanitization, Drive properties, inline binary, fo
       2
     )
 
-    // Run 3: gone-1 retires on 3rd uninterrupted lookup failure;
+    // Run 3: gone-1 quarantines in place on 3rd uninterrupted lookup failure;
     // flaky-1 lookup succeeds while tagging fails -> lookupFailures resets to 0
     flakyLookupOk = true
     expect(processPendingTagging_(scriptProps, cfg, retryServices, 10)).toBe(0)
-    expect(readPendingTaggingMap_(scriptProps)['gone-1']).toBeUndefined()
+    expect(readPendingTaggingMap_(scriptProps)['gone-1']).toEqual(
+      expect.objectContaining({
+        quarantined: true,
+        lookupFailures: 3,
+      })
+    )
     expect(
       readPendingTaggingMap_(scriptProps)['flaky-1'].lookupFailures
     ).toBeUndefined()
 
-    // Next lookup failure on flaky-1 starts fresh at 1/3 instead of retiring immediately
+    // Next lookup failure on flaky-1 starts fresh at 1/3 instead of quarantining immediately;
+    // gone-1 stays quarantined and is skipped by ordinary processPendingTagging_ passes
     flakyLookupOk = false
     expect(processPendingTagging_(scriptProps, cfg, retryServices, 10)).toBe(0)
     expect(readPendingTaggingMap_(scriptProps)['flaky-1'].lookupFailures).toBe(
       1
     )
+    expect(readPendingTaggingMap_(scriptProps)['gone-1'].lookupFailures).toBe(3)
 
     // Clear queue cleanly, then test Thread #5: Layer 1 succeeds while Layer 2 Drive.Files.update fails
     writePendingTaggingMap_(scriptProps, {})
@@ -2233,10 +2240,11 @@ describe('v2 ingester helpers: sanitization, Drive properties, inline binary, fo
       sleep: jest.fn(),
       formatDate: jest.fn(() => '2026-10-15'),
     }
+    const openDocSpy = jest.fn(() => {
+      throw new Error('Doc read timeout')
+    })
     global.DocumentApp = {
-      openById: () => {
-        throw new Error('Doc read timeout')
-      },
+      openById: openDocSpy,
     }
     const aiFetchSpy = jest.fn()
     global.UrlFetchApp = { fetch: aiFetchSpy }
@@ -2245,6 +2253,7 @@ describe('v2 ingester helpers: sanitization, Drive properties, inline binary, fo
       searchFiles: () => mkIter([unreadableDoc]),
     }
     processDriveFilesWithAiIngester()
+    expect(openDocSpy).toHaveBeenCalledWith('doc-unreadable')
     expect(aiFetchSpy).not.toHaveBeenCalled()
     expect(unreadableDoc.moveTo).not.toHaveBeenCalled()
     expect(unreadableDoc.setName).not.toHaveBeenCalled()
@@ -2516,5 +2525,582 @@ describe('v2 ingester helpers: sanitization, Drive properties, inline binary, fo
         1
       )
     ).toBe(0)
+  })
+
+  test('covers quarantine resume, reset-marker guard, isTrashed isolation, collision clear, and metadata normalization', () => {
+    const mod = require('../src/index.js')
+    const gas = require('../code.gs')
+    const mkIter = (list) => {
+      let i = 0
+      return { hasNext: () => i < list.length, next: () => list[i++] }
+    }
+
+    // 1. Metadata normalization: string org -> ['Acme'], undated PDF freezes date at sync time, undated Workspace stays evergreen
+    const updatedDate = new Date('2026-10-15T18:00:00Z')
+    const fakePdf = {
+      getLastUpdated: () => updatedDate,
+    }
+    const normalizedPdf = mod.normalizeIngestionMetadata_(
+      {
+        canonicalDomain: '01_Household',
+        subLabel: 'Household/Bills',
+        organization: 'Acme',
+        title: 'Water Bill',
+      },
+      fakePdf,
+      'application/pdf',
+      {
+        Utilities: {
+          formatDate: (_d, tz) =>
+            tz === 'America/Chicago' ? '2026-10-15' : '2026-10-15',
+        },
+      }
+    )
+    expect(normalizedPdf.organization).toEqual(['Acme'])
+    expect(normalizedPdf.docDate).toBe('2026-10-15')
+
+    const normalizedGdoc = mod.normalizeIngestionMetadata_(
+      {
+        canonicalDomain: '01_Household',
+        subLabel: 'Household/Property',
+        organization: [' Acme ', ''],
+        title: 'House Manual',
+      },
+      fakePdf,
+      'application/vnd.google-apps.document',
+      {}
+    )
+    expect(normalizedGdoc.organization).toEqual(['Acme'])
+    expect(normalizedGdoc.docDate).toBe('')
+
+    const normalizedFallback = mod.normalizeIngestionMetadata_(
+      { canonicalDomain: '01_Household', docKind: 'standard' },
+      { getLastUpdated: () => new Date('invalid') },
+      '',
+      {}
+    )
+    expect(normalizedFallback.organization).toEqual([])
+    expect(normalizedFallback.docDate).toMatch(/^\d{4}-\d{2}-\d{2}$/)
+
+    // Checkpoint preserves frozen org & sync date on retry even after file.getLastUpdated() changes
+    {
+      const retryStore = {}
+      const retryProps = {
+        getProperty: (k) =>
+          Object.prototype.hasOwnProperty.call(retryStore, k)
+            ? retryStore[k]
+            : null,
+        setProperty: (k, v) => {
+          retryStore[k] = String(v)
+        },
+        deleteProperty: (k) => {
+          delete retryStore[k]
+        },
+      }
+      let curName = 'scan0001.pdf'
+      let curLastUpdated = new Date('2026-10-15T18:00:00Z')
+      let curDesc = ''
+      let descWritesFail = true
+      const billsDirFiles = []
+      const billsDir = {
+        getName: () => 'Bills',
+        getFilesByName: () => mkIter([]),
+      }
+      const inboxDir = {
+        getId: () => 'inbox-id',
+        getName: () => '00_Inbox',
+      }
+      const householdDir = {
+        getName: () => '01_Household',
+        getFoldersByName: (n) => mkIter(n === 'Bills' ? [billsDir] : []),
+        createFolder: () => billsDir,
+      }
+      const rootDir = {
+        getFoldersByName: (n) =>
+          mkIter(
+            n === '00_Inbox'
+              ? [inboxDir]
+              : n === '01_Household'
+                ? [householdDir]
+                : []
+          ),
+        createFolder: () => householdDir,
+      }
+      let movedFolder = inboxDir
+      const retryFile = {
+        getId: () => 'undated-1',
+        getName: () => curName,
+        setName: (n) => {
+          curName = n
+        },
+        getMimeType: () => 'application/pdf',
+        getLastUpdated: () => curLastUpdated,
+        getParents: () => mkIter([movedFolder]),
+        moveTo: (f) => {
+          movedFolder = f
+          billsDirFiles.push(curName)
+        },
+        getDescription: () => curDesc,
+        setDescription: (d) => {
+          if (descWritesFail) throw new Error('temp desc lock')
+          curDesc = d
+        },
+      }
+      const cfg = {
+        canonicalDomains: ['01_Household'],
+        inboxFolderName: '00_Inbox',
+      }
+      const services = {
+        DriveApp: {
+          getRootFolder: () => rootDir,
+          getFileById: () => retryFile,
+        },
+        Utilities: {
+          formatDate: (d) => d.toISOString().slice(0, 10),
+        },
+      }
+
+      // Initial pass freezes org=['Acme'] and docDate='2026-10-15'; setDescription fails
+      expect(
+        mod.completeFileFilingAndTagging_(
+          retryFile,
+          {
+            canonicalDomain: '01_Household',
+            subLabel: 'Household/Bills',
+            organization: 'Acme',
+            title: 'Receipt',
+          },
+          'scan0001.pdf',
+          cfg,
+          services,
+          retryProps
+        )
+      ).toBe(false)
+      expect(curName).toBe('2026-10-15 - Acme - Receipt.pdf')
+
+      // Advance file's lastUpdated and recover setDescription; retry preserves '2026-10-15' and 'Acme'
+      curLastUpdated = new Date('2026-11-02T18:00:00Z')
+      curName = 'scan0001.pdf'
+      movedFolder = inboxDir
+      descWritesFail = false
+      expect(mod.processPendingTagging_(retryProps, cfg, services, 10)).toBe(1)
+      expect(curName).toBe('2026-10-15 - Acme - Receipt.pdf')
+      expect(curDesc).toContain('Org: Acme')
+      expect(curDesc).toContain('Doc-Date: 2026-10-15')
+      expect(
+        mod.readPendingTaggingMap_(retryProps)['undated-1']
+      ).toBeUndefined()
+    }
+
+    // 2. Quarantine & reset-marker guard: uncommitted reset prevents stale quarantine; resumeQuarantinedPendingTagging recovers
+    {
+      const qStore = {}
+      let blockNextGenWrite = false
+      const qProps = {
+        getProperty: (k) =>
+          Object.prototype.hasOwnProperty.call(qStore, k) ? qStore[k] : null,
+        setProperty: (k, v) => {
+          if (
+            blockNextGenWrite &&
+            k.startsWith('DRIVE_INGESTER_PENDING_TAGGING')
+          ) {
+            throw new Error('quota write fail')
+          }
+          qStore[k] = String(v)
+        },
+        deleteProperty: (k) => {
+          delete qStore[k]
+        },
+      }
+      mod.writePendingTaggingMap_(qProps, {
+        'q-reset': {
+          originalName: 'reset.pdf',
+          metadata: { canonicalDomain: '01_Household', title: 'Reset' },
+          lookupFailures: 2,
+        },
+        'q-other': {
+          originalName: 'other.pdf',
+          metadata: { canonicalDomain: '01_Household', title: 'Other' },
+          quarantined: true,
+          lookupFailures: 3,
+        },
+      })
+      qStore.DRIVE_INGESTER_PENDING_LOOKUP_RESET = JSON.stringify({
+        'extra-id': true,
+      })
+
+      let allowLookupReset = true
+      let isTrashedThrows = false
+      const failDescFile = {
+        getId: () => 'q-reset',
+        getName: () => 'Reset.pdf',
+        getParents: () => mkIter([{ getName: 'Bills' }]),
+        isTrashed: () => {
+          if (isTrashedThrows) throw new Error('trash read timeout')
+          return false
+        },
+        getDescription: () => '',
+        setDescription: () => {
+          throw new Error('tagging still failing')
+        },
+      }
+      const qServices = {
+        DriveApp: {
+          getFileById: (id) => {
+            if (id === 'q-reset' && allowLookupReset) return failDescFile
+            throw new Error('transient outage')
+          },
+        },
+      }
+
+      // Attempt reset 2 -> 0 while pending write throws -> reset marker saved on both qProps & entry
+      blockNextGenWrite = true
+      expect(
+        mod.processPendingTagging_(
+          qProps,
+          { canonicalDomains: ['01_Household'] },
+          qServices,
+          10
+        )
+      ).toBe(0)
+      expect(
+        JSON.parse(qStore.DRIVE_INGESTER_PENDING_LOOKUP_RESET)['q-reset']
+      ).toBe(true)
+
+      // Next lookup failure sees reset marker -> starts at 1/3 instead of quarantining at 3/3!
+      blockNextGenWrite = false
+      allowLookupReset = false
+      expect(
+        mod.processPendingTagging_(
+          qProps,
+          { canonicalDomains: ['01_Household'] },
+          qServices,
+          10
+        )
+      ).toBe(0)
+      expect(mod.readPendingTaggingMap_(qProps)['q-reset'].lookupFailures).toBe(
+        1
+      )
+      expect(
+        mod.readPendingTaggingMap_(qProps)['q-reset'].quarantined
+      ).toBeUndefined()
+
+      // Clean marker when multi-entry marker map still has extra-id
+      expect(JSON.parse(qStore.DRIVE_INGESTER_PENDING_LOOKUP_RESET)).toEqual({
+        'extra-id': true,
+      })
+
+      // isTrashed() throw leaves q-reset queued cleanly
+      allowLookupReset = true
+      isTrashedThrows = true
+      expect(
+        mod.processPendingTagging_(
+          qProps,
+          { canonicalDomains: ['01_Household'] },
+          qServices,
+          10
+        )
+      ).toBe(0)
+      expect(mod.readPendingTaggingMap_(qProps)['q-reset']).toBeDefined()
+
+      // Recover q-other via resumeQuarantinedPendingTagging (missing DriveApp / bad shard / string option / maxFiles=1)
+      expect(
+        mod.resumeQuarantinedPendingTagging(
+          { getProperty: () => '{bad' },
+          {},
+          qServices
+        )
+      ).toBe(0)
+      expect(mod.resumeQuarantinedPendingTagging(qProps, {}, {})).toBe(0)
+
+      // Recover q-other with maxFiles=1 when DriveApp recovers; first simulate lookup OK + tagging fail -> unquarantined
+      let qOtherDesc = ''
+      let qOtherTagFails = true
+      const qOtherFile = {
+        getId: () => 'q-other',
+        getName: () => 'Other.pdf',
+        getParents: () => mkIter([{ getName: 'Bills' }]),
+        isTrashed: () => false,
+        getDescription: () => qOtherDesc,
+        setDescription: (d) => {
+          if (qOtherTagFails) throw new Error('still read-only')
+          qOtherDesc = d
+        },
+      }
+      const resumeServices = {
+        DriveApp: {
+          getFileById: (id) => (id === 'q-other' ? qOtherFile : null),
+        },
+      }
+      expect(
+        mod.resumeQuarantinedPendingTagging(
+          qProps,
+          { canonicalDomains: ['01_Household'] },
+          resumeServices,
+          { fileId: 'q-other', maxFiles: 1 }
+        )
+      ).toBe(0)
+      expect(
+        mod.readPendingTaggingMap_(qProps)['q-other'].quarantined
+      ).toBeUndefined()
+
+      // Re-quarantine q-other and recover via string option
+      mod.writePendingTaggingMap_(qProps, {
+        'q-other': {
+          originalName: 'other.pdf',
+          metadata: { canonicalDomain: '01_Household', title: 'Other' },
+          quarantined: true,
+          lookupFailures: 3,
+        },
+      })
+      qOtherTagFails = false
+      expect(
+        mod.resumeQuarantinedPendingTagging(
+          qProps,
+          { canonicalDomains: ['01_Household'] },
+          resumeServices,
+          'q-other'
+        )
+      ).toBe(1)
+      expect(qOtherDesc).toContain('[AI_INDEXED:v2]')
+      expect(mod.readPendingTaggingMap_(qProps)['q-other']).toBeUndefined()
+      expect(mod.readPendingTaggingMap_(qProps)['q-reset']).toBeUndefined()
+    }
+
+    // 3. collision-cap-exhausted with lookupFailures=1 does NOT recreate cleared checkpoint + null file + marker deleteProperty/setProperty fallbacks
+    {
+      const cStore = {}
+      const cPropsNoDel = {
+        getProperty: (k) =>
+          Object.prototype.hasOwnProperty.call(cStore, k) ? cStore[k] : null,
+        setProperty: (k, v) => {
+          cStore[k] = String(v)
+        },
+      }
+      const cPropsDel = {
+        getProperty: cPropsNoDel.getProperty,
+        setProperty: cPropsNoDel.setProperty,
+        deleteProperty: (k) => {
+          delete cStore[k]
+        },
+      }
+      const fullDest = {
+        getName: () => 'Primary_House',
+        getFilesByName: () => ({ hasNext: () => true }),
+      }
+      const inbox = { getId: () => 'inbox-c', getName: () => '00_Inbox' }
+      const domDir = {
+        getName: () => '01_Household',
+        getFoldersByName: () => mkIter([fullDest]),
+        createFolder: () => fullDest,
+      }
+      const rootDir = {
+        getFoldersByName: (n) => mkIter(n === '00_Inbox' ? [inbox] : [domDir]),
+        createFolder: () => domDir,
+      }
+      const colFile = {
+        getId: () => 'col-1',
+        getName: () => 'col.pdf',
+        getMimeType: () => 'application/pdf',
+        getLastUpdated: () => new Date('2026-10-15T12:00:00Z'),
+        getParents: () => mkIter([inbox]),
+      }
+      // First pass with no deleteProperty + another entry kept in map clears reset marker via '{}' fallback
+      mod.writePendingTaggingMap_(cPropsNoDel, {
+        'col-1': {
+          originalName: 'col.pdf',
+          metadata: { canonicalDomain: '01_Household', title: 'Col' },
+          lookupFailures: 1,
+        },
+        'keep-1': {
+          originalName: 'keep.pdf',
+          metadata: { canonicalDomain: '01_Household', title: 'Keep' },
+        },
+      })
+      cStore.DRIVE_INGESTER_PENDING_LOOKUP_RESET = JSON.stringify({
+        'col-1': true,
+      })
+      expect(
+        mod.processPendingTagging_(
+          cPropsNoDel,
+          { canonicalDomains: ['01_Household'], inboxFolderName: '00_Inbox' },
+          {
+            DriveApp: {
+              getRootFolder: () => rootDir,
+              getFileById: (id) => (id === 'col-1' ? colFile : null),
+            },
+          },
+          10
+        )
+      ).toBe(0)
+      expect(mod.readPendingTaggingMap_(cPropsNoDel)['col-1']).toBeUndefined()
+      expect(cStore.DRIVE_INGESTER_PENDING_LOOKUP_RESET).toBe('{}')
+
+      // Second pass with deleteProperty + single marker + null file from getFileById
+      mod.writePendingTaggingMap_(cPropsDel, {
+        'col-1': {
+          originalName: 'col.pdf',
+          metadata: { canonicalDomain: '01_Household', title: 'Col' },
+          lookupFailures: 1,
+        },
+        'null-1': {
+          originalName: 'null.pdf',
+          metadata: { canonicalDomain: '01_Household', title: 'Null' },
+        },
+      })
+      cStore.DRIVE_INGESTER_PENDING_LOOKUP_RESET = JSON.stringify({
+        'col-1': true,
+      })
+      expect(
+        mod.processPendingTagging_(
+          cPropsDel,
+          { canonicalDomains: ['01_Household'], inboxFolderName: '00_Inbox' },
+          {
+            DriveApp: {
+              getRootFolder: () => rootDir,
+              getFileById: (id) => (id === 'col-1' ? colFile : null),
+            },
+          },
+          10
+        )
+      ).toBe(0)
+      expect(mod.readPendingTaggingMap_(cPropsDel)).toEqual({})
+      expect(cStore.DRIVE_INGESTER_PENDING_LOOKUP_RESET).toBeUndefined()
+    }
+
+    // 4. Reset-marker corrupted / unreadable fallback + code.gs resumeQuarantinedDriveTagging lock guard + runner normalization
+    {
+      const badMarkerProps = {
+        getProperty: (k) => {
+          if (k === 'DRIVE_INGESTER_PENDING_LOOKUP_RESET') return '[]'
+          return badMarkerStore[k] || null
+        },
+        setProperty: (k, v) => {
+          if (k === 'DRIVE_INGESTER_PENDING_LOOKUP_RESET') {
+            throw new Error('marker write fail')
+          }
+          badMarkerStore[k] = String(v)
+        },
+        deleteProperty: (k) => {
+          delete badMarkerStore[k]
+        },
+      }
+      const badMarkerStore = {}
+      mod.writePendingTaggingMap_(badMarkerProps, {
+        'b-1': {
+          originalName: 'b.pdf',
+          metadata: { canonicalDomain: '01_Household', title: 'B' },
+          lookupFailures: 2,
+        },
+      })
+      // Non-object marker ('[]') -> indeterminate -> fail-closed reset prevents quarantine
+      expect(
+        mod.processPendingTagging_(
+          badMarkerProps,
+          {},
+          {
+            DriveApp: {
+              getFileById: () => {
+                throw new Error('err')
+              },
+            },
+          },
+          10
+        )
+      ).toBe(0)
+      expect(
+        mod.readPendingTaggingMap_(badMarkerProps)['b-1'].quarantined
+      ).toBeUndefined()
+
+      // Reset marker unreadable (throws) -> fail-closed
+      const throwingMarkerProps = {
+        getProperty: (k) => {
+          if (k === 'DRIVE_INGESTER_PENDING_LOOKUP_RESET') {
+            throw new Error('marker read fail')
+          }
+          return badMarkerStore[k] || null
+        },
+        setProperty: badMarkerProps.setProperty,
+        deleteProperty: badMarkerProps.deleteProperty,
+      }
+      expect(
+        mod.processPendingTagging_(
+          throwingMarkerProps,
+          {},
+          {
+            DriveApp: {
+              getFileById: () => {
+                throw new Error('err2')
+              },
+            },
+          },
+          10
+        )
+      ).toBe(0)
+
+      // code.gs resumeQuarantinedDriveTagging lock contention & success
+      const releaseSpy = jest.fn()
+      const gasStore = {}
+      global.getDriveIngesterConfig = () => ({
+        canonicalDomains: ['01_Household'],
+      })
+      global.PropertiesService = {
+        getScriptProperties: () => ({
+          getProperty: (k) =>
+            Object.prototype.hasOwnProperty.call(gasStore, k)
+              ? gasStore[k]
+              : null,
+          setProperty: (k, v) => {
+            gasStore[k] = String(v)
+          },
+          deleteProperty: (k) => {
+            delete gasStore[k]
+          },
+        }),
+      }
+      global.LockService = {
+        getScriptLock: () => ({
+          tryLock: () => false,
+          releaseLock: releaseSpy,
+        }),
+      }
+      expect(gas.resumeQuarantinedDriveTagging()).toBe(0)
+
+      gas.writePendingTaggingMap_(
+        global.PropertiesService.getScriptProperties(),
+        {
+          'g-1': {
+            originalName: 'g.pdf',
+            metadata: {
+              canonicalDomain: '01_Household',
+              organization: 'Acme',
+              docDate: '2026-10-15',
+              title: 'G',
+            },
+            quarantined: true,
+            lookupFailures: 3,
+          },
+        }
+      )
+      let gDesc = ''
+      global.LockService = {
+        getScriptLock: () => ({ tryLock: () => true, releaseLock: releaseSpy }),
+      }
+      global.DriveApp = {
+        getFileById: () => ({
+          getId: () => 'g-1',
+          getName: () => 'G.pdf',
+          getParents: () => mkIter([{ getName: 'Primary_House' }]),
+          isTrashed: () => false,
+          getDescription: () => gDesc,
+          setDescription: (d) => {
+            gDesc = d
+          },
+        }),
+      }
+      expect(gas.resumeQuarantinedDriveTagging('g-1')).toBe(1)
+      expect(releaseSpy).toHaveBeenCalled()
+      expect(gDesc).toContain('Org: Acme')
+    }
   })
 })
