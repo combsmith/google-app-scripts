@@ -1221,6 +1221,10 @@ function setDriveApiPropertiesSafe(fileId, props, services) {
     for (let i = 0; i < keys.length; i++) {
       const k = truncateUtf8ByBytes(String(keys[i]).trim(), 40)
       if (!k) continue
+      if (props[keys[i]] === null) {
+        cleanProps[k] = null
+        continue
+      }
       const kBytes = utf8ByteLength(k)
       const maxValBytes = Math.max(0, 120 - kBytes)
       const v = truncateUtf8ByBytes(

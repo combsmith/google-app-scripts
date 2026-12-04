@@ -5041,6 +5041,221 @@ describe.each([
         expect(
           contendReport.items.find((i) => i.fileName === 'newcontend.pdf')
         ).toEqual(expect.objectContaining({ status: 'BACKFILL_ERROR' }))
+
+        // 12. Codex P2 (PRRT_kwDORFz9wc6_4Evg): clearing sublabel on reclassification or repair sends ai_sublabel: null to Drive API
+        let customMovedTo = null
+        let customDesc =
+          '[AI_INDEXED] [AI_INDEXED:v2]\nDomain: 08_Custom\nSub-label: 08_Custom/OldSub\nThread-ID: th-custom'
+        const customFile = {
+          getId: () => 'f-custom-clear',
+          getName: () => 'doc.pdf',
+          setName: jest.fn(),
+          getSize: () => bytes.length,
+          getBytes: () => bytes,
+          getBlob: () => ({ getBytes: () => bytes }),
+          getDescription: () => customDesc,
+          setDescription: jest.fn((d) => {
+            customDesc = d
+          }),
+          moveTo: (f) => {
+            customMovedTo = f
+          },
+        }
+        const customOldDir = {
+          getName: () => 'OldSub',
+          getFilesByName: (n) => mkIter(n === 'doc.pdf' ? [customFile] : []),
+          getFiles: () => mkIter([customFile]),
+        }
+        const customGenDir = {
+          getName: () => 'General',
+          getFilesByName: () => mkIter([]),
+          getFiles: () => mkIter([]),
+          createFile: jest.fn(),
+        }
+        const customRoot = {
+          getFoldersByName: (n) =>
+            mkIter(
+              n === 'OldSub'
+                ? [customOldDir]
+                : n === 'General'
+                  ? [customGenDir]
+                  : []
+            ),
+          createFolder: () => customGenDir,
+        }
+        const clearSubUpdates = []
+        const customLbl = (name) => ({ getName: () => name })
+        const customThread = {
+          getId: () => 'th-custom',
+          getFirstMessageSubject: () => 'Domain Only',
+          getLabels: () => [
+            customLbl('08_Custom'),
+            customLbl('08_Custom/OldSub'),
+          ],
+          addLabel: jest.fn(),
+          removeLabel: jest.fn(),
+          getMessages: () => [
+            {
+              getFrom: () => 'Sender <noreply@example.com>',
+              getSubject: () => 'Domain Only',
+              getPlainBody: () => 'body',
+              getAttachments: () => [
+                {
+                  getName: () => 'doc.pdf',
+                  getContentType: () => 'application/pdf',
+                  getSize: () => bytes.length,
+                  getBytes: () => bytes,
+                },
+              ],
+            },
+          ],
+        }
+        mod.reclassifyThreadsByQuery(
+          'q',
+          { dryRun: false, maxThreads: 5 },
+          {
+            canonicalDomains: ['08_Custom'],
+            processedLabel: 'Processed',
+            retryLabel: 'AI/Needs-Retry',
+          },
+          {
+            GmailApp: {
+              search: () => [customThread],
+              getUserLabelByName: (n) => customLbl(n),
+            },
+            DriveApp: {
+              getRootFolder: () => ({
+                getFoldersByName: () => mkIter([customRoot]),
+                createFolder: () => customRoot,
+              }),
+            },
+            Drive: {
+              Files: {
+                update: (body, id) => {
+                  clearSubUpdates.push({ id, body })
+                },
+              },
+            },
+            classifyFn: () => ({
+              canonicalDomain: '08_Custom',
+              subLabel: null,
+              action: 'archive',
+              category: 'Updates',
+            }),
+          }
+        )
+        expect(customMovedTo).toBe(customGenDir)
+        expect(customDesc).toContain('Sub-label: \n')
+        expect(clearSubUpdates).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              id: 'f-custom-clear',
+              body: {
+                properties: {
+                  ai_domain: '08_Custom',
+                  ai_sublabel: null,
+                },
+              },
+            }),
+          ])
+        )
+
+        // repairIndexedFileProperties_ also deletes stale existing.ai_sublabel when description cleared it or domain-only thread repairs it,
+        // while preserving existing.ai_sublabel on legacy v1 shared files that have no Sub-label: line
+        const repairClearUpdates = []
+        expect(
+          mod.repairIndexedFileProperties_(
+            {
+              getId: () => 'f-repair-clear',
+              getDescription: () =>
+                '[AI_INDEXED] [AI_INDEXED:v2]\nDomain: 02_Finance_Legal\nSub-label: \nThread-ID: th-orig',
+            },
+            '',
+            { ai_domain: '02_Finance_Legal', ai_sublabel: '' },
+            'th-orig',
+            {
+              Drive: {
+                Files: {
+                  get: () => ({
+                    properties: {
+                      ai_indexed: 'v2',
+                      ai_domain: '02_Finance_Legal',
+                      ai_sublabel: 'Finance/Banking',
+                    },
+                  }),
+                  update: (body, id) => {
+                    repairClearUpdates.push({ id, body })
+                  },
+                },
+              },
+            }
+          )
+        ).toBe('repaired')
+        expect(repairClearUpdates[0].body.properties.ai_sublabel).toBeNull()
+
+        const legacyKeepUpdates = []
+        expect(
+          mod.repairIndexedFileProperties_(
+            {
+              getId: () => 'f-legacy-keep',
+              getDescription: () =>
+                '[AI_INDEXED]\nDomain: 02_Finance_Legal\nThread-ID: th-orig\nThread-ID: th-two',
+            },
+            '',
+            { ai_domain: '02_Finance_Legal', ai_sublabel: '' },
+            'th-orig',
+            {
+              Drive: {
+                Files: {
+                  get: () => ({
+                    properties: {
+                      ai_indexed: 'v1',
+                      ai_domain: '02_Finance_Legal',
+                      ai_sublabel: 'Finance/Taxes',
+                    },
+                  }),
+                  update: (body, id) => {
+                    legacyKeepUpdates.push({ id, body })
+                  },
+                },
+              },
+            }
+          )
+        ).toBe('repaired')
+        expect(legacyKeepUpdates[0].body.properties.ai_sublabel).toBe(
+          'Finance/Taxes'
+        )
+
+        const sharedClearUpdates = []
+        expect(
+          mod.repairIndexedFileProperties_(
+            {
+              getId: () => 'f-shared-clear',
+              getDescription: () =>
+                '[AI_INDEXED] [AI_INDEXED:v2]\nDomain: 02_Finance_Legal\nSub-label: \nThread-ID: th-orig\nThread-ID: th-two',
+            },
+            '',
+            { ai_domain: '02_Finance_Legal', ai_sublabel: '' },
+            'th-orig',
+            {
+              Drive: {
+                Files: {
+                  get: () => ({
+                    properties: {
+                      ai_indexed: 'v2',
+                      ai_domain: '02_Finance_Legal',
+                      ai_sublabel: 'Finance/Banking',
+                    },
+                  }),
+                  update: (body, id) => {
+                    sharedClearUpdates.push({ id, body })
+                  },
+                },
+              },
+            }
+          )
+        ).toBe('repaired')
+        expect(sharedClearUpdates[0].body.properties.ai_sublabel).toBeNull()
       } finally {
         warnSpy.mockRestore()
         logSpy.mockRestore()

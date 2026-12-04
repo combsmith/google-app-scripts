@@ -4210,25 +4210,7 @@ function readRepairLiveDescription_(file, fallbackDesc, foundId) {
   return { ok: true, desc: (file && file.description) || fallbackDesc || '' }
 }
 
-function repairIndexedFileProperties_(
-  file,
-  desc,
-  currentDriveProps,
-  currentThreadId,
-  services
-) {
-  const foundId = file && typeof file.getId === 'function' ? file.getId() : ''
-  const driveApi =
-    (services && services.Drive) ||
-    (typeof Drive !== 'undefined' ? Drive : null)
-  if (
-    !foundId ||
-    !driveApi ||
-    !driveApi.Files ||
-    typeof driveApi.Files.get !== 'function'
-  ) {
-    return 'unchanged'
-  }
+function fetchExistingDriveProperties_(driveApi, foundId) {
   let fileMeta = null
   let readErr = null
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -4250,10 +4232,70 @@ function repairIndexedFileProperties_(
         ': ' +
         readErr.message
     )
+    return { ok: false, properties: {} }
+  }
+  return { ok: true, properties: (fileMeta && fileMeta.properties) || {} }
+}
+
+function resolveRepairSublabelState_(
+  liveDesc,
+  parsed,
+  existing,
+  currentDriveProps,
+  sharedWithOthers
+) {
+  const callerHasSublabelProp = Object.prototype.hasOwnProperty.call(
+    currentDriveProps,
+    'ai_sublabel'
+  )
+  const exclusiveCleared =
+    !sharedWithOthers && callerHasSublabelProp && !currentDriveProps.ai_sublabel
+  const descCleared =
+    /^\s*sub-label:\s*$/im.test(liveDesc || '') && !parsed.subLabel
+  if (exclusiveCleared) {
+    return {
+      targetSublabel: '',
+      shouldClearSublabel: Boolean(existing.ai_sublabel),
+    }
+  }
+  const targetSublabel =
+    (!sharedWithOthers && currentDriveProps.ai_sublabel) ||
+    parsed.subLabel ||
+    (descCleared ? '' : existing.ai_sublabel) ||
+    currentDriveProps.ai_sublabel ||
+    ''
+  return {
+    targetSublabel: targetSublabel,
+    shouldClearSublabel: Boolean(
+      descCleared && !targetSublabel && existing.ai_sublabel
+    ),
+  }
+}
+
+function repairIndexedFileProperties_(
+  file,
+  desc,
+  currentDriveProps,
+  currentThreadId,
+  services
+) {
+  const foundId = file && typeof file.getId === 'function' ? file.getId() : ''
+  const driveApi =
+    (services && services.Drive) ||
+    (typeof Drive !== 'undefined' ? Drive : null)
+  if (
+    !foundId ||
+    !driveApi ||
+    !driveApi.Files ||
+    typeof driveApi.Files.get !== 'function'
+  ) {
+    return 'unchanged'
+  }
+  const fetchedProps = fetchExistingDriveProperties_(driveApi, foundId)
+  if (!fetchedProps.ok) {
     return 'error'
   }
-
-  const existing = (fileMeta && fileMeta.properties) || {}
+  const existing = fetchedProps.properties
   const descRead = readRepairLiveDescription_(file, desc, foundId)
   if (!descRead.ok) {
     return 'error'
@@ -4270,12 +4312,15 @@ function repairIndexedFileProperties_(
     existing.ai_domain ||
     currentDriveProps.ai_domain ||
     ''
-  const targetSublabel =
-    (!sharedWithOthers && currentDriveProps.ai_sublabel) ||
-    parsed.subLabel ||
-    existing.ai_sublabel ||
-    currentDriveProps.ai_sublabel ||
-    ''
+  const sublabelState = resolveRepairSublabelState_(
+    liveDesc,
+    parsed,
+    existing,
+    currentDriveProps,
+    sharedWithOthers
+  )
+  const targetSublabel = sublabelState.targetSublabel
+  const shouldClearSublabel = sublabelState.shouldClearSublabel
   const samePrimaryThread =
     !parsed.threadId || parsed.threadId === currentThreadId
   const targetThreadId =
@@ -4303,8 +4348,11 @@ function repairIndexedFileProperties_(
   const needsUpdate =
     existing.ai_indexed !== 'v2' ||
     (normalizedTargetDomain && existing.ai_domain !== normalizedTargetDomain) ||
-    (normalizedTargetSublabel &&
-      existing.ai_sublabel !== normalizedTargetSublabel)
+    shouldClearSublabel ||
+    Boolean(
+      normalizedTargetSublabel &&
+      existing.ai_sublabel !== normalizedTargetSublabel
+    )
   if (!needsUpdate) {
     return 'unchanged'
   }
@@ -4312,7 +4360,7 @@ function repairIndexedFileProperties_(
   const nextProps = {
     ai_indexed: 'v2',
     ai_domain: targetDomain,
-    ai_sublabel: targetSublabel,
+    ai_sublabel: targetSublabel || (shouldClearSublabel ? null : ''),
     ai_org: targetOrg,
     ai_doc_date: targetDocDate,
     ai_thread_id: targetThreadId,
@@ -7263,7 +7311,7 @@ function refreshRelocatedFileClassification_(
       destId,
       {
         ai_domain: newDomain || '',
-        ai_sublabel: newSubLabel || '',
+        ai_sublabel: newSubLabel ? newSubLabel : null,
       },
       services
     )
@@ -8346,6 +8394,8 @@ function withEffectiveSubLabel_(classification, effectiveLabel) {
     !classification ||
     !effectiveLabel ||
     isRootDomainLabel(effectiveLabel) ||
+    classification.canonicalDomain === effectiveLabel ||
+    classification.canonical_label === effectiveLabel ||
     classification.subLabel === effectiveLabel
   ) {
     return classification
