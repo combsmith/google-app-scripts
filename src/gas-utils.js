@@ -291,3 +291,123 @@ module.exports = {
   matchCustomSublabelFolderMap,
   nextVersionedDriveFilename,
 }
+
+/**
+ * Computes the log-shard suffix (`YYYY-Q<n>` or `YYYY-MM`) for an entry date,
+ * or `''` when the date cannot be parsed.
+ *
+ * @param {string|Date} entryDate - `yyyy-MM-dd` string or Date object
+ * @param {string} mode - `'quarterly'` or `'monthly'`
+ * @returns {string} Shard suffix or empty string
+ */
+function resolveNoteLogShardSuffix(entryDate, mode) {
+  let year = 0
+  let month = 0
+  if (entryDate instanceof Date && !Number.isNaN(entryDate.getTime())) {
+    year = entryDate.getUTCFullYear()
+    month = entryDate.getUTCMonth() + 1
+  } else {
+    const m = /^(\d{4})-(\d{2})/.exec(String(entryDate || '').trim())
+    if (m) {
+      year = Number(m[1])
+      month = Number(m[2])
+    }
+  }
+  if (!year || month < 1 || month > 12) return ''
+  if (mode === 'monthly') {
+    return year + '-' + String(month).padStart(2, '0')
+  }
+  return year + '-Q' + Math.ceil(month / 3)
+}
+
+/**
+ * Strips HTML comment delimiter sequences iteratively using literal string
+ * replacement (no regular expressions) so untrusted strings cannot break out
+ * of a metadata HTML comment.
+ *
+ * @param {*} value - Raw comment payload
+ * @returns {string} Sanitized payload
+ */
+function sanitizeHtmlCommentPayload(value) {
+  let out = String(value || '')
+  let prev
+  do {
+    prev = out
+    out = out
+      .split('<!--')
+      .join('')
+      .split('--!>')
+      .join('')
+      .split('-->')
+      .join('')
+  } while (out !== prev)
+  return out
+}
+
+/**
+ * GitHub sync Rule 6 patterns — detect and refuse mojibake in new entries
+ */
+const RULE6_PATTERNS = [
+  [/\S \? \S/, "' ? ' between words (was an em dash or a · separator)"],
+  [/\?\?/, "'??' (was a multi-codepoint emoji)"],
+  [/[A-Za-z]\?[A-Za-z]/, "'?' inside a word (was a curly apostrophe)"],
+  [/\uFFFD/, 'U+FFFD replacement character'],
+]
+
+/**
+ * Refuse to write an entry that already shows mojibake.
+ * Strips URLs before testing to avoid false positives on URL query params.
+ */
+function assertClean_(text, what) {
+  if (!text) return
+  const stripped = String(text).replace(/https?:\/\/\S+/g, '')
+  for (let i = 0; i < RULE6_PATTERNS.length; i++) {
+    if (RULE6_PATTERNS[i][0].test(stripped)) {
+      throw new Error(
+        `Rule 6: refusing to write ${what} — ${RULE6_PATTERNS[i][1]}`
+      )
+    }
+  }
+}
+
+/**
+ * Refuse to write when a non-ASCII char in the source text became '?' on the way out.
+ */
+function assertNoAsciiReplacement_(source, rendered) {
+  if (!source || !rendered) return
+  if (rendered.indexOf('?') === -1) return
+  const lost = []
+  for (let i = 0; i < source.length; i++) {
+    const c = source.charAt(i)
+    if (
+      c.charCodeAt(0) > 127 &&
+      rendered.indexOf(c) === -1 &&
+      lost.indexOf(c) === -1
+    ) {
+      lost.push(c)
+    }
+  }
+  if (lost.length) {
+    throw new Error(
+      `Rule 6: refusing to write text that flattened non-ASCII to "?": ${lost.join(' ')} — encode as UTF-8, not ASCII.`
+    )
+  }
+}
+
+module.exports = {
+  getCleanBody,
+  getFileHash,
+  trimEdgePunctuation,
+  stripLoneSurrogates,
+  utf8ByteLength,
+  sanitizeDriveSegment,
+  truncateUtf8ByBytes,
+  setDriveApiPropertiesSafe,
+  matchCustomSublabelFolderMap,
+  nextVersionedDriveFilename,
+  resolveNoteLogShardSuffix,
+  sanitizeHtmlCommentPayload,
+  RULE6_PATTERNS,
+  assertClean_,
+  assertNoAsciiReplacement_,
+}

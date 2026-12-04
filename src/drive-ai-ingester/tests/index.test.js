@@ -140,7 +140,6 @@ describe('analyzeDocumentWithAi', () => {
       .mockImplementationOnce(() => {
         throw new Error('net')
       })
-      .mockReturnValueOnce(makeResponse(200, geminiBody('no json here')))
     const res = analyzeDocumentWithAi('f', 't', config, {
       UrlFetchApp: { fetch },
       Utilities: { sleep },
@@ -163,6 +162,20 @@ describe('analyzeDocumentWithAi', () => {
       expect.stringContaining('gemma-4-31b-it:generateContent'),
       expect.any(Object)
     )
+    // Retired models are never called.
+    expect(JSON.stringify(fetch.mock.calls)).not.toMatch(/gemini-(1\.5|2\.0)/)
+  })
+
+  test('returns null when a model answers without JSON', () => {
+    const fetch = jest
+      .fn()
+      .mockReturnValue(makeResponse(200, geminiBody('no json here')))
+    expect(
+      analyzeDocumentWithAi('f', 't', config, {
+        UrlFetchApp: { fetch },
+        Utilities: { sleep: jest.fn() },
+      })
+    ).toBeNull()
   })
 
   test('attaches inlineData for PDFs and images <= 15MB and passes folderPath in prompt', () => {
@@ -247,7 +260,8 @@ describe('applyDualLayerTagsToDriveFile', () => {
 
   test('sets AI_INDEXED:v2 description and Drive properties without mutating Google Doc body', () => {
     const body = { getText: () => 'text', insertParagraph: jest.fn() }
-    const DocumentApp = { openById: () => ({ getBody: () => body }) }
+    const openById = jest.fn(() => ({ getBody: () => body }))
+    const DocumentApp = { openById }
     const update = jest.fn()
     const metaWithOrig = Object.assign({}, meta, { originalName: 'raw.pdf' })
     const file = makeFile({ getMimeType: () => 'gdoc' })
@@ -280,6 +294,7 @@ describe('applyDualLayerTagsToDriveFile', () => {
       null,
       { supportsAllDrives: true }
     )
+    expect(openById).not.toHaveBeenCalled()
     expect(body.insertParagraph).not.toHaveBeenCalled()
   })
 
@@ -301,6 +316,8 @@ describe('applyDualLayerTagsToDriveFile', () => {
   })
 
   test('handles non-array metadata tags, people, and organization gracefully', () => {
+    const body = { getText: () => 'text', insertParagraph: jest.fn() }
+    const openById = jest.fn(() => ({ getBody: () => body }))
     const file = makeFile({ getMimeType: () => 'gdoc', getId: undefined })
     const nonArrayMeta = {
       canonicalDomain: '01_Household',
@@ -311,6 +328,7 @@ describe('applyDualLayerTagsToDriveFile', () => {
     }
     expect(
       applyDualLayerTagsToDriveFile(file, nonArrayMeta, {
+        DocumentApp: { openById },
         MimeType,
         Utilities,
       })
@@ -318,6 +336,8 @@ describe('applyDualLayerTagsToDriveFile', () => {
     expect(file.setDescription).toHaveBeenCalledWith(
       expect.stringContaining('Domain: 01_Household')
     )
+    expect(openById).not.toHaveBeenCalled()
+    expect(body.insertParagraph).not.toHaveBeenCalled()
   })
 
   test('returns false when layer 1 fails', () => {
@@ -329,6 +349,22 @@ describe('applyDualLayerTagsToDriveFile', () => {
     expect(
       applyDualLayerTagsToDriveFile(file, meta, { MimeType, Utilities })
     ).toBe(false)
+  })
+
+  test('does not depend on DocumentApp being available', () => {
+    const DocumentApp = {
+      openById: () => {
+        throw new Error('x')
+      },
+    }
+    const file = makeFile({ getMimeType: () => 'gdoc' })
+    expect(
+      applyDualLayerTagsToDriveFile(file, meta, {
+        DocumentApp,
+        MimeType,
+        Utilities,
+      })
+    ).toBe(true)
   })
 })
 
@@ -707,6 +743,19 @@ describe('processDriveFilesWithAiIngester runner & functional validation', () =>
         ),
     }
 
+    const iter = (items) => {
+      let i = 0
+      return { hasNext: () => i < items.length, next: () => items[i++] }
+    }
+    const folder = (id, name, parents) => ({
+      getId: () => id,
+      getName: () => name,
+      getParents: () => iter(parents || []),
+    })
+    const householdRoot = folder('f-root', '01_Household', [])
+    const householdSub = folder('f-sub', 'Primary_House', [householdRoot])
+    const personalFolder = folder('f-personal', 'Personal Notes', [])
+
     const testFile = {
       getName: () => 'My Test Doc',
       getDescription: () => '',
@@ -715,7 +764,15 @@ describe('processDriveFilesWithAiIngester runner & functional validation', () =>
       getId: () => 'doc123',
       getLastUpdated: () => new Date(),
       getUrl: () => 'https://drive.google.com/file/d/doc123',
+      getParents: () => iter([householdSub]),
     }
+
+    const outOfTreeFile = Object.assign({}, testFile, {
+      getName: () => 'Shared Coaching Notes',
+      setDescription: jest.fn(),
+      getId: () => 'doc999',
+      getParents: () => iter([personalFolder]),
+    })
 
     const errorFile = {
       getName: () => 'Corrupt Doc',
@@ -724,7 +781,7 @@ describe('processDriveFilesWithAiIngester runner & functional validation', () =>
       },
     }
 
-    let filesList = [errorFile, testFile]
+    let filesList = [errorFile, outOfTreeFile, testFile]
     let index = 0
     const mockIterator = {
       hasNext: () => index < filesList.length,
@@ -739,10 +796,16 @@ describe('processDriveFilesWithAiIngester runner & functional validation', () =>
 
     processDriveFilesWithAiIngester()
 
-    expect(global.DriveApp.searchFiles).toHaveBeenCalled()
+    expect(global.DriveApp.searchFiles).toHaveBeenCalledWith(
+      expect.stringContaining("'me' in owners")
+    )
     expect(testFile.setDescription).toHaveBeenCalledWith(
       expect.stringContaining('[AI_INDEXED]')
     )
+    // Documents outside the canonical folder tree are never tagged or summarized.
+    expect(outOfTreeFile.setDescription).not.toHaveBeenCalled()
+    // Document bodies are never edited.
+    expect(docBody.insertParagraph).not.toHaveBeenCalled()
     expect(deleteProperty).toHaveBeenCalledWith(
       'DRIVE_INGESTER_CONTINUATION_TOKEN'
     )
@@ -3102,5 +3165,157 @@ describe('v2 ingester helpers: sanitization, Drive properties, inline binary, fo
       expect(releaseSpy).toHaveBeenCalled()
       expect(gDesc).toContain('Org: Acme')
     }
+  })
+})
+
+describe('canonical scope, shards and markers', () => {
+  const {
+    isInCanonicalFolderTree_,
+    noteLogShardSuffix_,
+    getNotePathForDomain: notePath,
+    formatDriveIngestionEntry: fmt,
+  } = require('../src/index')
+  const originalProps = global.PropertiesService
+  afterEach(() => {
+    global.PropertiesService = originalProps
+  })
+  const iter = (items) => {
+    let i = 0
+    return { hasNext: () => i < items.length, next: () => items[i++] }
+  }
+
+  test('walks ancestors, memoizes folders and tolerates errors', () => {
+    const getParents = jest.fn(() => iter([]))
+    const root = {
+      getId: () => 'r',
+      getName: () => '02_Finance_Legal',
+      getParents,
+    }
+    const mid = {
+      getId: () => 'm',
+      getName: () => 'Taxes',
+      getParents: () => iter([root]),
+    }
+    const cache = {}
+    const file = { getParents: () => iter([mid]) }
+    expect(isInCanonicalFolderTree_(file, ['02_Finance_Legal'], cache)).toBe(
+      true
+    )
+    expect(cache).toEqual({ r: true, m: true })
+    expect(isInCanonicalFolderTree_(file, ['01_Household'], {})).toBe(false)
+    const broken = {
+      getName: () => 'x',
+      getParents: () => {
+        throw new Error('no access')
+      },
+    }
+    jest.spyOn(console, 'warn').mockImplementation(() => {})
+    expect(isInCanonicalFolderTree_(broken, ['01_Household'])).toBe(false)
+    console.warn.mockRestore()
+  })
+
+  test('shards note paths when NOTE_LOG_SHARDING is set', () => {
+    global.PropertiesService = {
+      getScriptProperties: () => ({ getProperty: () => 'quarterly' }),
+    }
+    expect(notePath('04_Family_Health', null, '2026-11-02')).toBe(
+      '04_Family_Health/activity/2026-Q4.md'
+    )
+    global.PropertiesService = {
+      getScriptProperties: () => ({ getProperty: () => 'monthly' }),
+    }
+    expect(
+      notePath('04_Family_Health', null, new Date(Date.UTC(2026, 1, 3)))
+    ).toBe('04_Family_Health/activity/2026-02.md')
+    expect(notePath('04_Family_Health', null, 'bad')).toBe(
+      '04_Family_Health/index.md'
+    )
+    global.PropertiesService = {
+      getScriptProperties: () => {
+        throw new Error('x')
+      },
+    }
+    expect(notePath('04_Family_Health', null, '2026-11-02')).toBe(
+      '04_Family_Health/index.md'
+    )
+    expect(noteLogShardSuffix_('2026-00-01', 'quarterly')).toBe('')
+  })
+
+  test('adds and sanitizes a drive source marker, aborts FILE_TOO_LARGE without retries, and hoists per-run pending reads', () => {
+    expect(fmt('2026-11-12', 'T', 'u', '', [], [], null, 'abc')).toContain(
+      '<!-- source: drive file=abc -->'
+    )
+    expect(
+      fmt('2026-11-12', 'T', 'u', '', [], [], null, 'abc-->inject<!--')
+    ).toContain('<!-- source: drive file=abcinject -->')
+
+    const {
+      appendMarkdownEntryToGitHubRepo,
+      extractEntrySourceMarker_,
+    } = require('../gitHubSync.gs')
+    const { processDriveFilesWithAiIngester } = require('../code.gs')
+
+    expect(extractEntrySourceMarker_('no marker')).toBe('')
+    expect(
+      extractEntrySourceMarker_('line1\n<!-- source: drive file=1 -->\n')
+    ).toBe('<!-- source: drive file=1 -->')
+
+    global.getDriveIngesterConfig = () => ({
+      githubToken: 'tok',
+      githubRepoOwner: 'owner',
+      githubRepoName: 'repo',
+      geminiApiKey: 'k',
+      canonicalDomains: ['01_Household'],
+    })
+    global.Utilities = {
+      sleep: jest.fn(),
+      formatDate: () => '2026-11-12',
+    }
+    global.UrlFetchApp = {
+      fetch: jest.fn(() =>
+        makeResponse(200, JSON.stringify({ encoding: 'none', content: '' }))
+      ),
+    }
+    expect(
+      appendMarkdownEntryToGitHubRepo('01_Household/index.md', '### E', 'm')
+    ).toBe(false)
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1)
+    expect(global.Utilities.sleep).not.toHaveBeenCalled()
+
+    // Hoisted readPendingTaggingMap_: 5 already-indexed files only trigger 1 shard read batch
+    const getPropSpy = jest.fn(() => null)
+    global.PropertiesService = {
+      getScriptProperties: () => ({
+        getProperty: getPropSpy,
+        setProperty: jest.fn(),
+        deleteProperty: jest.fn(),
+      }),
+    }
+    global.LockService = {
+      getScriptLock: () => ({ tryLock: () => true, releaseLock: jest.fn() }),
+    }
+    global.MimeType = { GOOGLE_DOCS: 'gdoc', PLAIN_TEXT: 'text/plain' }
+    let idx = 0
+    const unindexedOutsideTree = Array.from({ length: 5 }, (_, k) => ({
+      getId: () => 'out-' + k,
+      getName: () => 'Outside-' + k,
+      getDescription: () => '',
+      getMimeType: () => 'text/plain',
+      getParents: () =>
+        iter([{ getName: 'Unrelated', getParents: () => iter([]) }]),
+    }))
+    global.DriveApp = {
+      searchFiles: () => ({
+        hasNext: () => idx < unindexedOutsideTree.length,
+        next: () => unindexedOutsideTree[idx++],
+        getContinuationToken: () => 'tok',
+      }),
+    }
+    processDriveFilesWithAiIngester()
+    const pendingReads = getPropSpy.mock.calls.filter(([k]) =>
+      String(k).startsWith('DRIVE_INGESTER_PENDING_TAGGING')
+    )
+    // Only processPendingTagging_ (readActivePendingGen_ + shard 0) and hoisted runPendingMap (readActivePendingGen_ + shard 0)
+    expect(pendingReads.length).toBe(4)
   })
 })

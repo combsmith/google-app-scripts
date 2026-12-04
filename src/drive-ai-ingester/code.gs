@@ -1,7 +1,9 @@
 /**
  * Main entry point for Google Drive AI Ingestion & Dual-Layer Auto-Tagging Engine.
  * PROD RUNTIME: Runs autonomously 24/7 in Google Apps Script via 15-minute Cloud Trigger.
- * Continuously iterates page-by-page over ALL non-media files across the ENTIRE Google Drive.
+ * Iterates page-by-page over Google Docs and text files the account OWNS, and
+ * ingests only those filed under a canonical domain folder (01_Household ...
+ * 07_Community_NonProfit). Tags go in the Drive description; bodies are never edited.
  */
 
 var DRIVE_AI_INGESTER_VERSION = 'v2.0.0-drive-continuous'
@@ -10,6 +12,13 @@ var DRIVE_INGESTER_PENDING_KEY_ = 'DRIVE_INGESTER_PENDING_TAGGING'
 var DRIVE_INGESTER_PENDING_GEN_KEY_ = 'DRIVE_INGESTER_PENDING_TAGGING_GEN'
 var DRIVE_INGESTER_PENDING_CURSOR_KEY_ = 'DRIVE_INGESTER_PENDING_CURSOR'
 var DRIVE_INGESTER_LOOKUP_RESET_KEY_ = 'DRIVE_INGESTER_PENDING_LOOKUP_RESET'
+/**
+ * Per-shard and shard-count bounds for the double-buffered pending tagging
+ * queue: 25 shards * 8,000 UTF-8 bytes = 200 KB max per generation (400 KB max
+ * across generations A and B), staying strictly under Google Apps Script's
+ * 500 KB ScriptProperties total quota. `writePendingTaggingMap_` fails closed
+ * before filing so files stay safely in `00_Inbox` if capacity is reached.
+ */
 var DRIVE_INGESTER_PENDING_SHARD_LIMIT_BYTES_ = 8000
 var DRIVE_INGESTER_MAX_PENDING_SHARDS_ = 25
 var DRIVE_INGESTER_MAX_LOOKUP_FAILURES_ = 3
@@ -759,7 +768,7 @@ function processDriveFilesWithAiIngester() {
       DRIVE_AI_INGESTER_VERSION
   )
   console.log(
-    '[processDriveFilesWithAiIngester] Starting continuous AI tagging & 00_Inbox auto-filing across Google Drive...'
+    '[processDriveFilesWithAiIngester] Starting AI tagging & 00_Inbox auto-filing for owned documents in canonical tree...'
   )
   var config = getDriveIngesterConfig()
 
@@ -783,6 +792,7 @@ function processDriveFilesWithAiIngester() {
   var inspectedCount = 0
   var MAX_FILES_PER_RUN = 10
   var MAX_INSPECTED_PER_RUN = 50
+  var canonicalFolderCache = {}
 
   // Injected services for extracted functions
   var services = {
@@ -802,11 +812,20 @@ function processDriveFilesWithAiIngester() {
       services,
       MAX_FILES_PER_RUN
     )
+    var runPendingMap = {}
+    try {
+      runPendingMap = readPendingTaggingMap_(props)
+    } catch (pendingLoadErr) {
+      console.warn(
+        '[processDriveFilesWithAiIngester] Could not read pending tagging state before scan: ' +
+          pendingLoadErr.message
+      )
+    }
     console.log(
       '[processDriveFilesWithAiIngester] Searching non-trashed document files across Drive...'
     )
     var query =
-      "trashed = false and (mimeType = 'application/vnd.google-apps.document' or mimeType = 'application/pdf' or mimeType = 'text/plain' or mimeType = 'image/jpeg' or mimeType = 'image/png')"
+      "trashed = false and 'me' in owners and (mimeType = 'application/vnd.google-apps.document' or mimeType = 'application/pdf' or mimeType = 'text/plain' or mimeType = 'image/jpeg' or mimeType = 'image/png')"
     var continuationToken = props.getProperty(
       'DRIVE_INGESTER_CONTINUATION_TOKEN'
     )
@@ -848,7 +867,10 @@ function processDriveFilesWithAiIngester() {
           continue
         }
         var currentFileId = typeof file.getId === 'function' ? file.getId() : ''
-        if (currentFileId && readPendingTaggingMap_(props)[currentFileId]) {
+        if (
+          currentFileId &&
+          Object.prototype.hasOwnProperty.call(runPendingMap, currentFileId)
+        ) {
           continue
         }
 
@@ -866,6 +888,23 @@ function processDriveFilesWithAiIngester() {
           mime === 'image/png'
 
         if (!isDocument) {
+          continue
+        }
+
+        // 4. Only ingest files inside 00_Inbox or the canonical household tree.
+        var isInboxFile = isFileDirectlyInConfiguredInbox_(
+          file,
+          config,
+          services.DriveApp
+        )
+        if (
+          !isInboxFile &&
+          !isInCanonicalFolderTree_(
+            file,
+            config.canonicalDomains,
+            canonicalFolderCache
+          )
+        ) {
           continue
         }
 
@@ -923,11 +962,6 @@ function processDriveFilesWithAiIngester() {
               ? rawDomain
               : allowedDomains[0] || '01_Household'
 
-          var isInboxFile = isFileDirectlyInConfiguredInbox_(
-            file,
-            config,
-            services.DriveApp
-          )
           var predictedSubfolder = isInboxFile
             ? resolveIngesterSubfolderName(
                 targetDomain,
@@ -945,7 +979,7 @@ function processDriveFilesWithAiIngester() {
               )
             : metadata.title || originalNameBeforeMove
 
-          // 4. Sync Executive Summary & Drive Link to GitHub self-private FIRST.
+          // 5. Sync Executive Summary & Drive Link to GitHub self-private FIRST.
           // If GitHub sync fails, leave file untouched in 00_Inbox for subsequent retries.
           var githubSuccess = true
           if (config.githubToken) {
@@ -972,7 +1006,9 @@ function processDriveFilesWithAiIngester() {
                 metadata.summary,
                 metadata.tags,
                 metadata.people,
-                config.userAccountEmail
+                config.userAccountEmail,
+                currentFileId ||
+                  (typeof file.getId === 'function' ? file.getId() : '')
               )
               githubSuccess = appendMarkdownEntryToGitHubRepo(
                 notePath,
@@ -1000,7 +1036,7 @@ function processDriveFilesWithAiIngester() {
             continue
           }
 
-          // 5. Auto-file if inside 00_Inbox & apply AI_INDEXED:v2 metadata tags (retry-safe)
+          // 6. Auto-file if inside 00_Inbox & apply AI_INDEXED:v2 metadata tags (retry-safe)
           var completed = completeFileFilingAndTagging_(
             file,
             metadata,
@@ -1010,8 +1046,14 @@ function processDriveFilesWithAiIngester() {
             props
           )
           if (!completed) {
+            if (currentFileId) {
+              runPendingMap[currentFileId] = true
+            }
             Utilities.sleep(2000)
             continue
+          }
+          if (currentFileId) {
+            delete runPendingMap[currentFileId]
           }
 
           console.log(
@@ -1714,7 +1756,7 @@ function applyDualLayerTagsToDriveFile(file, metadata, services) {
     }
   } catch (e) {
     console.error(
-      '[applyDualLayerTagsToDriveFile] Layer 1 failed; [AI_INDEXED] NOT persisted for ' +
+      '[applyDualLayerTagsToDriveFile] [AI_INDEXED] NOT persisted for ' +
         file.getName() +
         ': ' +
         e.message
@@ -2024,13 +2066,62 @@ function parseRetryDelayMs(response) {
 }
 
 /**
- * Maps canonical domain to GitHub notes file path (`<domain>/index.md` by default,
- * or `<domain>/activity/<YYYY>-Q<n>.md` when `shardingMode === 'quarterly'`).
+ * Returns the log-shard suffix ("2026-Q4" or "2026-11") for an entry date, or ''.
+ *
+ * @param {string|Date} entryDate - "yyyy-MM-dd" string or Date
+ * @param {string} mode - "quarterly" or "monthly"
+ * @returns {string}
+ */
+function noteLogShardSuffix_(entryDate, mode) {
+  let year = 0
+  let month = 0
+  if (entryDate instanceof Date && !Number.isNaN(entryDate.getTime())) {
+    year = entryDate.getUTCFullYear()
+    month = entryDate.getUTCMonth() + 1
+  } else {
+    const m = /^(\d{4})-(\d{2})/.exec(String(entryDate || '').trim())
+    if (m) {
+      year = Number(m[1])
+      month = Number(m[2])
+    }
+  }
+  if (!year || month < 1 || month > 12) return ''
+  if (mode === 'monthly') return year + '-' + String(month).padStart(2, '0')
+  return year + '-Q' + Math.ceil(month / 3)
+}
+
+/**
+ * Strips HTML comment delimiter sequences iteratively using literal string
+ * replacement (no regular expressions).
+ *
+ * @param {*} value - Raw comment payload
+ * @returns {string} Sanitized payload
+ */
+function sanitizeHtmlCommentPayload(value) {
+  let out = String(value || '')
+  let prev
+  do {
+    prev = out
+    out = out
+      .split('<!--')
+      .join('')
+      .split('--!>')
+      .join('')
+      .split('-->')
+      .join('')
+  } while (out !== prev)
+  return out
+}
+
+/**
+ * Maps canonical domain to the GitHub note that receives its log entries.
+ * Supports explicit `shardingMode` ('quarterly'/'monthly') or the `NOTE_LOG_SHARDING`
+ * Script Property so entries route to `<domain>/activity/<shard>.md`.
  *
  * @param {string} domain - Canonical domain identifier (e.g., '01_Household')
- * @param {string} [_subLabel] - Sub-label for additional context
- * @param {string} [dateStr] - YYYY-MM-DD date string for quarterly sharding
- * @param {string} [shardingMode='index'] - 'quarterly' or 'index'
+ * @param {string} [_subLabel] - Sub-label for additional context (unused)
+ * @param {string|Date} [dateStr] - YYYY-MM-DD date string or Date for sharding
+ * @param {string} [shardingMode] - Explicit 'quarterly', 'monthly', or 'index'
  * @returns {string|null} Path to markdown file or null if domain not found
  */
 function getNotePathForDomain(domain, _subLabel, dateStr, shardingMode) {
@@ -2043,21 +2134,29 @@ function getNotePathForDomain(domain, _subLabel, dateStr, shardingMode) {
     '06_Work_Career': '06_Work_Career/index.md',
     '07_Community_NonProfit': '07_Community_NonProfit/index.md',
   }
-  const basePath = map[domain]
-  if (!basePath) return null
-  if (shardingMode === 'quarterly' && dateStr) {
-    const m = String(dateStr)
-      .trim()
-      .match(/^(\d{4})-(\d{2})/)
-    if (m) {
-      const monthNum = Number.parseInt(m[2], 10)
-      if (monthNum >= 1 && monthNum <= 12) {
-        const q = Math.floor((monthNum - 1) / 3) + 1
-        return domain + '/activity/' + m[1] + '-Q' + q + '.md'
+  const base = map[domain] || null
+  if (!base) return null
+  let mode = shardingMode ? String(shardingMode).trim().toLowerCase() : ''
+  if (!mode) {
+    try {
+      if (typeof PropertiesService !== 'undefined') {
+        mode = String(
+          PropertiesService.getScriptProperties().getProperty(
+            'NOTE_LOG_SHARDING'
+          ) || ''
+        )
+          .trim()
+          .toLowerCase()
       }
+    } catch {
+      mode = ''
     }
   }
-  return basePath
+  if (mode === 'quarterly' || mode === 'monthly') {
+    const suffix = noteLogShardSuffix_(dateStr, mode)
+    if (suffix) return domain + '/activity/' + suffix + '.md'
+  }
+  return base
 }
 
 function escapeDetailsTag_(text) {
@@ -2078,6 +2177,45 @@ function formatInlineCodeSpan_(raw) {
 }
 
 /**
+ * True when the file sits (at any depth) under a folder named after a
+ * canonical domain (e.g. "02_Finance_Legal"), so only the household's filing
+ * tree is ingested, never arbitrary documents elsewhere in Drive.
+ * @param {object} file - Drive file
+ * @param {string[]} canonicalNames - Canonical domain folder names
+ * @param {object} [cache] - Per-run map of folderId -> boolean
+ * @returns {boolean}
+ */
+function isInCanonicalFolderTree_(file, canonicalNames, cache) {
+  const memo = cache || {}
+  const names = canonicalNames || []
+  function check(folder, depth) {
+    if (!folder || depth > 10) return false
+    const id = typeof folder.getId === 'function' ? folder.getId() : ''
+    if (id && Object.prototype.hasOwnProperty.call(memo, id)) return memo[id]
+    let result = names.indexOf(folder.getName()) !== -1
+    if (!result) {
+      const parents = folder.getParents()
+      while (!result && parents && parents.hasNext()) {
+        result = check(parents.next(), depth + 1)
+      }
+    }
+    if (id) memo[id] = result
+    return result
+  }
+  try {
+    const parents = file.getParents()
+    while (parents && parents.hasNext()) {
+      if (check(parents.next(), 0)) return true
+    }
+  } catch (e) {
+    console.warn(
+      '[isInCanonicalFolderTree_] Could not read parents: ' + e.message
+    )
+  }
+  return false
+}
+
+/**
  * Formats a Drive ingestion entry as Markdown with document metadata and summary.
  * @param {string} dateStr - ISO date string
  * @param {string} title - Document title
@@ -2086,6 +2224,7 @@ function formatInlineCodeSpan_(raw) {
  * @param {string[]} tagsList - Array of classification tags
  * @param {string[]} peopleList - Array of people mentioned in document
  * @param {string|null} accountEmail - Email account that processed the file
+ * @param {string} [fileId] - Drive file ID; adds an idempotency marker
  * @returns {string} Formatted markdown entry
  */
 function formatDriveIngestionEntry(
@@ -2095,7 +2234,8 @@ function formatDriveIngestionEntry(
   summaryText,
   tagsList,
   peopleList,
-  accountEmail
+  accountEmail,
+  fileId
 ) {
   const escapedTitle = escapeDetailsTag_(title || '')
     .replaceAll('\\', '\\\\')
@@ -2130,6 +2270,10 @@ function formatDriveIngestionEntry(
         .join('\n') +
       '\n'
   }
+  if (fileId) {
+    entry +=
+      '<!-- source: drive file=' + sanitizeHtmlCommentPayload(fileId) + ' -->\n'
+  }
   return entry
 }
 
@@ -2163,5 +2307,7 @@ if (typeof module !== 'undefined' && module.exports) {
     resumeQuarantinedPendingTagging: resumeQuarantinedPendingTagging,
     resumeQuarantinedDriveTagging: resumeQuarantinedDriveTagging,
     normalizeIngestionMetadata_: normalizeIngestionMetadata_,
+    noteLogShardSuffix_: noteLogShardSuffix_,
+    isInCanonicalFolderTree_: isInCanonicalFolderTree_,
   }
 }

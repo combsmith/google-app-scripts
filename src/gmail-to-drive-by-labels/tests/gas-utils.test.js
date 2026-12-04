@@ -7,6 +7,11 @@ const {
   truncateUtf8ByBytes,
   setDriveApiPropertiesSafe,
   nextVersionedDriveFilename,
+  resolveNoteLogShardSuffix,
+  sanitizeHtmlCommentPayload,
+  RULE6_PATTERNS,
+  assertClean_,
+  assertNoAsciiReplacement_,
 } = require('../../gas-utils')
 
 describe('getCleanBody', () => {
@@ -230,6 +235,44 @@ describe('Unicode-safe Drive segment & property helpers', () => {
     // 20 emoji before space is > 18 -> crop cleanly at word boundary
     expect(sanitizeDriveSegment(twentyEmoji + ' ' + 'b'.repeat(20), 36)).toBe(
       twentyEmoji
+    )
+  })
+})
+
+describe('shared note shard, HTML comment sanitization, and Rule 6 helpers', () => {
+  test('resolveNoteLogShardSuffix handles Date objects, ISO strings, monthly/quarterly, and invalid inputs', () => {
+    expect(resolveNoteLogShardSuffix('2026-11-12', 'quarterly')).toBe('2026-Q4')
+    expect(
+      resolveNoteLogShardSuffix(new Date(Date.UTC(2026, 0, 15)), 'quarterly')
+    ).toBe('2026-Q1')
+    expect(resolveNoteLogShardSuffix('2026-03-02', 'monthly')).toBe('2026-03')
+    expect(resolveNoteLogShardSuffix('2026-13-01', 'quarterly')).toBe('')
+    expect(resolveNoteLogShardSuffix(new Date('bad'), 'monthly')).toBe('')
+    expect(resolveNoteLogShardSuffix('', 'quarterly')).toBe('')
+  })
+
+  test('sanitizeHtmlCommentPayload strips flat and nested HTML comment delimiters without regexes', () => {
+    expect(sanitizeHtmlCommentPayload(null)).toBe('')
+    expect(sanitizeHtmlCommentPayload('gmail thread=a msg=b')).toBe(
+      'gmail thread=a msg=b'
+    )
+    expect(sanitizeHtmlCommentPayload('a<!--b-->c--!>d--<!--!>e')).toBe('abcde')
+    expect(sanitizeHtmlCommentPayload('x<!--<!---->-->y')).toBe('xy')
+  })
+
+  test('RULE6_PATTERNS, assertClean_, and assertNoAsciiReplacement_ guard UTF-8 notes', () => {
+    expect(RULE6_PATTERNS.length).toBeGreaterThan(0)
+    expect(() => assertClean_('', 'empty')).not.toThrow()
+    expect(() =>
+      assertClean_('https://example.com/?a=1&b=2', 'url')
+    ).not.toThrow()
+    expect(() => assertClean_('bad ? entry', 'test')).toThrow(/Rule 6/)
+    expect(() =>
+      assertNoAsciiReplacement_('caf\u00e9', 'caf\u00e9')
+    ).not.toThrow()
+    expect(() => assertNoAsciiReplacement_('', 'x')).not.toThrow()
+    expect(() => assertNoAsciiReplacement_('caf\u00e9', 'caf?')).toThrow(
+      /Rule 6/
     )
   })
 })

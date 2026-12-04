@@ -5,12 +5,21 @@ const {
   setDriveApiPropertiesSafe,
   matchCustomSublabelFolderMap,
   nextVersionedDriveFilename,
+  resolveNoteLogShardSuffix,
+  sanitizeHtmlCommentPayload,
 } = require('../../gas-utils')
 
 const DRIVE_INGESTER_PENDING_KEY_ = 'DRIVE_INGESTER_PENDING_TAGGING'
 const DRIVE_INGESTER_PENDING_GEN_KEY_ = 'DRIVE_INGESTER_PENDING_TAGGING_GEN'
 const DRIVE_INGESTER_PENDING_CURSOR_KEY_ = 'DRIVE_INGESTER_PENDING_CURSOR'
 const DRIVE_INGESTER_LOOKUP_RESET_KEY_ = 'DRIVE_INGESTER_PENDING_LOOKUP_RESET'
+/**
+ * Per-shard and shard-count bounds for the double-buffered pending tagging
+ * queue: 25 shards * 8,000 UTF-8 bytes = 200 KB max per generation (400 KB max
+ * across generations A and B), staying strictly under Google Apps Script's
+ * 500 KB ScriptProperties total quota. `writePendingTaggingMap_` fails closed
+ * before filing so files stay safely in `00_Inbox` if capacity is reached.
+ */
 const DRIVE_INGESTER_PENDING_SHARD_LIMIT_BYTES_ = 8000
 const DRIVE_INGESTER_MAX_PENDING_SHARDS_ = 25
 const DRIVE_INGESTER_MAX_LOOKUP_FAILURES_ = 3
@@ -472,7 +481,7 @@ function applyDualLayerTagsToDriveFile(file, metadata, services) {
     }
   } catch (e) {
     console.error(
-      '[applyDualLayerTagsToDriveFile] Layer 1 failed; [AI_INDEXED] NOT persisted for ' +
+      '[applyDualLayerTagsToDriveFile] [AI_INDEXED] NOT persisted for ' +
         file.getName() +
         ': ' +
         e.message
@@ -782,13 +791,25 @@ function parseRetryDelayMs(response) {
 }
 
 /**
- * Maps canonical domain to GitHub notes file path (`<domain>/index.md` by default,
- * or `<domain>/activity/<YYYY>-Q<n>.md` when `shardingMode === 'quarterly'`).
+ * Returns the log-shard suffix ("2026-Q4" or "2026-11") for an entry date, or ''.
+ *
+ * @param {string|Date} entryDate - "yyyy-MM-dd" string or Date
+ * @param {string} mode - "quarterly" or "monthly"
+ * @returns {string}
+ */
+function noteLogShardSuffix_(entryDate, mode) {
+  return resolveNoteLogShardSuffix(entryDate, mode)
+}
+
+/**
+ * Maps canonical domain to the GitHub note that receives its log entries.
+ * Supports explicit `shardingMode` ('quarterly'/'monthly') or the `NOTE_LOG_SHARDING`
+ * Script Property so entries route to `<domain>/activity/<shard>.md`.
  *
  * @param {string} domain - Canonical domain identifier (e.g., '01_Household')
- * @param {string} [_subLabel] - Sub-label for additional context
- * @param {string} [dateStr] - YYYY-MM-DD date string for quarterly sharding
- * @param {string} [shardingMode='index'] - 'quarterly' or 'index'
+ * @param {string} [_subLabel] - Sub-label for additional context (unused)
+ * @param {string|Date} [dateStr] - YYYY-MM-DD date string or Date for sharding
+ * @param {string} [shardingMode] - Explicit 'quarterly', 'monthly', or 'index'
  * @returns {string|null} Path to markdown file or null if domain not found
  */
 function getNotePathForDomain(domain, _subLabel, dateStr, shardingMode) {
@@ -801,21 +822,29 @@ function getNotePathForDomain(domain, _subLabel, dateStr, shardingMode) {
     '06_Work_Career': '06_Work_Career/index.md',
     '07_Community_NonProfit': '07_Community_NonProfit/index.md',
   }
-  const basePath = map[domain]
-  if (!basePath) return null
-  if (shardingMode === 'quarterly' && dateStr) {
-    const m = String(dateStr)
-      .trim()
-      .match(/^(\d{4})-(\d{2})/)
-    if (m) {
-      const monthNum = Number.parseInt(m[2], 10)
-      if (monthNum >= 1 && monthNum <= 12) {
-        const q = Math.floor((monthNum - 1) / 3) + 1
-        return domain + '/activity/' + m[1] + '-Q' + q + '.md'
+  const base = map[domain] || null
+  if (!base) return null
+  let mode = shardingMode ? String(shardingMode).trim().toLowerCase() : ''
+  if (!mode) {
+    try {
+      if (typeof PropertiesService !== 'undefined') {
+        mode = String(
+          PropertiesService.getScriptProperties().getProperty(
+            'NOTE_LOG_SHARDING'
+          ) || ''
+        )
+          .trim()
+          .toLowerCase()
       }
+    } catch {
+      mode = ''
     }
   }
-  return basePath
+  if (mode === 'quarterly' || mode === 'monthly') {
+    const suffix = noteLogShardSuffix_(dateStr, mode)
+    if (suffix) return domain + '/activity/' + suffix + '.md'
+  }
+  return base
 }
 
 function escapeDetailsTag_(text) {
@@ -836,6 +865,45 @@ function formatInlineCodeSpan_(raw) {
 }
 
 /**
+ * True when the file sits (at any depth) under a folder named after a
+ * canonical domain (e.g. "02_Finance_Legal"), so only the household's filing
+ * tree is ingested, never arbitrary documents elsewhere in Drive.
+ * @param {object} file - Drive file
+ * @param {string[]} canonicalNames - Canonical domain folder names
+ * @param {object} [cache] - Per-run map of folderId -> boolean
+ * @returns {boolean}
+ */
+function isInCanonicalFolderTree_(file, canonicalNames, cache) {
+  const memo = cache || {}
+  const names = canonicalNames || []
+  function check(folder, depth) {
+    if (!folder || depth > 10) return false
+    const id = typeof folder.getId === 'function' ? folder.getId() : ''
+    if (id && Object.prototype.hasOwnProperty.call(memo, id)) return memo[id]
+    let result = names.indexOf(folder.getName()) !== -1
+    if (!result) {
+      const parents = folder.getParents()
+      while (!result && parents && parents.hasNext()) {
+        result = check(parents.next(), depth + 1)
+      }
+    }
+    if (id) memo[id] = result
+    return result
+  }
+  try {
+    const parents = file.getParents()
+    while (parents && parents.hasNext()) {
+      if (check(parents.next(), 0)) return true
+    }
+  } catch (e) {
+    console.warn(
+      '[isInCanonicalFolderTree_] Could not read parents: ' + e.message
+    )
+  }
+  return false
+}
+
+/**
  * Formats a Drive ingestion entry as Markdown with document metadata and summary.
  * @param {string} dateStr - ISO date string
  * @param {string} title - Document title
@@ -844,6 +912,7 @@ function formatInlineCodeSpan_(raw) {
  * @param {string[]} tagsList - Array of classification tags
  * @param {string[]} peopleList - Array of people mentioned in document
  * @param {string|null} accountEmail - Email account that processed the file
+ * @param {string} [fileId] - Drive file ID; adds an idempotency marker
  * @returns {string} Formatted markdown entry
  */
 function formatDriveIngestionEntry(
@@ -853,7 +922,8 @@ function formatDriveIngestionEntry(
   summaryText,
   tagsList,
   peopleList,
-  accountEmail
+  accountEmail,
+  fileId
 ) {
   const escapedTitle = escapeDetailsTag_(title || '')
     .replaceAll('\\', '\\\\')
@@ -887,6 +957,10 @@ function formatDriveIngestionEntry(
         .map((l) => '  > ' + l)
         .join('\n') +
       '\n'
+  }
+  if (fileId) {
+    entry +=
+      '<!-- source: drive file=' + sanitizeHtmlCommentPayload(fileId) + ' -->\n'
   }
   return entry
 }
@@ -1581,5 +1655,7 @@ if (typeof module !== 'undefined' && module.exports) {
     processPendingTagging_,
     resumeQuarantinedPendingTagging,
     normalizeIngestionMetadata_,
+    noteLogShardSuffix_,
+    isInCanonicalFolderTree_,
   }
 }
