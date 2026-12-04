@@ -94,6 +94,45 @@ function getFolderPathForFile(file) {
   return parts
 }
 
+function hasExcludedAncestor_(file, excludedSet, rootId) {
+  if (!file || typeof file.getParents !== 'function') return false
+  const queue = []
+  const visitedIds = new Set()
+  const visitedObjs = new Set()
+
+  const enqueueParents = (node) => {
+    if (!node || typeof node.getParents !== 'function') return
+    const parents = node.getParents()
+    if (!parents || typeof parents.hasNext !== 'function') return
+    while (parents.hasNext()) {
+      const parent = parents.next()
+      if (!parent) continue
+      const pid =
+        typeof parent.getId === 'function' ? String(parent.getId() || '') : ''
+      if (pid && rootId && pid === rootId) continue
+      if (pid) {
+        if (visitedIds.has(pid)) continue
+        visitedIds.add(pid)
+      } else {
+        if (visitedObjs.has(parent)) continue
+        visitedObjs.add(parent)
+      }
+      queue.push(parent)
+    }
+  }
+
+  enqueueParents(file)
+  while (queue.length > 0) {
+    const folder = queue.shift()
+    const name = typeof folder.getName === 'function' ? folder.getName() : ''
+    if (name && excludedSet.has(String(name).trim().toLowerCase())) {
+      return true
+    }
+    enqueueParents(folder)
+  }
+  return false
+}
+
 /**
  * Returns true if the file resides inside an excluded technical/backup/archive folder.
  *
@@ -109,8 +148,11 @@ function isExcludedDriveFile(file, config) {
   const excludedSet = new Set(
     excludedList.map((f) => String(f).trim().toLowerCase())
   )
-  const pathParts = getFolderPathForFile(file)
-  return pathParts.some((seg) => excludedSet.has(seg.trim().toLowerCase()))
+  return hasExcludedAncestor_(
+    file,
+    excludedSet,
+    config?.driveRootFolderId || ''
+  )
 }
 
 /**
@@ -142,6 +184,11 @@ function extractFileContentText(file, services) {
   return file.getName()
 }
 
+function isBinaryAiMime_(mimeType) {
+  const mime = String(mimeType || '').toLowerCase()
+  return mime === 'application/pdf' || mime.startsWith('image/')
+}
+
 /**
  * Builds a Gemini `inlineData` content part for PDFs and images <= 15 MB.
  *
@@ -154,8 +201,7 @@ function buildGeminiInlinePart_(file, services) {
   const utils = services?.Utilities
   if (!utils || typeof utils.base64Encode !== 'function') return null
   const mime = String(file.getMimeType() || '').toLowerCase()
-  const isPdfOrImage = mime === 'application/pdf' || mime.startsWith('image/')
-  if (!isPdfOrImage) return null
+  if (!isBinaryAiMime_(mime)) return null
   const maxBytes = 15 * 1024 * 1024
   try {
     const size = typeof file.getSize === 'function' ? Number(file.getSize()) : 0
@@ -225,9 +271,22 @@ function analyzeDocumentWithAi(fileName, fileText, config, services) {
     '}'
 
   const parts = [{ text: prompt }]
-  const inlinePart = services?.file
-    ? buildGeminiInlinePart_(services.file, services)
+  const targetFile = services?.file || null
+  const inlinePart = targetFile
+    ? buildGeminiInlinePart_(targetFile, services)
     : null
+  if (
+    targetFile &&
+    typeof targetFile.getMimeType === 'function' &&
+    isBinaryAiMime_(targetFile.getMimeType()) &&
+    !inlinePart
+  ) {
+    console.warn(
+      '[analyzeDocumentWithAi] Skipping binary file without readable content: ' +
+        fileName
+    )
+    return null
+  }
   if (inlinePart) {
     parts.push(inlinePart)
   }
@@ -479,11 +538,56 @@ function formatInboxCanonicalFilename(
   return finalDate + ' - ' + (org || 'Household') + ' - ' + title + cleanExt
 }
 
-function getOrCreateFolder_(parent, name) {
+function findChildFolder_(parent, name) {
+  if (!parent || typeof parent.getFoldersByName !== 'function') return null
   const iter = parent.getFoldersByName(name)
   if (iter && typeof iter.hasNext === 'function' && iter.hasNext()) {
     return iter.next()
   }
+  return null
+}
+
+function isFileDirectlyInConfiguredInbox_(file, config, driveApp) {
+  if (!file || typeof file.getParents !== 'function') return false
+  const inboxName = config?.inboxFolderName || '00_Inbox'
+  const parents = file.getParents()
+  const immediateParent =
+    parents && typeof parents.hasNext === 'function' && parents.hasNext()
+      ? parents.next()
+      : null
+  const parentName =
+    immediateParent && typeof immediateParent.getName === 'function'
+      ? immediateParent.getName()
+      : ''
+  if (parentName !== inboxName) return false
+
+  if (typeof immediateParent.getId !== 'function') {
+    return true
+  }
+  const parentId = immediateParent.getId()
+  if (!parentId || !driveApp) return false
+
+  let root = config?.driveRootFolderId
+    ? typeof driveApp.getFolderById === 'function'
+      ? driveApp.getFolderById(config.driveRootFolderId)
+      : null
+    : typeof driveApp.getRootFolder === 'function'
+      ? driveApp.getRootFolder()
+      : null
+  if (!config?.driveRootFolderId && config?.driveRootFolderName && root) {
+    root = findChildFolder_(root, config.driveRootFolderName)
+  }
+  const rootInbox = findChildFolder_(root, inboxName)
+  return Boolean(
+    rootInbox &&
+    typeof rootInbox.getId === 'function' &&
+    rootInbox.getId() === parentId
+  )
+}
+
+function getOrCreateFolder_(parent, name) {
+  const existing = findChildFolder_(parent, name)
+  if (existing) return existing
   return parent.createFolder(name)
 }
 
@@ -507,18 +611,7 @@ function autoFileInboxItem(file, metadata, config, services) {
   if (!file || !driveApp) {
     return { moved: false, reason: 'missing-drive-or-file' }
   }
-  const inboxName = config?.inboxFolderName || '00_Inbox'
-  const parents =
-    typeof file.getParents === 'function' ? file.getParents() : null
-  const immediateParent =
-    parents && typeof parents.hasNext === 'function' && parents.hasNext()
-      ? parents.next()
-      : null
-  const parentName =
-    immediateParent && typeof immediateParent.getName === 'function'
-      ? immediateParent.getName()
-      : ''
-  if (parentName !== inboxName) {
+  if (!isFileDirectlyInConfiguredInbox_(file, config, driveApp)) {
     return { moved: false, reason: 'not-in-inbox' }
   }
 
@@ -553,6 +646,9 @@ function autoFileInboxItem(file, metadata, config, services) {
     services
   )
   const finalName = resolveCollisionName_(destFolder, desiredName)
+  if (!finalName) {
+    return { moved: false, reason: 'collision-cap-exhausted' }
+  }
   if (finalName !== file.getName() && typeof file.setName === 'function') {
     file.setName(finalName)
   }
@@ -647,6 +743,10 @@ function getNotePathForDomain(domain, _subLabel, dateStr, shardingMode) {
   return basePath
 }
 
+function escapeDetailsTag_(text) {
+  return String(text || '').replace(/<\/details>/gi, '&lt;/details&gt;')
+}
+
 /**
  * Formats a Drive ingestion entry as Markdown with document metadata and summary.
  * @param {string} dateStr - ISO date string
@@ -667,7 +767,7 @@ function formatDriveIngestionEntry(
   peopleList,
   accountEmail
 ) {
-  const escapedTitle = (title || '')
+  const escapedTitle = escapeDetailsTag_(title || '')
     .replaceAll('\\', '\\\\')
     .replaceAll('[', String.raw`\[`)
     .replaceAll(']', String.raw`\]`)
@@ -678,16 +778,22 @@ function formatDriveIngestionEntry(
   }
   const people = Array.isArray(peopleList) ? peopleList : []
   if (people.length > 0) {
-    entry += '- **People**: ' + people.join(', ') + '\n'
+    entry +=
+      '- **People**: ' +
+      people.map((p) => escapeDetailsTag_(p)).join(', ') +
+      '\n'
   }
   const tags = Array.isArray(tagsList) ? tagsList : []
   if (tags.length > 0) {
-    entry += '- **Tags**: `' + tags.join('`, `') + '`\n'
+    entry +=
+      '- **Tags**: `' +
+      tags.map((t) => escapeDetailsTag_(t)).join('`, `') +
+      '`\n'
   }
   if (summaryText) {
     entry +=
       '- **Summary**:\n' +
-      summaryText
+      escapeDetailsTag_(summaryText)
         .trim()
         .split(/\r?\n/)
         .map((l) => '  > ' + l)
@@ -703,6 +809,7 @@ if (typeof module !== 'undefined' && module.exports) {
     setDriveApiPropertiesSafe_,
     getFolderPathForFile,
     isExcludedDriveFile,
+    isFileDirectlyInConfiguredInbox_,
     extractFileContentText,
     buildGeminiInlinePart_,
     analyzeDocumentWithAi,

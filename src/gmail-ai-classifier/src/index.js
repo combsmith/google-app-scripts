@@ -3913,6 +3913,17 @@ function extractSenderOrg_(fromHeader) {
  * @param {Object} [options] - Optional { Utilities, Session }
  * @returns {string} Canonical OneDrive-safe filename
  */
+function resolveScriptTimeZone_(services) {
+  const session =
+    (services && services.Session) ||
+    (typeof Session !== 'undefined' ? Session : null)
+  if (session && typeof session.getScriptTimeZone === 'function') {
+    const tz = session.getScriptTimeZone()
+    if (tz) return tz
+  }
+  return 'America/Chicago'
+}
+
 function formatCanonicalAttachmentName(
   originalName,
   messageDate,
@@ -3943,14 +3954,12 @@ function formatCanonicalAttachmentName(
     return cleanStem + cleanExt
   }
 
-  const utils = options && options.Utilities ? options.Utilities : null
-  const session = options && options.Session ? options.Session : null
+  const utils =
+    (options && options.Utilities) ||
+    (typeof Utilities !== 'undefined' ? Utilities : null)
   let datePrefix = ''
   if (utils && typeof utils.formatDate === 'function') {
-    const tz =
-      session && typeof session.getScriptTimeZone === 'function'
-        ? session.getScriptTimeZone()
-        : 'America/Chicago'
+    const tz = resolveScriptTimeZone_(options)
     const formatted = String(utils.formatDate(dateObj, tz, 'yyyy-MM-dd') || '')
     if (/^\d{4}-\d{2}-\d{2}$/.test(formatted)) {
       datePrefix = formatted
@@ -3985,13 +3994,11 @@ function formatCanonicalAttachmentName(
  * canonical attachment filenames so metadata and filenames agree.
  */
 function formatMessageDocDate_(dateObj, services) {
-  const utils = services && services.Utilities
+  const utils =
+    (services && services.Utilities) ||
+    (typeof Utilities !== 'undefined' ? Utilities : null)
   if (utils && typeof utils.formatDate === 'function') {
-    const session = services && services.Session
-    const tz =
-      session && typeof session.getScriptTimeZone === 'function'
-        ? session.getScriptTimeZone()
-        : 'America/Chicago'
+    const tz = resolveScriptTimeZone_(services)
     const formatted = String(utils.formatDate(dateObj, tz, 'yyyy-MM-dd') || '')
     if (/^\d{4}-\d{2}-\d{2}$/.test(formatted)) return formatted
   }
@@ -4621,18 +4628,45 @@ function registerFolderFileNameAlias_(folder, originalName, resolvedName) {
   map.set(key, list)
 }
 
+function queryFolderFilesWithFallback_(folder, searchQuery, state) {
+  const canSearch = folder && typeof folder.searchFiles === 'function'
+  const canList = folder && typeof folder.getFiles === 'function'
+  if (!folder || (!canSearch && !canList)) return null
+  if (canSearch) {
+    try {
+      const iter = folder.searchFiles(searchQuery)
+      state.anyLookupSucceeded = true
+      return iter
+    } catch (searchErr) {
+      state.lastLookupError = searchErr
+      if (!canList) return null
+    }
+  }
+  try {
+    const iter = folder.getFiles()
+    state.anyLookupSucceeded = true
+    return iter
+  } catch (listErr) {
+    state.lastLookupError = listErr
+    return null
+  }
+}
+
 /**
  * Collects candidate existing Drive files for duplicate comparison, including both
- * exact filename matches (`getFilesByName(fileName)`) and conflict-renamed variants
- * (`stem_<timestamp>.ext`) when `folder.getFiles()` is available.
+ * exact filename matches (`getFilesByName(fileName)`), conflict-renamed variants
+ * (`stem_<timestamp>.ext` / `stem (vN).ext`), and files whose `Original-Filename:`
+ * description matches an alternate raw attachment name.
  *
  * @param {Object} folder - Drive folder
- * @param {string} fileName - Original attachment filename
+ * @param {string} fileName - Original or canonical attachment filename
+ * @param {string[]} [alternateNames] - Alternate raw filenames to match
  * @returns {{ hasNext: function(): boolean, next: function(): Object }} Iterator over candidate files
  */
 function collectCandidateDriveFiles_(folder, fileName, alternateNames) {
   const items = []
   const seenRefs = new Set()
+  const state = { anyLookupSucceeded: false, lastLookupError: null }
 
   function addFromIterator(iter, filterFn) {
     if (!iter || typeof iter.hasNext !== 'function') return
@@ -4647,11 +4681,15 @@ function collectCandidateDriveFiles_(folder, fileName, alternateNames) {
 
   const nameList = []
   if (fileName) nameList.push(String(fileName).trim())
+  const altLowerSet = new Set()
   if (Array.isArray(alternateNames)) {
     for (let i = 0; i < alternateNames.length; i++) {
       const alt = String(alternateNames[i] || '').trim()
-      if (alt && nameList.indexOf(alt) === -1) {
-        nameList.push(alt)
+      if (alt) {
+        altLowerSet.add(alt.toLowerCase())
+        if (nameList.indexOf(alt) === -1) {
+          nameList.push(alt)
+        }
       }
     }
   }
@@ -4659,34 +4697,34 @@ function collectCandidateDriveFiles_(folder, fileName, alternateNames) {
   for (let n = 0; n < nameList.length; n++) {
     const clean = nameList[n]
     if (folder && typeof folder.getFilesByName === 'function') {
-      addFromIterator(folder.getFilesByName(clean))
-      if (FOLDER_FILENAME_ALIASES_) {
-        const aliasMap = FOLDER_FILENAME_ALIASES_.get(folder)
-        const aliases = aliasMap ? aliasMap.get(clean.toLowerCase()) : null
-        if (aliases) {
-          for (let a = 0; a < aliases.length; a++) {
-            addFromIterator(folder.getFilesByName(aliases[a]))
+      try {
+        addFromIterator(folder.getFilesByName(clean))
+        state.anyLookupSucceeded = true
+        if (FOLDER_FILENAME_ALIASES_) {
+          const aliasMap = FOLDER_FILENAME_ALIASES_.get(folder)
+          const aliases = aliasMap ? aliasMap.get(clean.toLowerCase()) : null
+          if (aliases) {
+            for (let a = 0; a < aliases.length; a++) {
+              addFromIterator(folder.getFilesByName(aliases[a]))
+            }
           }
         }
+      } catch (exactErr) {
+        state.lastLookupError = exactErr
       }
     }
 
-    const canSearch = folder && typeof folder.searchFiles === 'function'
-    if (folder && (canSearch || typeof folder.getFiles === 'function')) {
-      const dotIdx = clean.lastIndexOf('.')
-      const stem = (dotIdx > 0 ? clean.slice(0, dotIdx) : clean).toLowerCase()
-      const ext = dotIdx > 0 ? clean.slice(dotIdx).toLowerCase() : ''
-
-      // Prefer a targeted Drive query over enumerating every file in the folder,
-      // which grows unbounded as taxonomy folders accumulate documents.
-      const candidates = canSearch
-        ? folder.searchFiles(
-            "title contains '" +
-              stem.replace(/\\/g, '\\\\').replace(/'/g, "\\'") +
-              "'"
-          )
-        : folder.getFiles()
-
+    const dotIdx = clean.lastIndexOf('.')
+    const stem = (dotIdx > 0 ? clean.slice(0, dotIdx) : clean).toLowerCase()
+    const ext = dotIdx > 0 ? clean.slice(dotIdx).toLowerCase() : ''
+    const candidates = queryFolderFilesWithFallback_(
+      folder,
+      "title contains '" +
+        stem.replace(/\\/g, '\\\\').replace(/'/g, "\\'") +
+        "'",
+      state
+    )
+    if (candidates) {
       addFromIterator(candidates, function (f) {
         const fName = (
           typeof f.getName === 'function' ? f.getName() : f.name || ''
@@ -4701,6 +4739,39 @@ function collectCandidateDriveFiles_(folder, fileName, alternateNames) {
         )
       })
     }
+  }
+
+  if (folder && altLowerSet.size > 0) {
+    const origCandidates = queryFolderFilesWithFallback_(
+      folder,
+      "fullText contains 'Original-Filename:'",
+      state
+    )
+    if (origCandidates) {
+      addFromIterator(origCandidates, function (f) {
+        const desc =
+          typeof f.getDescription === 'function'
+            ? f.getDescription()
+            : f.description || ''
+        if (!desc) return false
+        const lines = String(desc).split(/\r?\n/)
+        for (let i = 0; i < lines.length; i++) {
+          const m = lines[i].trim().match(/^Original-Filename:\s*(.+)$/i)
+          if (m && altLowerSet.has(m[1].trim().toLowerCase())) {
+            return true
+          }
+        }
+        return false
+      })
+    }
+  }
+
+  if (
+    items.length === 0 &&
+    !state.anyLookupSucceeded &&
+    state.lastLookupError
+  ) {
+    throw state.lastLookupError
   }
 
   let idx = 0
@@ -4790,6 +4861,9 @@ function isDuplicateAttachment(existingFiles, newFileBlob, helperFns) {
  */
 function resolveAttachmentName(folder, fileName, newFileBlob, _options) {
   const finalName = nextVersionedDriveFilename(folder, fileName)
+  if (finalName === null) {
+    throw new Error('Attachment version limit exhausted for ' + fileName)
+  }
   if (finalName === fileName) {
     return fileName
   }
@@ -5519,6 +5593,7 @@ function auditAndBackfillCanonicalAttachments(options, config, services) {
     missingFromDrive: 0,
     backfilledCount: 0,
     taggedCount: 0,
+    propertiesRepaired: 0,
     dryRun: isDryRun,
     items: [],
   }
@@ -5732,6 +5807,37 @@ function auditAndBackfillCanonicalAttachments(options, config, services) {
         if (desc && desc.includes('[AI_INDEXED]')) {
           if (!isDryRun) {
             recordDriveFileCoOwner_(foundFile, threadId)
+            const foundId =
+              typeof foundFile.getId === 'function' ? foundFile.getId() : ''
+            const driveApi =
+              (services && services.Drive) ||
+              (typeof Drive !== 'undefined' ? Drive : null)
+            if (
+              foundId &&
+              driveApi &&
+              driveApi.Files &&
+              typeof driveApi.Files.get === 'function'
+            ) {
+              let existingAiIndexed = ''
+              try {
+                const fileMeta = driveApi.Files.get(foundId, {
+                  fields: 'properties',
+                })
+                existingAiIndexed =
+                  (fileMeta &&
+                    fileMeta.properties &&
+                    fileMeta.properties.ai_indexed) ||
+                  ''
+              } catch {
+                existingAiIndexed = ''
+              }
+              if (
+                existingAiIndexed !== 'v2' &&
+                setDriveApiPropertiesSafe_(foundId, driveProps, services)
+              ) {
+                report.propertiesRepaired++
+              }
+            }
           }
           report.alreadyStoredAndTagged++
           report.items.push({
@@ -6180,6 +6286,51 @@ function relocateZipExtractedFolder_(
  * @param {Object} [services] - Dependency injection for testing { GmailApp, Utilities, classifyFn }
  * @returns {Object} Report of reclassified threads
  */
+function refreshRelocatedFileClassification_(
+  destFile,
+  newDomain,
+  newSubLabel,
+  services
+) {
+  if (!destFile) return
+  if (
+    typeof destFile.getDescription === 'function' &&
+    typeof destFile.setDescription === 'function'
+  ) {
+    try {
+      const desc = destFile.getDescription() || ''
+      if (desc) {
+        let nextDesc = desc
+        if (newDomain && /^Domain:.*$/m.test(nextDesc)) {
+          nextDesc = nextDesc.replace(/^Domain:.*$/m, 'Domain: ' + newDomain)
+        }
+        if (newSubLabel !== undefined && /^Sub-label:.*$/m.test(nextDesc)) {
+          nextDesc = nextDesc.replace(
+            /^Sub-label:.*$/m,
+            'Sub-label: ' + (newSubLabel || '')
+          )
+        }
+        if (nextDesc !== desc) {
+          destFile.setDescription(nextDesc)
+        }
+      }
+    } catch {
+      // Non-blocking metadata description refresh
+    }
+  }
+  const destId = typeof destFile.getId === 'function' ? destFile.getId() : ''
+  if (destId) {
+    setDriveApiPropertiesSafe_(
+      destId,
+      {
+        ai_domain: newDomain || '',
+        ai_sublabel: newSubLabel || '',
+      },
+      services
+    )
+  }
+}
+
 function reclassifyThreadsByQuery(searchQuery, options, config, services) {
   const opts = Object.assign(
     { maxThreads: 20, dryRun: false, timeBudgetMs: 240000 },
@@ -6400,147 +6551,214 @@ function reclassifyThreadsByQuery(searchQuery, options, config, services) {
         (services && services.DriveApp) ||
         (typeof DriveApp !== 'undefined' ? DriveApp : null)
       if (drive && isCanonicalClassification(classification, cfg)) {
-        const oldSubfolder = oldDomain
-          ? resolveTaxonomySubfolderName(oldDomain, oldSubLabel, cfg)
-          : null
         const newSubfolder = resolveTaxonomySubfolderName(
           newDomain,
           newSubLabel,
           cfg
         )
+        const candidateOldSubfolders = []
+        if (oldDomain) {
+          const currentOldSub = resolveTaxonomySubfolderName(
+            oldDomain,
+            oldSubLabel,
+            cfg
+          )
+          const legacyOldSub = resolveTaxonomySubfolderName(
+            oldDomain,
+            oldSubLabel,
+            Object.assign({}, cfg, { allowDynamicSubfolders: true })
+          )
+          ;[currentOldSub, legacyOldSub].forEach(function (sf) {
+            if (
+              sf &&
+              candidateOldSubfolders.indexOf(sf) === -1 &&
+              (oldDomain !== newDomain || sf !== newSubfolder)
+            ) {
+              candidateOldSubfolders.push(sf)
+            }
+          })
+        }
 
-        // Relocate existing attachments if folder path changed
-        if (
-          oldDomain &&
-          oldSubfolder &&
-          (oldDomain !== newDomain || oldSubfolder !== newSubfolder)
-        ) {
+        const relocServices = Object.assign({}, services || {}, {
+          DriveApp: drive,
+          Utilities:
+            services && services.Utilities
+              ? services.Utilities
+              : typeof Utilities !== 'undefined'
+                ? Utilities
+                : null,
+          Session:
+            services && services.Session
+              ? services.Session
+              : typeof Session !== 'undefined'
+                ? Session
+                : null,
+        })
+
+        // Relocate existing attachments if folder path changed (including legacy dynamic folders)
+        if (oldDomain && candidateOldSubfolders.length > 0) {
           try {
-            const oldFolder =
-              findDriveTaxonomyFolder_(
+            const oldFolderEntries = []
+            for (
+              let sfIdx = 0;
+              sfIdx < candidateOldSubfolders.length;
+              sfIdx++
+            ) {
+              const candSub = candidateOldSubfolders[sfIdx]
+              const foundOld = findDriveTaxonomyFolder_(
                 oldDomain,
-                oldSubfolder,
-                drive,
-                driveRootOptions_(cfg)
-              ) ||
-              ensureDriveTaxonomyFolder(
-                oldDomain,
-                oldSubfolder,
+                candSub,
                 drive,
                 driveRootOptions_(cfg)
               )
-            const newFolder = ensureDriveTaxonomyFolder(
-              newDomain,
-              newSubfolder,
-              drive,
-              driveRootOptions_(cfg)
-            )
-            const helperFns = {
-              getFileHash: services?.getFileHash || getFileHash,
+              if (foundOld) {
+                oldFolderEntries.push({ subfolder: candSub, folder: foundOld })
+              }
             }
+            if (oldFolderEntries.length > 0) {
+              const newFolder = ensureDriveTaxonomyFolder(
+                newDomain,
+                newSubfolder,
+                drive,
+                driveRootOptions_(cfg)
+              )
+              const helperFns = {
+                getFileHash: services?.getFileHash || getFileHash,
+              }
 
-            msgs.forEach(function (msg) {
-              const atts = getMessageAttachments_(msg)
-              atts.forEach(function (att) {
-                if (!isEligibleAttachment(att)) return
-                const attName =
-                  typeof att.getName === 'function' ? att.getName() : ''
-                if (!attName || !oldFolder) return
+              msgs.forEach(function (msg) {
+                const atts = getMessageAttachments_(msg)
+                atts.forEach(function (att) {
+                  if (!isEligibleAttachment(att)) return
+                  const attName =
+                    typeof att.getName === 'function' ? att.getName() : ''
+                  if (!attName) return
 
-                const canonicalAttName = computeMessageAttachmentName_(
-                  attName,
-                  msg,
-                  classification?.title || '',
-                  services
-                )
-                const altNames =
-                  canonicalAttName !== attName ? [attName] : undefined
-                const existingFiles = collectCandidateDriveFiles_(
-                  oldFolder,
-                  canonicalAttName,
-                  altNames
-                )
-                while (
-                  existingFiles &&
-                  typeof existingFiles.hasNext === 'function' &&
-                  existingFiles.hasNext()
-                ) {
-                  const fileToMove = existingFiles.next()
-                  if (
-                    typeof fileToMove.moveTo === 'function' &&
-                    doesDriveFileMatchThreadAttachment_(
-                      fileToMove,
-                      att,
-                      threadId,
-                      helperFns
-                    )
+                  const canonicalAttName = computeMessageAttachmentName_(
+                    attName,
+                    msg,
+                    classification?.title || '',
+                    relocServices
+                  )
+                  const altNames =
+                    canonicalAttName !== attName ? [attName] : undefined
+                  let relocated = false
+                  for (
+                    let ofIdx = 0;
+                    ofIdx < oldFolderEntries.length && !relocated;
+                    ofIdx++
                   ) {
-                    const oldFileName =
-                      typeof fileToMove.getName === 'function'
-                        ? fileToMove.getName()
-                        : attName
-                    const isShared =
-                      typeof fileToMove.makeCopy === 'function' &&
-                      isDriveFileSharedWithOtherThreads_(fileToMove, threadId)
-                    const destFileName = resolveAttachmentName(
-                      newFolder,
-                      oldFileName,
-                      !isShared ? fileToMove : null,
-                      services
+                    const oldEntry = oldFolderEntries[ofIdx]
+                    const oldFolder = oldEntry.folder
+                    const oldSubfolder = oldEntry.subfolder
+                    const existingFiles = collectCandidateDriveFiles_(
+                      oldFolder,
+                      canonicalAttName,
+                      altNames
                     )
-                    if (destFileName !== attName) {
-                      registerFolderFileNameAlias_(
-                        newFolder,
-                        attName,
-                        destFileName
-                      )
-                    }
-                    if (isShared) {
-                      // Shared via cross-thread dedup: keep the source for the
-                      // other thread(s) and place a copy in the new folder.
-                      fileToMove.makeCopy(destFileName, newFolder)
-                    } else {
-                      if (destFileName !== oldFileName) {
-                        renameDriveEntityForRelocation_(
+                    while (
+                      existingFiles &&
+                      typeof existingFiles.hasNext === 'function' &&
+                      existingFiles.hasNext()
+                    ) {
+                      const fileToMove = existingFiles.next()
+                      if (
+                        typeof fileToMove.moveTo === 'function' &&
+                        doesDriveFileMatchThreadAttachment_(
                           fileToMove,
-                          destFileName
+                          att,
+                          threadId,
+                          helperFns
                         )
+                      ) {
+                        const oldFileName =
+                          typeof fileToMove.getName === 'function'
+                            ? fileToMove.getName()
+                            : attName
+                        const isShared =
+                          typeof fileToMove.makeCopy === 'function' &&
+                          isDriveFileSharedWithOtherThreads_(
+                            fileToMove,
+                            threadId
+                          )
+                        const destFileName = resolveAttachmentName(
+                          newFolder,
+                          oldFileName,
+                          !isShared ? fileToMove : null,
+                          relocServices
+                        )
+                        if (destFileName !== attName) {
+                          registerFolderFileNameAlias_(
+                            newFolder,
+                            attName,
+                            destFileName
+                          )
+                        }
+                        let destFile = null
+                        if (isShared) {
+                          // Shared via cross-thread dedup: keep the source for the
+                          // other thread(s) and place a copy in the new folder.
+                          destFile = fileToMove.makeCopy(
+                            destFileName,
+                            newFolder
+                          )
+                        } else {
+                          if (destFileName !== oldFileName) {
+                            renameDriveEntityForRelocation_(
+                              fileToMove,
+                              destFileName
+                            )
+                          }
+                          fileToMove.moveTo(newFolder)
+                          destFile = fileToMove
+                        }
+                        if (destFile) {
+                          refreshRelocatedFileClassification_(
+                            destFile,
+                            newDomain,
+                            newSubLabel,
+                            relocServices
+                          )
+                        }
+                        if (attName.toLowerCase().endsWith('.zip')) {
+                          const oldZipStem = oldFileName.replace(/\.zip$/i, '')
+                          const destZipStem = destFileName.replace(
+                            /\.zip$/i,
+                            ''
+                          )
+                          relocateZipExtractedFolder_(
+                            oldFolder,
+                            newFolder,
+                            oldZipStem,
+                            destZipStem,
+                            isShared
+                          )
+                        }
+                        attachmentsMoved.push({
+                          name: destFileName,
+                          from: oldDomain + '/' + oldSubfolder,
+                          to: newDomain + '/' + newSubfolder,
+                        })
+                        console.log(
+                          '[reclassifyThreadsByQuery] Relocated attachment "' +
+                            destFileName +
+                            '" from ' +
+                            oldDomain +
+                            '/' +
+                            oldSubfolder +
+                            ' to ' +
+                            newDomain +
+                            '/' +
+                            newSubfolder
+                        )
+                        relocated = true
+                        break
                       }
-                      fileToMove.moveTo(newFolder)
                     }
-                    if (attName.toLowerCase().endsWith('.zip')) {
-                      const oldZipStem = oldFileName.replace(/\.zip$/i, '')
-                      const destZipStem = destFileName.replace(/\.zip$/i, '')
-                      relocateZipExtractedFolder_(
-                        oldFolder,
-                        newFolder,
-                        oldZipStem,
-                        destZipStem,
-                        isShared
-                      )
-                    }
-                    attachmentsMoved.push({
-                      name: destFileName,
-                      from: oldDomain + '/' + oldSubfolder,
-                      to: newDomain + '/' + newSubfolder,
-                    })
-                    console.log(
-                      '[reclassifyThreadsByQuery] Relocated attachment "' +
-                        destFileName +
-                        '" from ' +
-                        oldDomain +
-                        '/' +
-                        oldSubfolder +
-                        ' to ' +
-                        newDomain +
-                        '/' +
-                        newSubfolder
-                    )
-                    break
                   }
-                }
+                })
               })
-            })
+            }
           } catch (e) {
             console.warn(
               '[reclassifyThreadsByQuery] Drive relocation warning: ' +
@@ -6554,15 +6772,7 @@ function reclassifyThreadsByQuery(searchQuery, options, config, services) {
           thread,
           classification,
           cfg,
-          Object.assign({}, services || {}, {
-            DriveApp: drive,
-            Utilities:
-              services && services.Utilities
-                ? services.Utilities
-                : typeof Utilities !== 'undefined'
-                  ? Utilities
-                  : null,
-          })
+          relocServices
         )
         if (saved && saved.length > 0) {
           attachmentsSaved = saved
@@ -7801,9 +8011,11 @@ if (typeof module !== 'undefined' && module.exports) {
     sanitizeDriveSegment,
     extractSenderOrg_,
     formatCanonicalAttachmentName,
+    formatMessageDocDate_,
     computeMessageAttachmentName_,
     formatAiDescriptionBlock_,
     setDriveApiPropertiesSafe_,
+    refreshRelocatedFileClassification_,
     evaluateAttachmentEligibility,
     isEligibleAttachment,
     getMessageAttachments_,

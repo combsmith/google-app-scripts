@@ -6,6 +6,165 @@
 
 var DRIVE_AI_INGESTER_VERSION = 'v2.0.0-drive-continuous'
 
+var DRIVE_INGESTER_PENDING_KEY_ = 'DRIVE_INGESTER_PENDING_TAGGING'
+
+function readPendingTaggingMap_(props) {
+  if (!props || typeof props.getProperty !== 'function') return {}
+  try {
+    const raw = props.getProperty(DRIVE_INGESTER_PENDING_KEY_)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch (e) {
+    return {}
+  }
+}
+
+function writePendingTaggingMap_(props, map) {
+  if (!props) return
+  try {
+    const keys = Object.keys(map || {})
+    if (keys.length === 0) {
+      if (typeof props.deleteProperty === 'function') {
+        props.deleteProperty(DRIVE_INGESTER_PENDING_KEY_)
+      }
+    } else if (typeof props.setProperty === 'function') {
+      props.setProperty(DRIVE_INGESTER_PENDING_KEY_, JSON.stringify(map))
+    }
+  } catch (e) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Could not persist pending tagging state: ' +
+        e.message
+    )
+  }
+}
+
+function recordPendingTagging_(props, fileId, originalName, metadata) {
+  if (!props || !fileId) return
+  const map = readPendingTaggingMap_(props)
+  const existingOrig = map[fileId] && map[fileId].originalName
+  map[fileId] = {
+    originalName: existingOrig || originalName || '',
+    metadata: metadata,
+  }
+  writePendingTaggingMap_(props, map)
+}
+
+function clearPendingTagging_(props, fileId) {
+  if (!props || !fileId) return
+  const map = readPendingTaggingMap_(props)
+  if (!Object.prototype.hasOwnProperty.call(map, fileId)) return
+  delete map[fileId]
+  writePendingTaggingMap_(props, map)
+}
+
+function completeFileFilingAndTagging_(
+  file,
+  metadata,
+  originalNameBeforeMove,
+  config,
+  services,
+  props
+) {
+  const fileId = typeof file.getId === 'function' ? file.getId() : ''
+  const pendingMap = readPendingTaggingMap_(props)
+  const savedOriginalName =
+    (fileId && pendingMap[fileId] && pendingMap[fileId].originalName) ||
+    originalNameBeforeMove ||
+    file.getName()
+
+  recordPendingTagging_(props, fileId, savedOriginalName, metadata)
+
+  const filingResult = autoFileInboxItem(file, metadata, config, services)
+  if (filingResult && filingResult.reason === 'collision-cap-exhausted') {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Collision cap exhausted during filing; skipping tagging for retry: ' +
+        savedOriginalName
+    )
+    clearPendingTagging_(props, fileId)
+    return false
+  }
+
+  let metadataForTag = metadata
+  const currentName = typeof file.getName === 'function' ? file.getName() : ''
+  if (
+    savedOriginalName &&
+    ((currentName && currentName !== savedOriginalName) ||
+      (filingResult &&
+        filingResult.moved &&
+        filingResult.fileName !== savedOriginalName))
+  ) {
+    metadataForTag = Object.assign({}, metadata, {
+      originalName: savedOriginalName,
+    })
+  }
+
+  const tagged = applyDualLayerTagsToDriveFile(file, metadataForTag, services)
+  if (!tagged) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Tagging failed; keeping pending retry entry for: ' +
+        (currentName || savedOriginalName)
+    )
+    return false
+  }
+
+  clearPendingTagging_(props, fileId)
+  return true
+}
+
+function processPendingTagging_(props, config, services, maxFiles) {
+  const pendingMap = readPendingTaggingMap_(props)
+  const pendingIds = Object.keys(pendingMap)
+  if (pendingIds.length === 0) return 0
+  const driveApp = services && services.DriveApp
+  if (!driveApp || typeof driveApp.getFileById !== 'function') return 0
+
+  let completed = 0
+  for (let i = 0; i < pendingIds.length && completed < maxFiles; i++) {
+    const fileId = pendingIds[i]
+    const entry = pendingMap[fileId]
+    if (!entry || !entry.metadata) {
+      clearPendingTagging_(props, fileId)
+      continue
+    }
+    try {
+      const file = driveApp.getFileById(fileId)
+      if (!file || (typeof file.isTrashed === 'function' && file.isTrashed())) {
+        clearPendingTagging_(props, fileId)
+        continue
+      }
+      let desc = ''
+      try {
+        desc = file.getDescription() || ''
+      } catch (e) {}
+      if (desc.indexOf('[AI_INDEXED]') !== -1) {
+        clearPendingTagging_(props, fileId)
+        continue
+      }
+      if (
+        completeFileFilingAndTagging_(
+          file,
+          entry.metadata,
+          entry.originalName,
+          config,
+          services,
+          props
+        )
+      ) {
+        completed++
+      }
+    } catch (pendingErr) {
+      console.warn(
+        '[processDriveFilesWithAiIngester] Pending tagging retry failed for "' +
+          fileId +
+          '": ' +
+          pendingErr.message
+      )
+    }
+  }
+  return completed
+}
+
 function processDriveFilesWithAiIngester() {
   console.log(
     '[processDriveFilesWithAiIngester] Engine Version: ' +
@@ -48,12 +207,18 @@ function processDriveFilesWithAiIngester() {
   }
 
   try {
+    var props = PropertiesService.getScriptProperties()
+    processedCount += processPendingTagging_(
+      props,
+      config,
+      services,
+      MAX_FILES_PER_RUN
+    )
     console.log(
       '[processDriveFilesWithAiIngester] Searching non-trashed document files across Drive...'
     )
     var query =
       "trashed = false and (mimeType = 'application/vnd.google-apps.document' or mimeType = 'application/pdf' or mimeType = 'text/plain' or mimeType = 'image/jpeg' or mimeType = 'image/png')"
-    var props = PropertiesService.getScriptProperties()
     var continuationToken = props.getProperty(
       'DRIVE_INGESTER_CONTINUATION_TOKEN'
     )
@@ -90,8 +255,12 @@ function processDriveFilesWithAiIngester() {
         var isIndexed = description.indexOf('[AI_INDEXED]') !== -1
         var mime = file.getMimeType()
 
-        // 1. Skip if already tagged & indexed
+        // 1. Skip if already tagged & indexed or queued in pending retry state
         if (isIndexed) {
+          continue
+        }
+        var currentFileId = typeof file.getId === 'function' ? file.getId() : ''
+        if (currentFileId && readPendingTaggingMap_(props)[currentFileId]) {
           continue
         }
 
@@ -152,11 +321,11 @@ function processDriveFilesWithAiIngester() {
               ? rawDomain
               : allowedDomains[0] || '01_Household'
 
-          var isInboxFile =
-            typeof file.getParents === 'function' &&
-            file.getParents().hasNext() &&
-            file.getParents().next().getName() ===
-              (config.inboxFolderName || '00_Inbox')
+          var isInboxFile = isFileDirectlyInConfiguredInbox_(
+            file,
+            config,
+            services.DriveApp
+          )
           var predictedSubfolder = isInboxFile
             ? resolveIngesterSubfolderName(
                 targetDomain,
@@ -229,23 +398,16 @@ function processDriveFilesWithAiIngester() {
             continue
           }
 
-          // 5. Auto-file if inside 00_Inbox (files in 01..07 remain in place)
-          var filingResult = autoFileInboxItem(file, metadata, config, services)
-          if (
-            filingResult &&
-            filingResult.moved &&
-            filingResult.fileName !== originalNameBeforeMove
-          ) {
-            metadata.originalName = originalNameBeforeMove
-          }
-
-          // 6. Apply Native AI_INDEXED:v2 Metadata Tags (no Google Doc YAML injection).
-          var tagged = applyDualLayerTagsToDriveFile(file, metadata, services)
-          if (!tagged) {
-            console.warn(
-              '[processDriveFilesWithAiIngester] Tagging failed; leaving file for retry: ' +
-                file.getName()
-            )
+          // 5. Auto-file if inside 00_Inbox & apply AI_INDEXED:v2 metadata tags (retry-safe)
+          var completed = completeFileFilingAndTagging_(
+            file,
+            metadata,
+            originalNameBeforeMove,
+            config,
+            services,
+            props
+          )
+          if (!completed) {
             Utilities.sleep(2000)
             continue
           }
@@ -355,6 +517,37 @@ function trimEdgePunctuation(str) {
   return s.slice(start, end)
 }
 
+function stripLoneSurrogates(str) {
+  const s = String(str)
+  let out = ''
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += s[i] + s[i + 1]
+        i++
+      }
+    } else if (code < 0xdc00 || code > 0xdfff) {
+      out += s[i]
+    }
+  }
+  return out
+}
+
+function utf8ByteLength(str) {
+  const clean = stripLoneSurrogates(str)
+  let bytes = 0
+  for (const ch of clean) {
+    const cp = ch.codePointAt(0)
+    if (cp <= 0x7f) bytes += 1
+    else if (cp <= 0x7ff) bytes += 2
+    else if (cp <= 0xffff) bytes += 3
+    else bytes += 4
+  }
+  return bytes
+}
+
 /**
  * Strips OneDrive/Windows/HBS3-reserved characters and collapses whitespace into
  * clean, portable filename segments.
@@ -365,14 +558,15 @@ function trimEdgePunctuation(str) {
  */
 function sanitizeDriveSegment(rawText, maxLen) {
   if (!rawText && rawText !== 0) return ''
-  const noCtrl = String(rawText)
+  const noCtrl = stripLoneSurrogates(rawText)
     .replace(/[\u0000-\u001f\u007f]/g, '')
     .replace(/[/\\:*?"<>|$…]/g, ' ')
     .replace(/\s+/g, ' ')
   let cleaned = trimEdgePunctuation(noCtrl)
   const limit = maxLen === undefined ? 90 : maxLen
-  if (limit > 0 && cleaned.length > limit) {
-    const sliced = cleaned.slice(0, limit).trim()
+  const cps = Array.from(cleaned)
+  if (limit > 0 && cps.length > limit) {
+    const sliced = cps.slice(0, limit).join('').trim()
     const lastSpace = sliced.lastIndexOf(' ')
     cleaned = trimEdgePunctuation(
       lastSpace > limit * 0.5 ? sliced.slice(0, lastSpace) : sliced
@@ -382,14 +576,17 @@ function sanitizeDriveSegment(rawText, maxLen) {
 }
 
 function truncateUtf8ByBytes(str, maxBytes) {
-  let s = String(str)
-  const byteLen = (v) =>
-    encodeURIComponent(v).replace(/%[A-F\d]{2}/gi, 'U').length
-  const chars = Array.from(s)
-  while (chars.length > 0 && byteLen(chars.join('')) > maxBytes) {
-    chars.pop()
+  const clean = stripLoneSurrogates(str)
+  let out = ''
+  let total = 0
+  for (const ch of clean) {
+    const cp = ch.codePointAt(0)
+    const chBytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4
+    if (total + chBytes > maxBytes) break
+    out += ch
+    total += chBytes
   }
-  return chars.join('')
+  return out
 }
 
 /**
@@ -414,21 +611,21 @@ function setDriveApiPropertiesSafe(fileId, props, services) {
   ) {
     return false
   }
-  const cleanProps = {}
-  const keys = Object.keys(props).slice(0, 30)
-  for (let i = 0; i < keys.length; i++) {
-    const k = truncateUtf8ByBytes(String(keys[i]).trim(), 40)
-    if (!k) continue
-    const kBytes = encodeURIComponent(k).replace(/%[A-F\d]{2}/gi, 'U').length
-    const maxValBytes = Math.max(0, 120 - kBytes)
-    const v = truncateUtf8ByBytes(
-      String(props[keys[i]] || '').trim(),
-      maxValBytes
-    )
-    if (v) cleanProps[k] = v
-  }
-  if (Object.keys(cleanProps).length === 0) return false
   try {
+    const cleanProps = {}
+    const keys = Object.keys(props).slice(0, 30)
+    for (let i = 0; i < keys.length; i++) {
+      const k = truncateUtf8ByBytes(String(keys[i]).trim(), 40)
+      if (!k) continue
+      const kBytes = utf8ByteLength(k)
+      const maxValBytes = Math.max(0, 120 - kBytes)
+      const v = truncateUtf8ByBytes(
+        String(props[keys[i]] || '').trim(),
+        maxValBytes
+      )
+      if (v) cleanProps[k] = v
+    }
+    if (Object.keys(cleanProps).length === 0) return false
     driveApi.Files.update({ properties: cleanProps }, fileId)
     return true
   } catch (err) {
@@ -474,7 +671,7 @@ function matchCustomSublabelFolderMap(customMap, normalizedSubLabel) {
  * @param {Object} folder - Target Drive folder
  * @param {string} desiredName - Proposed filename
  * @param {number} [maxVersions=999] - Max collision version to probe
- * @returns {string} Non-colliding filename
+ * @returns {string|null} Non-colliding filename, or null when exhausted
  */
 function nextVersionedDriveFilename(folder, desiredName, maxVersions) {
   if (!folder || typeof folder.getFilesByName !== 'function') {
@@ -499,7 +696,7 @@ function nextVersionedDriveFilename(folder, desiredName, maxVersions) {
       return candidate
     }
   }
-  return desiredName
+  return null
 }
 
 const INGESTER_SUBLABEL_FOLDER_MAP = {
@@ -586,6 +783,45 @@ function getFolderPathForFile(file) {
   return parts
 }
 
+function hasExcludedAncestor_(file, excludedSet, rootId) {
+  if (!file || typeof file.getParents !== 'function') return false
+  const queue = []
+  const visitedIds = new Set()
+  const visitedObjs = new Set()
+
+  const enqueueParents = (node) => {
+    if (!node || typeof node.getParents !== 'function') return
+    const parents = node.getParents()
+    if (!parents || typeof parents.hasNext !== 'function') return
+    while (parents.hasNext()) {
+      const parent = parents.next()
+      if (!parent) continue
+      const pid =
+        typeof parent.getId === 'function' ? String(parent.getId() || '') : ''
+      if (pid && rootId && pid === rootId) continue
+      if (pid) {
+        if (visitedIds.has(pid)) continue
+        visitedIds.add(pid)
+      } else {
+        if (visitedObjs.has(parent)) continue
+        visitedObjs.add(parent)
+      }
+      queue.push(parent)
+    }
+  }
+
+  enqueueParents(file)
+  while (queue.length > 0) {
+    const folder = queue.shift()
+    const name = typeof folder.getName === 'function' ? folder.getName() : ''
+    if (name && excludedSet.has(String(name).trim().toLowerCase())) {
+      return true
+    }
+    enqueueParents(folder)
+  }
+  return false
+}
+
 /**
  * Returns true if the file resides inside an excluded technical/backup/archive folder.
  *
@@ -601,8 +837,11 @@ function isExcludedDriveFile(file, config) {
   const excludedSet = new Set(
     excludedList.map((f) => String(f).trim().toLowerCase())
   )
-  const pathParts = getFolderPathForFile(file)
-  return pathParts.some((seg) => excludedSet.has(seg.trim().toLowerCase()))
+  return hasExcludedAncestor_(
+    file,
+    excludedSet,
+    config?.driveRootFolderId || ''
+  )
 }
 
 /**
@@ -634,6 +873,11 @@ function extractFileContentText(file, services) {
   return file.getName()
 }
 
+function isBinaryAiMime_(mimeType) {
+  const mime = String(mimeType || '').toLowerCase()
+  return mime === 'application/pdf' || mime.startsWith('image/')
+}
+
 /**
  * Builds a Gemini `inlineData` content part for PDFs and images <= 15 MB.
  *
@@ -646,8 +890,7 @@ function buildGeminiInlinePart_(file, services) {
   const utils = services?.Utilities
   if (!utils || typeof utils.base64Encode !== 'function') return null
   const mime = String(file.getMimeType() || '').toLowerCase()
-  const isPdfOrImage = mime === 'application/pdf' || mime.startsWith('image/')
-  if (!isPdfOrImage) return null
+  if (!isBinaryAiMime_(mime)) return null
   const maxBytes = 15 * 1024 * 1024
   try {
     const size = typeof file.getSize === 'function' ? Number(file.getSize()) : 0
@@ -717,9 +960,22 @@ function analyzeDocumentWithAi(fileName, fileText, config, services) {
     '}'
 
   const parts = [{ text: prompt }]
-  const inlinePart = services?.file
-    ? buildGeminiInlinePart_(services.file, services)
+  const targetFile = services?.file || null
+  const inlinePart = targetFile
+    ? buildGeminiInlinePart_(targetFile, services)
     : null
+  if (
+    targetFile &&
+    typeof targetFile.getMimeType === 'function' &&
+    isBinaryAiMime_(targetFile.getMimeType()) &&
+    !inlinePart
+  ) {
+    console.warn(
+      '[analyzeDocumentWithAi] Skipping binary file without readable content: ' +
+        fileName
+    )
+    return null
+  }
   if (inlinePart) {
     parts.push(inlinePart)
   }
@@ -971,11 +1227,56 @@ function formatInboxCanonicalFilename(
   return finalDate + ' - ' + (org || 'Household') + ' - ' + title + cleanExt
 }
 
-function getOrCreateFolder_(parent, name) {
+function findChildFolder_(parent, name) {
+  if (!parent || typeof parent.getFoldersByName !== 'function') return null
   const iter = parent.getFoldersByName(name)
   if (iter && typeof iter.hasNext === 'function' && iter.hasNext()) {
     return iter.next()
   }
+  return null
+}
+
+function isFileDirectlyInConfiguredInbox_(file, config, driveApp) {
+  if (!file || typeof file.getParents !== 'function') return false
+  const inboxName = config?.inboxFolderName || '00_Inbox'
+  const parents = file.getParents()
+  const immediateParent =
+    parents && typeof parents.hasNext === 'function' && parents.hasNext()
+      ? parents.next()
+      : null
+  const parentName =
+    immediateParent && typeof immediateParent.getName === 'function'
+      ? immediateParent.getName()
+      : ''
+  if (parentName !== inboxName) return false
+
+  if (typeof immediateParent.getId !== 'function') {
+    return true
+  }
+  const parentId = immediateParent.getId()
+  if (!parentId || !driveApp) return false
+
+  let root = config?.driveRootFolderId
+    ? typeof driveApp.getFolderById === 'function'
+      ? driveApp.getFolderById(config.driveRootFolderId)
+      : null
+    : typeof driveApp.getRootFolder === 'function'
+      ? driveApp.getRootFolder()
+      : null
+  if (!config?.driveRootFolderId && config?.driveRootFolderName && root) {
+    root = findChildFolder_(root, config.driveRootFolderName)
+  }
+  const rootInbox = findChildFolder_(root, inboxName)
+  return Boolean(
+    rootInbox &&
+    typeof rootInbox.getId === 'function' &&
+    rootInbox.getId() === parentId
+  )
+}
+
+function getOrCreateFolder_(parent, name) {
+  const existing = findChildFolder_(parent, name)
+  if (existing) return existing
   return parent.createFolder(name)
 }
 
@@ -999,18 +1300,7 @@ function autoFileInboxItem(file, metadata, config, services) {
   if (!file || !driveApp) {
     return { moved: false, reason: 'missing-drive-or-file' }
   }
-  const inboxName = config?.inboxFolderName || '00_Inbox'
-  const parents =
-    typeof file.getParents === 'function' ? file.getParents() : null
-  const immediateParent =
-    parents && typeof parents.hasNext === 'function' && parents.hasNext()
-      ? parents.next()
-      : null
-  const parentName =
-    immediateParent && typeof immediateParent.getName === 'function'
-      ? immediateParent.getName()
-      : ''
-  if (parentName !== inboxName) {
+  if (!isFileDirectlyInConfiguredInbox_(file, config, driveApp)) {
     return { moved: false, reason: 'not-in-inbox' }
   }
 
@@ -1045,6 +1335,9 @@ function autoFileInboxItem(file, metadata, config, services) {
     services
   )
   const finalName = resolveCollisionName_(destFolder, desiredName)
+  if (!finalName) {
+    return { moved: false, reason: 'collision-cap-exhausted' }
+  }
   if (finalName !== file.getName() && typeof file.setName === 'function') {
     file.setName(finalName)
   }
@@ -1139,6 +1432,10 @@ function getNotePathForDomain(domain, _subLabel, dateStr, shardingMode) {
   return basePath
 }
 
+function escapeDetailsTag_(text) {
+  return String(text || '').replace(/<\/details>/gi, '&lt;/details&gt;')
+}
+
 /**
  * Formats a Drive ingestion entry as Markdown with document metadata and summary.
  * @param {string} dateStr - ISO date string
@@ -1159,7 +1456,7 @@ function formatDriveIngestionEntry(
   peopleList,
   accountEmail
 ) {
-  const escapedTitle = (title || '')
+  const escapedTitle = escapeDetailsTag_(title || '')
     .replaceAll('\\', '\\\\')
     .replaceAll('[', String.raw`\[`)
     .replaceAll(']', String.raw`\]`)
@@ -1170,16 +1467,22 @@ function formatDriveIngestionEntry(
   }
   const people = Array.isArray(peopleList) ? peopleList : []
   if (people.length > 0) {
-    entry += '- **People**: ' + people.join(', ') + '\n'
+    entry +=
+      '- **People**: ' +
+      people.map((p) => escapeDetailsTag_(p)).join(', ') +
+      '\n'
   }
   const tags = Array.isArray(tagsList) ? tagsList : []
   if (tags.length > 0) {
-    entry += '- **Tags**: `' + tags.join('`, `') + '`\n'
+    entry +=
+      '- **Tags**: `' +
+      tags.map((t) => escapeDetailsTag_(t)).join('`, `') +
+      '`\n'
   }
   if (summaryText) {
     entry +=
       '- **Summary**:\n' +
-      summaryText
+      escapeDetailsTag_(summaryText)
         .trim()
         .split(/\r?\n/)
         .map((l) => '  > ' + l)
@@ -1198,6 +1501,7 @@ if (typeof module !== 'undefined' && module.exports) {
     setDriveApiPropertiesSafe_: setDriveApiPropertiesSafe_,
     getFolderPathForFile: getFolderPathForFile,
     isExcludedDriveFile: isExcludedDriveFile,
+    isFileDirectlyInConfiguredInbox_: isFileDirectlyInConfiguredInbox_,
     extractFileContentText: extractFileContentText,
     buildGeminiInlinePart_: buildGeminiInlinePart_,
     analyzeDocumentWithAi: analyzeDocumentWithAi,

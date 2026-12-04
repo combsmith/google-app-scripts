@@ -1,4 +1,13 @@
-const { getCleanBody, getFileHash } = require('../../gas-utils')
+const {
+  getCleanBody,
+  getFileHash,
+  stripLoneSurrogates,
+  utf8ByteLength,
+  sanitizeDriveSegment,
+  truncateUtf8ByBytes,
+  setDriveApiPropertiesSafe,
+  nextVersionedDriveFilename,
+} = require('../../gas-utils')
 
 describe('getCleanBody', () => {
   test('returns empty string for falsy input', () => {
@@ -147,5 +156,65 @@ describe('getFileHash', () => {
     expect(() => getFileHash('not a blob')).toThrow('Unsupported blob type')
     expect(() => getFileHash({})).toThrow('Unsupported blob type')
     expect(() => getFileHash(null)).toThrow('Unsupported blob type')
+  })
+})
+
+describe('Unicode-safe Drive segment & property helpers', () => {
+  test('stripLoneSurrogates removes unpaired surrogates and keeps valid emoji', () => {
+    expect(stripLoneSurrogates('hi\uD83Dworld\uDE00!')).toBe('hiworld!')
+    expect(stripLoneSurrogates('ok\uD83D\uDE00\uD83D')).toBe('ok\uD83D\uDE00')
+  })
+
+  test('utf8ByteLength & truncateUtf8ByBytes count 1/2/3/4-byte code points safely', () => {
+    expect(utf8ByteLength('aé中\u{1F600}')).toBe(1 + 2 + 3 + 4)
+    expect(truncateUtf8ByBytes('a\uD83Db\u{1F600}c', 5)).toBe('ab')
+    expect(truncateUtf8ByBytes('a\u{1F600}c', 5)).toBe('a\u{1F600}')
+  })
+
+  test('sanitizeDriveSegment preserves complete code points at maxLen boundary', () => {
+    const emojiAtBoundary = 'A'.repeat(35) + '\u{1F600}rest'
+    expect(sanitizeDriveSegment(emojiAtBoundary, 36)).toBe(
+      'A'.repeat(35) + '\u{1F600}'
+    )
+    expect(sanitizeDriveSegment('A'.repeat(35) + '\u{1F600}rest', 35)).toBe(
+      'A'.repeat(35)
+    )
+    expect(sanitizeDriveSegment('Bad\uD83DName', 20)).toBe('BadName')
+  })
+
+  test('setDriveApiPropertiesSafe handles lone surrogates and sanitation exceptions safely', () => {
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const update = jest.fn()
+      expect(
+        setDriveApiPropertiesSafe(
+          'f1',
+          { ai_org: 'Org\uD83DName\u{1F600}' },
+          { Drive: { Files: { update } } }
+        )
+      ).toBe(true)
+      expect(update.mock.calls[0][0].properties.ai_org).toBe('OrgName\u{1F600}')
+
+      const badProps = {
+        get bad() {
+          throw new Error('getter failed')
+        },
+      }
+      expect(
+        setDriveApiPropertiesSafe('f2', badProps, {
+          Drive: { Files: { update } },
+        })
+      ).toBe(false)
+      expect(warnSpy).toHaveBeenCalled()
+    } finally {
+      warnSpy.mockRestore()
+    }
+  })
+
+  test('nextVersionedDriveFilename returns null when version cap is exhausted', () => {
+    const busyFolder = {
+      getFilesByName: () => ({ hasNext: () => true }),
+    }
+    expect(nextVersionedDriveFilename(busyFolder, 'dup.pdf', 3)).toBeNull()
   })
 })

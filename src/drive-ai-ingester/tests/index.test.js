@@ -3,6 +3,7 @@ const {
   setDriveApiPropertiesSafe_,
   getFolderPathForFile,
   isExcludedDriveFile,
+  isFileDirectlyInConfiguredInbox_,
   extractFileContentText,
   buildGeminiInlinePart_,
   analyzeDocumentWithAi,
@@ -1211,6 +1212,351 @@ describe('v2 ingester helpers: sanitization, Drive properties, inline binary, fo
     const alwaysBusy = {
       getFilesByName: () => ({ hasNext: () => true }),
     }
-    expect(nextVersionedDriveFilename(alwaysBusy, 'dup.pdf', 3)).toBe('dup.pdf')
+    expect(nextVersionedDriveFilename(alwaysBusy, 'dup.pdf', 3)).toBeNull()
+  })
+
+  test('review fixes: deep ancestry exclusion, binary inline guard, inbox ID check, details escaping, collision exhaustion, and pending retry', () => {
+    const mkIter = (list) => {
+      let i = 0
+      return { hasNext: () => i < list.length, next: () => list[i++] }
+    }
+
+    // 1. Deep ancestry (20 levels under Device_Backups), intermediate "My Drive", and cycle guard
+    const backupRoot = {
+      getId: () => 'backup-id',
+      getName: () => 'Device_Backups',
+      getParents: () => mkIter([]),
+    }
+    let ancestor = {
+      getId: () => 'fake-my-drive',
+      getName: () => 'My Drive',
+      getParents: () => mkIter([backupRoot]),
+    }
+    for (let depth = 0; depth < 20; depth++) {
+      const parent = ancestor
+      ancestor = {
+        getId: () => 'sub-' + depth,
+        getName: () => 'Level_' + depth,
+        getParents: () => mkIter([parent]),
+      }
+    }
+    expect(
+      isExcludedDriveFile({ getParents: () => mkIter([ancestor]) }, {})
+    ).toBe(true)
+
+    const cycA = { getName: () => 'A' }
+    const cycB = { getName: () => 'B', getParents: () => mkIter([cycA]) }
+    cycA.getParents = () => mkIter([cycB])
+    expect(isExcludedDriveFile({ getParents: () => mkIter([cycA]) }, {})).toBe(
+      false
+    )
+
+    const idCycA = { getId: () => 'ca', getName: () => 'A' }
+    const idCycB = {
+      getId: () => 'cb',
+      getName: () => 'B',
+      getParents: () => mkIter([idCycA]),
+    }
+    idCycA.getParents = () => mkIter([idCycB])
+    expect(
+      isExcludedDriveFile(
+        { getParents: () => mkIter([idCycA]) },
+        { driveRootFolderId: 'root-id' }
+      )
+    ).toBe(false)
+    expect(
+      isExcludedDriveFile(
+        {
+          getParents: () =>
+            mkIter([
+              {
+                getId: () => 'root-id',
+                getName: () => 'Device_Backups',
+                getParents: () => mkIter([]),
+              },
+            ]),
+        },
+        { driveRootFolderId: 'root-id' }
+      )
+    ).toBe(false)
+
+    // 2. Binary PDF/image skipped when inlineData is unavailable (>15 MB or unreadable)
+    const fetchSpy = jest.fn()
+    const hugePdf = {
+      getName: () => 'huge.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 16 * 1024 * 1024,
+    }
+    expect(
+      analyzeDocumentWithAi(
+        'huge.pdf',
+        'huge.pdf',
+        { canonicalDomains: ['01_Household'], geminiApiKey: 'k' },
+        {
+          UrlFetchApp: { fetch: fetchSpy },
+          Utilities: { base64Encode: () => 'AQID' },
+          file: hugePdf,
+        }
+      )
+    ).toBeNull()
+    expect(fetchSpy).not.toHaveBeenCalled()
+
+    // 3. Nested 06_Work_Career/00_Inbox is rejected when folder IDs exist
+    const realRootInbox = {
+      getId: () => 'inbox-root-id',
+      getName: () => '00_Inbox',
+    }
+    const nestedInbox = {
+      getId: () => 'inbox-nested-id',
+      getName: () => '00_Inbox',
+    }
+    const driveWithRealRoot = {
+      getRootFolder: () => ({
+        getFoldersByName: (n) =>
+          mkIter(
+            n === 'HouseDocs'
+              ? [
+                  {
+                    getFoldersByName: (c) =>
+                      mkIter(c === '00_Inbox' ? [realRootInbox] : []),
+                  },
+                ]
+              : []
+          ),
+      }),
+    }
+    expect(
+      isFileDirectlyInConfiguredInbox_(
+        { getParents: () => mkIter([nestedInbox]) },
+        { driveRootFolderName: 'HouseDocs' },
+        driveWithRealRoot
+      )
+    ).toBe(false)
+    expect(
+      isFileDirectlyInConfiguredInbox_(
+        { getParents: () => mkIter([realRootInbox]) },
+        { driveRootFolderName: 'HouseDocs' },
+        driveWithRealRoot
+      )
+    ).toBe(true)
+    expect(
+      autoFileInboxItem(
+        { getParents: () => mkIter([nestedInbox]) },
+        { canonicalDomain: '01_Household' },
+        { driveRootFolderName: 'HouseDocs' },
+        { DriveApp: driveWithRealRoot }
+      )
+    ).toEqual({ moved: false, reason: 'not-in-inbox' })
+    expect(isFileDirectlyInConfiguredInbox_(null, {}, driveWithRealRoot)).toBe(
+      false
+    )
+    expect(
+      isFileDirectlyInConfiguredInbox_(
+        { getParents: () => mkIter([nestedInbox]) },
+        {},
+        null
+      )
+    ).toBe(false)
+    expect(
+      isFileDirectlyInConfiguredInbox_(
+        { getParents: () => mkIter([nestedInbox]) },
+        { driveRootFolderName: 'MissingRoot' },
+        { getRootFolder: () => ({ getFoldersByName: () => mkIter([]) }) }
+      )
+    ).toBe(false)
+
+    // 4. autoFileInboxItem returns collision-cap-exhausted without mutating file
+    const busyDest = {
+      getName: () => 'Primary_House',
+      getFilesByName: () => ({ hasNext: () => true }),
+    }
+    const setNameSpy = jest.fn()
+    const moveToSpy = jest.fn()
+    const resExhausted = autoFileInboxItem(
+      {
+        getName: () => 'scan.pdf',
+        getMimeType: () => 'application/pdf',
+        getLastUpdated: () => new Date('2026-10-10T12:00:00Z'),
+        getParents: () => mkIter([{ getName: () => '00_Inbox' }]),
+        setName: setNameSpy,
+        moveTo: moveToSpy,
+      },
+      { canonicalDomain: '01_Household', title: 'Test' },
+      { canonicalDomains: ['01_Household'] },
+      {
+        DriveApp: {
+          getRootFolder: () => ({
+            getFoldersByName: () =>
+              mkIter([
+                {
+                  getFoldersByName: () => mkIter([busyDest]),
+                  createFolder: () => busyDest,
+                },
+              ]),
+            createFolder: () => busyDest,
+          }),
+        },
+      }
+    )
+    expect(resExhausted).toEqual({
+      moved: false,
+      reason: 'collision-cap-exhausted',
+    })
+    expect(setNameSpy).not.toHaveBeenCalled()
+    expect(moveToSpy).not.toHaveBeenCalled()
+
+    // 5. Escape </details> in Drive ingestion entry & insert at final </details>
+    const { insertEntryIntoLogSection } = require('../gitHubSync.gs')
+    const mdEntry = formatDriveIngestionEntry(
+      '2026-10-10',
+      'Title </details>',
+      'http://u',
+      'Text </details> tail',
+      ['tag</details>'],
+      ['Bob </details>'],
+      null
+    )
+    expect(mdEntry).not.toContain('</details>')
+    expect(mdEntry).toContain('&lt;/details&gt;')
+    const docWithInnerTag =
+      '# Log\n## 3. Ingested Activity Logs\n<details open><summary><b>Activity Logs</b></summary>\n\n### 2026-10-09 — Old\n  > Prior </details> text\n\n</details>\n'
+    const inserted = insertEntryIntoLogSection(docWithInnerTag, mdEntry)
+    expect(inserted.indexOf('Title &lt;/details&gt;')).toBeGreaterThan(
+      inserted.indexOf('Prior </details> text')
+    )
+    expect(inserted.trim().endsWith('</details>')).toBe(true)
+
+    // 6. Runner pending tagging resume: file moved to excluded System_Archives before tagging succeeds
+    const { processDriveFilesWithAiIngester } = require('../code.gs')
+    const propStore = {}
+    global.getDriveIngesterConfig = () => ({
+      geminiApiKey: 'test-key',
+      githubToken: '',
+      canonicalDomains: ['05_Tech_Infrastructure'],
+      inboxFolderName: '00_Inbox',
+    })
+    global.LockService = {
+      getScriptLock: () => ({ tryLock: () => true, releaseLock: jest.fn() }),
+    }
+    global.PropertiesService = {
+      getScriptProperties: () => ({
+        getProperty: (k) => propStore[k] || null,
+        setProperty: (k, v) => {
+          propStore[k] = v
+        },
+        deleteProperty: (k) => {
+          delete propStore[k]
+        },
+      }),
+    }
+    global.MimeType = { GOOGLE_DOCS: 'gdoc', PLAIN_TEXT: 'text/plain' }
+    global.Utilities = {
+      sleep: jest.fn(),
+      formatDate: jest.fn(() => '2026-10-15'),
+    }
+    global.UrlFetchApp = {
+      fetch: () =>
+        makeResponse(
+          200,
+          geminiBody(
+            JSON.stringify({
+              canonicalDomain: '05_Tech_Infrastructure',
+              subLabel: 'Tech/Alerts',
+              docDate: '2026-10-15',
+              organization: ['AlertCo'],
+              title: 'Disk Alert',
+              tags: ['alerts'],
+              people: [],
+              summary: 'Alert summary',
+            })
+          )
+        ),
+    }
+
+    const inboxDir = { getId: () => 'inbox-id', getName: () => '00_Inbox' }
+    const sysArchDir = {
+      getId: () => 'sysarch-id',
+      getName: () => 'System_Archives',
+      getFilesByName: () => mkIter([]),
+      getParents: () => mkIter([techDomainDir]),
+    }
+    const techDomainDir = {
+      getId: () => 'tech-id',
+      getName: () => '05_Tech_Infrastructure',
+      getFoldersByName: (n) =>
+        mkIter(n === 'System_Archives' ? [sysArchDir] : []),
+      createFolder: () => sysArchDir,
+      getParents: () => mkIter([]),
+    }
+    const rootDir = {
+      getFoldersByName: (n) =>
+        mkIter(
+          n === '00_Inbox'
+            ? [inboxDir]
+            : n === '05_Tech_Infrastructure'
+              ? [techDomainDir]
+              : []
+        ),
+      createFolder: () => techDomainDir,
+    }
+
+    let currentParent = inboxDir
+    let currentName = 'raw_alert.txt'
+    let failDescOnce = true
+    let savedDesc = ''
+    const driveUpdates = []
+    const movedFile = {
+      getId: () => 'alert-file-1',
+      getName: () => currentName,
+      setName: (n) => {
+        currentName = n
+      },
+      moveTo: (dest) => {
+        currentParent = dest
+      },
+      getParents: () => mkIter([currentParent]),
+      getMimeType: () => 'text/plain',
+      getBlob: () => ({ getDataAsString: () => 'disk alert text' }),
+      getLastUpdated: () => new Date('2026-10-15T12:00:00Z'),
+      getUrl: () => 'https://drive.google.com/file/d/alert-file-1',
+      isTrashed: () => false,
+      getDescription: () => savedDesc,
+      setDescription: jest.fn((d) => {
+        if (failDescOnce) {
+          failDescOnce = false
+          throw new Error('transient description write failure')
+        }
+        savedDesc = d
+      }),
+    }
+
+    global.Drive = {
+      Files: {
+        update: (body, id) => {
+          driveUpdates.push({ body, id })
+        },
+      },
+    }
+    let searchCount = 0
+    global.DriveApp = {
+      getRootFolder: () => rootDir,
+      getFileById: (id) => (id === 'alert-file-1' ? movedFile : null),
+      searchFiles: () => {
+        searchCount++
+        return searchCount === 1 ? mkIter([movedFile]) : mkIter([])
+      },
+    }
+
+    // Run 1: moves file into excluded System_Archives, fails setDescription -> leaves pending
+    processDriveFilesWithAiIngester()
+    expect(currentParent).toBe(sysArchDir)
+    expect(currentName).toBe('2026-10-15 - AlertCo - Disk Alert.txt')
+    expect(propStore.DRIVE_INGESTER_PENDING_TAGGING).toBeDefined()
+
+    // Run 2: resumes pending item by ID before discovery exclusions, preserves originalName
+    processDriveFilesWithAiIngester()
+    expect(savedDesc).toContain('[AI_INDEXED:v2]')
+    expect(driveUpdates[0].body.properties.ai_orig_name).toBe('raw_alert.txt')
+    expect(propStore.DRIVE_INGESTER_PENDING_TAGGING).toBeUndefined()
   })
 })

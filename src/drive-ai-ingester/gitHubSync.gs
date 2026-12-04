@@ -261,10 +261,9 @@ function insertEntryIntoLogSection(fullContent, newEntry) {
   var section3Marker = '## 3. Ingested Activity'
   var section3Index = fullContent.indexOf(section3Marker)
   var detailsMarker = '</details>'
-  var detailsIndex =
-    section3Index !== -1
-      ? fullContent.indexOf(detailsMarker, section3Index)
-      : -1
+  var lastDetailsIndex =
+    section3Index !== -1 ? fullContent.lastIndexOf(detailsMarker) : -1
+  var detailsIndex = lastDetailsIndex >= section3Index ? lastDetailsIndex : -1
 
   if (detailsIndex !== -1) {
     return (

@@ -84,6 +84,43 @@ function trimEdgePunctuation(str) {
 }
 
 /**
+ * Removes lone UTF-16 surrogates while preserving valid surrogate pairs (such as emoji).
+ *
+ * @param {*} str - Input value
+ * @returns {string} Valid UTF-16 string
+ */
+function stripLoneSurrogates(str) {
+  const s = String(str)
+  let out = ''
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += s[i] + s[i + 1]
+        i++
+      }
+    } else if (code < 0xdc00 || code > 0xdfff) {
+      out += s[i]
+    }
+  }
+  return out
+}
+
+function utf8ByteLength(str) {
+  const clean = stripLoneSurrogates(str)
+  let bytes = 0
+  for (const ch of clean) {
+    const cp = ch.codePointAt(0)
+    if (cp <= 0x7f) bytes += 1
+    else if (cp <= 0x7ff) bytes += 2
+    else if (cp <= 0xffff) bytes += 3
+    else bytes += 4
+  }
+  return bytes
+}
+
+/**
  * Strips OneDrive/Windows/HBS3-reserved characters and collapses whitespace into
  * clean, portable filename segments.
  *
@@ -93,14 +130,15 @@ function trimEdgePunctuation(str) {
  */
 function sanitizeDriveSegment(rawText, maxLen) {
   if (!rawText && rawText !== 0) return ''
-  const noCtrl = String(rawText)
+  const noCtrl = stripLoneSurrogates(rawText)
     .replace(/[\u0000-\u001f\u007f]/g, '')
     .replace(/[/\\:*?"<>|$…]/g, ' ')
     .replace(/\s+/g, ' ')
   let cleaned = trimEdgePunctuation(noCtrl)
   const limit = maxLen === undefined ? 90 : maxLen
-  if (limit > 0 && cleaned.length > limit) {
-    const sliced = cleaned.slice(0, limit).trim()
+  const cps = Array.from(cleaned)
+  if (limit > 0 && cps.length > limit) {
+    const sliced = cps.slice(0, limit).join('').trim()
     const lastSpace = sliced.lastIndexOf(' ')
     cleaned = trimEdgePunctuation(
       lastSpace > limit * 0.5 ? sliced.slice(0, lastSpace) : sliced
@@ -110,14 +148,17 @@ function sanitizeDriveSegment(rawText, maxLen) {
 }
 
 function truncateUtf8ByBytes(str, maxBytes) {
-  let s = String(str)
-  const byteLen = (v) =>
-    encodeURIComponent(v).replace(/%[A-F\d]{2}/gi, 'U').length
-  const chars = Array.from(s)
-  while (chars.length > 0 && byteLen(chars.join('')) > maxBytes) {
-    chars.pop()
+  const clean = stripLoneSurrogates(str)
+  let out = ''
+  let total = 0
+  for (const ch of clean) {
+    const cp = ch.codePointAt(0)
+    const chBytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4
+    if (total + chBytes > maxBytes) break
+    out += ch
+    total += chBytes
   }
-  return chars.join('')
+  return out
 }
 
 /**
@@ -142,21 +183,21 @@ function setDriveApiPropertiesSafe(fileId, props, services) {
   ) {
     return false
   }
-  const cleanProps = {}
-  const keys = Object.keys(props).slice(0, 30)
-  for (let i = 0; i < keys.length; i++) {
-    const k = truncateUtf8ByBytes(String(keys[i]).trim(), 40)
-    if (!k) continue
-    const kBytes = encodeURIComponent(k).replace(/%[A-F\d]{2}/gi, 'U').length
-    const maxValBytes = Math.max(0, 120 - kBytes)
-    const v = truncateUtf8ByBytes(
-      String(props[keys[i]] || '').trim(),
-      maxValBytes
-    )
-    if (v) cleanProps[k] = v
-  }
-  if (Object.keys(cleanProps).length === 0) return false
   try {
+    const cleanProps = {}
+    const keys = Object.keys(props).slice(0, 30)
+    for (let i = 0; i < keys.length; i++) {
+      const k = truncateUtf8ByBytes(String(keys[i]).trim(), 40)
+      if (!k) continue
+      const kBytes = utf8ByteLength(k)
+      const maxValBytes = Math.max(0, 120 - kBytes)
+      const v = truncateUtf8ByBytes(
+        String(props[keys[i]] || '').trim(),
+        maxValBytes
+      )
+      if (v) cleanProps[k] = v
+    }
+    if (Object.keys(cleanProps).length === 0) return false
     driveApi.Files.update({ properties: cleanProps }, fileId)
     return true
   } catch (err) {
@@ -202,7 +243,7 @@ function matchCustomSublabelFolderMap(customMap, normalizedSubLabel) {
  * @param {Object} folder - Target Drive folder
  * @param {string} desiredName - Proposed filename
  * @param {number} [maxVersions=999] - Max collision version to probe
- * @returns {string} Non-colliding filename
+ * @returns {string|null} Non-colliding filename, or null when exhausted
  */
 function nextVersionedDriveFilename(folder, desiredName, maxVersions) {
   if (!folder || typeof folder.getFilesByName !== 'function') {
@@ -227,13 +268,15 @@ function nextVersionedDriveFilename(folder, desiredName, maxVersions) {
       return candidate
     }
   }
-  return desiredName
+  return null
 }
 
 module.exports = {
   getCleanBody,
   getFileHash,
   trimEdgePunctuation,
+  stripLoneSurrogates,
+  utf8ByteLength,
   sanitizeDriveSegment,
   truncateUtf8ByBytes,
   setDriveApiPropertiesSafe,
