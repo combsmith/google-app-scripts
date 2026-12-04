@@ -248,9 +248,10 @@ describe('applyDualLayerTagsToDriveFile', () => {
     const body = { getText: () => 'text', insertParagraph: jest.fn() }
     const DocumentApp = { openById: () => ({ getBody: () => body }) }
     const update = jest.fn()
+    const metaWithOrig = Object.assign({}, meta, { originalName: 'raw.pdf' })
     const file = makeFile({ getMimeType: () => 'gdoc' })
     expect(
-      applyDualLayerTagsToDriveFile(file, meta, {
+      applyDualLayerTagsToDriveFile(file, metaWithOrig, {
         DocumentApp,
         MimeType,
         Utilities,
@@ -271,6 +272,7 @@ describe('applyDualLayerTagsToDriveFile', () => {
           ai_sublabel: 'Household/Property',
           ai_org: 'Org, LLC',
           ai_doc_date: '2026-01-01',
+          ai_orig_name: 'raw.pdf',
         },
       },
       'id'
@@ -368,6 +370,12 @@ describe('getNotePathForDomain', () => {
     ).toBe('02_Finance_Legal/activity/2026-Q4.md')
     expect(
       getNotePathForDomain('02_Finance_Legal', '', 'bad-date', 'quarterly')
+    ).toBe('02_Finance_Legal/index.md')
+    expect(
+      getNotePathForDomain('02_Finance_Legal', '', '2026-13-01', 'quarterly')
+    ).toBe('02_Finance_Legal/index.md')
+    expect(
+      getNotePathForDomain('02_Finance_Legal', '', '2026-00-05', 'quarterly')
     ).toBe('02_Finance_Legal/index.md')
     expect(getNotePathForDomain('nope')).toBeNull()
   })
@@ -528,9 +536,9 @@ describe('config and gitHubSync validation', () => {
       '### 2026-10-01 — Item'
     )
     expect(merged).toContain('### 2026-10-01 — Item\n</details>')
-    expect(insertEntryIntoLogSection('# Plain Doc', '### Entry')).toContain(
-      '# Plain Doc\n### Entry'
-    )
+    expect(
+      insertEntryIntoLogSection('# Plain <details></details>', '### Entry')
+    ).toBe('# Plain <details></details>\n### Entry')
 
     global.PropertiesService = {
       getScriptProperties: () => ({
@@ -1173,5 +1181,22 @@ describe('v2 ingester helpers: sanitization, Drive properties, inline binary, fo
       }
     )
     expect(res3.fileName).toBe('2026-10-11 - Acme - Unique Note.txt')
+  })
+
+  test('shared gas-utils helpers cover edge punctuation, version cap fallback, and empty custom map', () => {
+    const {
+      sanitizeDriveSegment: sharedSanitize,
+      nextVersionedDriveFilename,
+      matchCustomSublabelFolderMap,
+    } = require('../../gas-utils')
+
+    expect(sharedSanitize(0)).toBe('0')
+    expect(sharedSanitize('---...  hello  ...---')).toBe('hello')
+    expect(matchCustomSublabelFolderMap(null, 'a')).toBeNull()
+    expect(matchCustomSublabelFolderMap({}, 'a')).toBeNull()
+    const alwaysBusy = {
+      getFilesByName: () => ({ hasNext: () => true }),
+    }
+    expect(nextVersionedDriveFilename(alwaysBusy, 'dup.pdf', 3)).toBe('dup.pdf')
   })
 })

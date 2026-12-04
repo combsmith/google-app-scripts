@@ -264,7 +264,7 @@ function insertEntryIntoLogSection(fullContent, newEntry) {
   var detailsIndex =
     section3Index !== -1
       ? fullContent.indexOf(detailsMarker, section3Index)
-      : fullContent.indexOf(detailsMarker)
+      : -1
 
   if (detailsIndex !== -1) {
     return (

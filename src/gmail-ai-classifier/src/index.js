@@ -4,7 +4,13 @@
  * with Jest without a live Google Apps Script environment.
  */
 
-const { getFileHash: gasGetFileHash } = require('../../gas-utils')
+const {
+  getFileHash: gasGetFileHash,
+  sanitizeDriveSegment,
+  setDriveApiPropertiesSafe: gasSetDriveApiPropertiesSafe,
+  matchCustomSublabelFolderMap,
+  nextVersionedDriveFilename,
+} = require('../../gas-utils')
 const { getAiClassifierConfig, getClassifierConfig } = require('../config.gs')
 
 /**
@@ -3747,27 +3753,12 @@ function isCanonicalClassification(classification, config) {
 function resolveTaxonomySubfolderName(canonicalDomain, subLabel, options) {
   if (subLabel && typeof subLabel === 'string') {
     const normalized = subLabel.trim().toLowerCase()
-    const customMap =
-      options &&
-      options.customSublabelFolderMap &&
-      typeof options.customSublabelFolderMap === 'object'
-        ? options.customSublabelFolderMap
-        : null
-    if (customMap) {
-      const customKeys = Object.keys(customMap)
-      const exactKey = customKeys.find(
-        (k) => String(k).trim().toLowerCase() === normalized
-      )
-      if (exactKey && customMap[exactKey]) {
-        return String(customMap[exactKey]).trim()
-      }
-      const prefixKey = customKeys.find((k) => {
-        const lk = String(k).trim().toLowerCase()
-        return lk.endsWith('/*') && normalized.startsWith(lk.slice(0, -1))
-      })
-      if (prefixKey && customMap[prefixKey]) {
-        return String(customMap[prefixKey]).trim()
-      }
+    const customMatch = matchCustomSublabelFolderMap(
+      options && options.customSublabelFolderMap,
+      normalized
+    )
+    if (customMatch) {
+      return customMatch
     }
 
     if (SUBLABEL_TO_FOLDER_MAP[normalized]) {
@@ -3827,35 +3818,6 @@ function resolveTaxonomySubfolderName(canonicalDomain, subLabel, options) {
 }
 
 /**
- * Strips OneDrive/Windows/HBS3-reserved characters (`/\:*?"<>|$…` and control chars),
- * collapses whitespace, and removes trailing dots/spaces so filenames sync cleanly across
- * Google Drive, QNAP HBS3, and OneDrive without `convert_reserved_character`.
- *
- * @param {string} rawText - Unsanitized filename stem or segment
- * @param {number} [maxLen=90] - Optional max character length (<= 0 disables truncation)
- * @returns {string} Sanitized OneDrive-safe segment
- */
-function sanitizeDriveSegment(rawText, maxLen) {
-  if (rawText === null || rawText === undefined) return ''
-  let cleaned = String(rawText)
-    .replace(/[\u0000-\u001f\u007f]/g, '')
-    .replace(/[/\\:*?"<>|$…]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .replace(/^[.\s-]+|[.\s-]+$/g, '')
-
-  const limit = maxLen === undefined ? 90 : maxLen
-  if (limit > 0 && cleaned.length > limit) {
-    const sliced = cleaned.slice(0, limit).trim()
-    const lastSpace = sliced.lastIndexOf(' ')
-    cleaned = (lastSpace > limit * 0.5 ? sliced.slice(0, lastSpace) : sliced)
-      .trim()
-      .replace(/[.\s-]+$/g, '')
-  }
-  return cleaned
-}
-
-/**
  * Extracts a concise organization or sender name from an RFC-5322 `From` header.
  *
  * @param {string} fromHeader - Email From header (e.g. `"Acme Insurance <noreply@acme.com>"`)
@@ -3865,11 +3827,14 @@ function extractSenderOrg_(fromHeader) {
   const raw = String(fromHeader || '').trim()
   if (!raw) return 'Email'
 
-  const angleMatch = raw.match(/^(.*?)<([^>]+)>$/)
-  const displayPart = angleMatch
-    ? angleMatch[1].replace(/["']/g, '').trim()
+  const ltIdx = raw.indexOf('<')
+  const hasAngle = ltIdx !== -1 && raw.endsWith('>')
+  const displayPart = hasAngle
+    ? raw.slice(0, ltIdx).replace(/["']/g, '').trim()
     : ''
-  const emailPart = (angleMatch ? angleMatch[2] : raw).trim().toLowerCase()
+  const emailPart = (hasAngle ? raw.slice(ltIdx + 1, -1) : raw)
+    .trim()
+    .toLowerCase()
 
   const genericNames = new Set([
     'no-reply',
@@ -4036,16 +4001,6 @@ function computeMessageAttachmentName_(
   )
 }
 
-function truncateUtf8ByBytes_(str, maxBytes) {
-  let s = String(str || '')
-  const byteLen = (v) =>
-    encodeURIComponent(v).replace(/%[A-F\d]{2}/gi, 'U').length
-  while (s.length > 0 && byteLen(s) > maxBytes) {
-    s = s.slice(0, -1)
-  }
-  return s
-}
-
 /**
  * Formats an `AI_INDEXED:v2` native Drive description block while preserving
  * `[AI_INDEXED]`, `Domain:`, `Sub-label:`, and `Thread-ID:` lines for v1 readers.
@@ -4069,54 +4024,8 @@ function formatAiDescriptionBlock_(meta) {
   return lines.join('\n')
 }
 
-/**
- * Best-effort persistence of structured Drive `properties` via Advanced Drive Service (`Drive.Files.update`).
- * Enforces Drive's 120-byte UTF-8 per-pair limit and never blocks attachment persistence on error.
- *
- * @param {string} fileId - Drive file ID
- * @param {Object} props - Key/value property map
- * @param {Object} [services] - Optional `{ Drive }` service injection
- * @returns {boolean} True when `Drive.Files.update` succeeded
- */
 function setDriveApiPropertiesSafe_(fileId, props, services) {
-  const driveApi =
-    (services && services.Drive) ||
-    (typeof Drive !== 'undefined' ? Drive : null)
-  if (
-    !fileId ||
-    !props ||
-    !driveApi ||
-    !driveApi.Files ||
-    typeof driveApi.Files.update !== 'function'
-  ) {
-    return false
-  }
-  const cleanProps = {}
-  const keys = Object.keys(props).slice(0, 30)
-  for (let i = 0; i < keys.length; i++) {
-    const k = truncateUtf8ByBytes_(String(keys[i]).trim(), 40)
-    if (!k) continue
-    const kBytes = encodeURIComponent(k).replace(/%[A-F\d]{2}/gi, 'U').length
-    const maxValBytes = Math.max(0, 120 - kBytes)
-    const v = truncateUtf8ByBytes_(
-      String(props[keys[i]] || '').trim(),
-      maxValBytes
-    )
-    if (v) cleanProps[k] = v
-  }
-  if (Object.keys(cleanProps).length === 0) return false
-  try {
-    driveApi.Files.update({ properties: cleanProps }, fileId)
-    return true
-  } catch (err) {
-    console.warn(
-      '[setDriveApiPropertiesSafe_] Could not set Drive properties on ' +
-        fileId +
-        ': ' +
-        err.message
-    )
-    return false
-  }
+  return gasSetDriveApiPropertiesSafe(fileId, props, services)
 }
 
 /**
@@ -4856,35 +4765,9 @@ function isDuplicateAttachment(existingFiles, newFileBlob, helperFns) {
  * @returns {string} Safe filename
  */
 function resolveAttachmentName(folder, fileName, newFileBlob, _options) {
-  const existingFiles =
-    folder && typeof folder.getFilesByName === 'function'
-      ? folder.getFilesByName(fileName)
-      : null
-  if (
-    !existingFiles ||
-    typeof existingFiles.hasNext !== 'function' ||
-    !existingFiles.hasNext()
-  ) {
+  const finalName = nextVersionedDriveFilename(folder, fileName)
+  if (finalName === fileName) {
     return fileName
-  }
-
-  const dotIdx = fileName.lastIndexOf('.')
-  const stem = dotIdx > 0 ? fileName.slice(0, dotIdx) : fileName
-  const ext = dotIdx > 0 ? fileName.slice(dotIdx) : ''
-
-  let version = 2
-  let finalName = stem + ' (v' + version + ')' + ext
-  while (true) {
-    const existingVersion = folder.getFilesByName(finalName)
-    if (
-      !existingVersion ||
-      typeof existingVersion.hasNext !== 'function' ||
-      !existingVersion.hasNext()
-    ) {
-      break
-    }
-    version++
-    finalName = stem + ' (v' + version + ')' + ext
   }
 
   if (newFileBlob && typeof newFileBlob.setName === 'function') {

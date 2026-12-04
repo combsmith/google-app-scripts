@@ -142,19 +142,40 @@ function processDriveFilesWithAiIngester() {
         )
 
         if (metadata) {
-          // 4. Auto-file if inside 00_Inbox (files in 01..07 remain in place)
-          var filingResult = autoFileInboxItem(file, metadata, config, services)
-          var effectiveDomain =
-            (filingResult && filingResult.domain) ||
-            metadata.canonicalDomain ||
-            '01_Household'
-          var effectiveTitle =
-            (filingResult && filingResult.fileName) ||
-            metadata.title ||
-            file.getName()
+          var originalNameBeforeMove = file.getName()
+          var allowedDomains = Array.isArray(config.canonicalDomains)
+            ? config.canonicalDomains
+            : []
+          var rawDomain = metadata.canonicalDomain || ''
+          var targetDomain =
+            allowedDomains.indexOf(rawDomain) !== -1
+              ? rawDomain
+              : allowedDomains[0] || '01_Household'
 
-          // 5. Sync Executive Summary & Drive Link to GitHub self-private FIRST.
-          // If GitHub sync fails, leave file unindexed for subsequent retries.
+          var isInboxFile =
+            typeof file.getParents === 'function' &&
+            file.getParents().hasNext() &&
+            file.getParents().next().getName() ===
+              (config.inboxFolderName || '00_Inbox')
+          var predictedSubfolder = isInboxFile
+            ? resolveIngesterSubfolderName(
+                targetDomain,
+                metadata.subLabel,
+                config
+              )
+            : ''
+          var predictedTitle = isInboxFile
+            ? formatInboxCanonicalFilename(
+                originalNameBeforeMove,
+                mime,
+                metadata,
+                file.getLastUpdated(),
+                services
+              )
+            : metadata.title || originalNameBeforeMove
+
+          // 4. Sync Executive Summary & Drive Link to GitHub self-private FIRST.
+          // If GitHub sync fails, leave file untouched in 00_Inbox for subsequent retries.
           var githubSuccess = true
           if (config.githubToken) {
             var docDateStr =
@@ -167,15 +188,15 @@ function processDriveFilesWithAiIngester() {
                     'yyyy-MM-dd'
                   )
             var notePath = getNotePathForDomain(
-              effectiveDomain,
-              metadata.subLabel,
+              targetDomain,
+              predictedSubfolder || metadata.subLabel,
               docDateStr,
               config.noteLogSharding || 'quarterly'
             )
             if (notePath) {
               var entryMd = formatDriveIngestionEntry(
                 docDateStr,
-                effectiveTitle,
+                predictedTitle,
                 file.getUrl(),
                 metadata.summary,
                 metadata.tags,
@@ -185,14 +206,14 @@ function processDriveFilesWithAiIngester() {
               githubSuccess = appendMarkdownEntryToGitHubRepo(
                 notePath,
                 entryMd,
-                'feat(drive-ingest): ' + file.getName()
+                'feat(drive-ingest): ' + originalNameBeforeMove
               )
             } else {
               console.warn(
                 '[processDriveFilesWithAiIngester] No GitHub note path for canonicalDomain "' +
-                  effectiveDomain +
+                  targetDomain +
                   '" (file: ' +
-                  file.getName() +
+                  originalNameBeforeMove +
                   '); skipping indexing so it can be retried.'
               )
               githubSuccess = false
@@ -201,11 +222,21 @@ function processDriveFilesWithAiIngester() {
 
           if (!githubSuccess) {
             console.warn(
-              '[processDriveFilesWithAiIngester] GitHub sync failed; skipping tagging and leaving file for retry: ' +
-                file.getName()
+              '[processDriveFilesWithAiIngester] GitHub sync failed; skipping auto-filing and tagging for retry: ' +
+                originalNameBeforeMove
             )
             Utilities.sleep(2000)
             continue
+          }
+
+          // 5. Auto-file if inside 00_Inbox (files in 01..07 remain in place)
+          var filingResult = autoFileInboxItem(file, metadata, config, services)
+          if (
+            filingResult &&
+            filingResult.moved &&
+            filingResult.fileName !== originalNameBeforeMove
+          ) {
+            metadata.originalName = originalNameBeforeMove
           }
 
           // 6. Apply Native AI_INDEXED:v2 Metadata Tags (no Google Doc YAML injection).
@@ -308,6 +339,168 @@ function stopAllDriveTriggers() {
   )
 }
 
+function trimEdgePunctuation(str) {
+  const s = String(str)
+  let start = 0
+  let end = s.length
+  const isEdge = (ch) =>
+    ch === ' ' ||
+    ch === '.' ||
+    ch === '-' ||
+    ch === '\t' ||
+    ch === '\n' ||
+    ch === '\r'
+  while (start < end && isEdge(s[start])) start++
+  while (end > start && isEdge(s[end - 1])) end--
+  return s.slice(start, end)
+}
+
+/**
+ * Strips OneDrive/Windows/HBS3-reserved characters and collapses whitespace into
+ * clean, portable filename segments.
+ *
+ * @param {*} rawText - Unsanitized filename stem or segment
+ * @param {number} [maxLen=90] - Max character length (<= 0 disables truncation)
+ * @returns {string} Sanitized OneDrive-safe segment
+ */
+function sanitizeDriveSegment(rawText, maxLen) {
+  if (!rawText && rawText !== 0) return ''
+  const noCtrl = String(rawText)
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .replace(/[/\\:*?"<>|$…]/g, ' ')
+    .replace(/\s+/g, ' ')
+  let cleaned = trimEdgePunctuation(noCtrl)
+  const limit = maxLen === undefined ? 90 : maxLen
+  if (limit > 0 && cleaned.length > limit) {
+    const sliced = cleaned.slice(0, limit).trim()
+    const lastSpace = sliced.lastIndexOf(' ')
+    cleaned = trimEdgePunctuation(
+      lastSpace > limit * 0.5 ? sliced.slice(0, lastSpace) : sliced
+    )
+  }
+  return cleaned
+}
+
+function truncateUtf8ByBytes(str, maxBytes) {
+  let s = String(str)
+  const byteLen = (v) =>
+    encodeURIComponent(v).replace(/%[A-F\d]{2}/gi, 'U').length
+  while (s.length > 0 && byteLen(s) > maxBytes) {
+    s = s.slice(0, -1)
+  }
+  return s
+}
+
+/**
+ * Persists custom key/value properties via Drive API v3 (`Drive.Files.update`),
+ * enforcing Drive's 120-byte UTF-8 per-pair limit and swallowing errors safely.
+ *
+ * @param {string} fileId - Drive file ID
+ * @param {Object} props - Key/value map
+ * @param {Object} [services] - Optional `{ Drive }` service injection
+ * @returns {boolean} True when `Drive.Files.update` succeeded
+ */
+function setDriveApiPropertiesSafe(fileId, props, services) {
+  const driveApi =
+    (services && services.Drive) ||
+    (typeof Drive !== 'undefined' ? Drive : null)
+  if (
+    !fileId ||
+    !props ||
+    !driveApi ||
+    !driveApi.Files ||
+    typeof driveApi.Files.update !== 'function'
+  ) {
+    return false
+  }
+  const cleanProps = {}
+  const keys = Object.keys(props).slice(0, 30)
+  for (let i = 0; i < keys.length; i++) {
+    const k = truncateUtf8ByBytes(String(keys[i]).trim(), 40)
+    if (!k) continue
+    const kBytes = encodeURIComponent(k).replace(/%[A-F\d]{2}/gi, 'U').length
+    const maxValBytes = Math.max(0, 120 - kBytes)
+    const v = truncateUtf8ByBytes(
+      String(props[keys[i]] || '').trim(),
+      maxValBytes
+    )
+    if (v) cleanProps[k] = v
+  }
+  if (Object.keys(cleanProps).length === 0) return false
+  try {
+    driveApi.Files.update({ properties: cleanProps }, fileId)
+    return true
+  } catch (err) {
+    console.warn(
+      '[setDriveApiPropertiesSafe] Could not set Drive properties on ' +
+        fileId +
+        ': ' +
+        err.message
+    )
+    return false
+  }
+}
+
+/**
+ * Resolves exact or `prefix/*` matches in a user-provided custom sub-label map.
+ *
+ * @param {Object|null} customMap - Map from sub-label / pattern to subfolder
+ * @param {string} normalizedSubLabel - Lowercased, trimmed sub-label
+ * @returns {string|null} Matched subfolder name or null
+ */
+function matchCustomSublabelFolderMap(customMap, normalizedSubLabel) {
+  if (!customMap || typeof customMap !== 'object') return null
+  const keys = Object.keys(customMap)
+  const exactKey = keys.find(
+    (k) => String(k).trim().toLowerCase() === normalizedSubLabel
+  )
+  if (exactKey && customMap[exactKey]) {
+    return String(customMap[exactKey]).trim()
+  }
+  const prefixKey = keys.find((k) => {
+    const lk = String(k).trim().toLowerCase()
+    return lk.endsWith('/*') && normalizedSubLabel.startsWith(lk.slice(0, -1))
+  })
+  if (prefixKey && customMap[prefixKey]) {
+    return String(customMap[prefixKey]).trim()
+  }
+  return null
+}
+
+/**
+ * Picks an unused `(v2)` .. `(vN)` collision filename inside `folder`.
+ *
+ * @param {Object} folder - Target Drive folder
+ * @param {string} desiredName - Proposed filename
+ * @param {number} [maxVersions=999] - Max collision version to probe
+ * @returns {string} Non-colliding filename
+ */
+function nextVersionedDriveFilename(folder, desiredName, maxVersions) {
+  if (!folder || typeof folder.getFilesByName !== 'function') {
+    return desiredName
+  }
+  const existing = folder.getFilesByName(desiredName)
+  if (
+    !existing ||
+    typeof existing.hasNext !== 'function' ||
+    !existing.hasNext()
+  ) {
+    return desiredName
+  }
+  const dotIdx = desiredName.lastIndexOf('.')
+  const stem = dotIdx > 0 ? desiredName.slice(0, dotIdx) : desiredName
+  const ext = dotIdx > 0 ? desiredName.slice(dotIdx) : ''
+  const limit = maxVersions > 1 ? maxVersions : 999
+  for (let version = 2; version <= limit; version++) {
+    const candidate = stem + ' (v' + version + ')' + ext
+    const iter = folder.getFilesByName(candidate)
+    if (!iter || typeof iter.hasNext !== 'function' || !iter.hasNext()) {
+      return candidate
+    }
+  }
+  return desiredName
+}
+
 const INGESTER_SUBLABEL_FOLDER_MAP = {
   'household/general': 'Primary_House',
   'household/property': 'Primary_House',
@@ -365,96 +558,12 @@ const DEFAULT_EXCLUDED_FOLDERS = [
   'Historical_Archives',
 ]
 
-/**
- * Strips OneDrive/Windows/HBS3-reserved characters (`/ \ : * ? " < > | $ …` and control chars),
- * collapses whitespace, and trims leading/trailing dots, hyphens, and spaces.
- *
- * @param {string} rawText - Input filename or segment
- * @param {number} [maxLen=90] - Max length (<= 0 disables truncation)
- * @returns {string} Sanitized OneDrive-safe segment
- */
-function sanitizeDriveSegment(rawText, maxLen) {
-  if (rawText === null || rawText === undefined) return ''
-  let cleaned = String(rawText)
-    .replace(/[\u0000-\u001f\u007f]/g, '')
-    .replace(/[/\\:*?"<>|$…]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .replace(/^[.\s-]+|[.\s-]+$/g, '')
-
-  const limit = maxLen === undefined ? 90 : maxLen
-  if (limit > 0 && cleaned.length > limit) {
-    const sliced = cleaned.slice(0, limit).trim()
-    const lastSpace = sliced.lastIndexOf(' ')
-    cleaned = (lastSpace > limit * 0.5 ? sliced.slice(0, lastSpace) : sliced)
-      .trim()
-      .replace(/[.\s-]+$/g, '')
-  }
-  return cleaned
-}
-
-function truncateUtf8ByBytes_(str, maxBytes) {
-  let s = String(str || '')
-  const byteLen = (v) =>
-    encodeURIComponent(v).replace(/%[A-F\d]{2}/gi, 'U').length
-  while (s.length > 0 && byteLen(s) > maxBytes) {
-    s = s.slice(0, -1)
-  }
-  return s
-}
-
-/**
- * Persists custom key/value properties via Drive API v3 (`Drive.Files.update`),
- * respecting Drive's 120-byte UTF-8 per-pair limit and swallowing API errors safely.
- *
- * @param {string} fileId - Drive file ID
- * @param {Object} props - Key/value map
- * @param {Object} [services] - Optional `{ Drive }`
- * @returns {boolean} True if persisted
- */
 function setDriveApiPropertiesSafe_(fileId, props, services) {
-  const driveApi =
-    (services && services.Drive) ||
-    (typeof Drive !== 'undefined' ? Drive : null)
-  if (
-    !fileId ||
-    !props ||
-    !driveApi ||
-    !driveApi.Files ||
-    typeof driveApi.Files.update !== 'function'
-  ) {
-    return false
-  }
-  const cleanProps = {}
-  const keys = Object.keys(props).slice(0, 30)
-  for (let i = 0; i < keys.length; i++) {
-    const k = truncateUtf8ByBytes_(String(keys[i]).trim(), 40)
-    if (!k) continue
-    const kBytes = encodeURIComponent(k).replace(/%[A-F\d]{2}/gi, 'U').length
-    const maxValBytes = Math.max(0, 120 - kBytes)
-    const v = truncateUtf8ByBytes_(
-      String(props[keys[i]] || '').trim(),
-      maxValBytes
-    )
-    if (v) cleanProps[k] = v
-  }
-  if (Object.keys(cleanProps).length === 0) return false
-  try {
-    driveApi.Files.update({ properties: cleanProps }, fileId)
-    return true
-  } catch (err) {
-    console.warn(
-      '[setDriveApiPropertiesSafe_] Could not set Drive properties on ' +
-        fileId +
-        ': ' +
-        err.message
-    )
-    return false
-  }
+  return setDriveApiPropertiesSafe(fileId, props, services)
 }
 
 /**
- * Resolves up to 6 ancestor folder names from root down to the immediate parent.
+ * Resolves up to 16 ancestor folder names from root down to the immediate parent.
  *
  * @param {object} file - Drive file object
  * @returns {string[]} Folder path segments from root to immediate parent
@@ -462,7 +571,7 @@ function setDriveApiPropertiesSafe_(fileId, props, services) {
 function getFolderPathForFile(file) {
   const parts = []
   let cursor = file
-  for (let depth = 0; depth < 6; depth++) {
+  for (let depth = 0; depth < 16; depth++) {
     if (!cursor || typeof cursor.getParents !== 'function') break
     const parents = cursor.getParents()
     if (!parents || !parents.hasNext || !parents.hasNext()) break
@@ -737,17 +846,17 @@ function applyDualLayerTagsToDriveFile(file, metadata, services) {
   }
 
   const fileId = typeof file.getId === 'function' ? file.getId() : ''
-  setDriveApiPropertiesSafe_(
-    fileId,
-    {
-      ai_indexed: 'v2',
-      ai_domain: domainStr,
-      ai_sublabel: sublabelStr,
-      ai_org: orgStr,
-      ai_doc_date: docDateStr,
-    },
-    services
-  )
+  const apiProps = {
+    ai_indexed: 'v2',
+    ai_domain: domainStr,
+    ai_sublabel: sublabelStr,
+    ai_org: orgStr,
+    ai_doc_date: docDateStr,
+  }
+  if (metadata?.originalName) {
+    apiProps.ai_orig_name = String(metadata.originalName)
+  }
+  setDriveApiPropertiesSafe_(fileId, apiProps, services)
 
   return true
 }
@@ -765,22 +874,12 @@ function applyDualLayerTagsToDriveFile(file, metadata, services) {
 function resolveIngesterSubfolderName(canonicalDomain, subLabel, config) {
   if (subLabel && typeof subLabel === 'string') {
     const normalized = subLabel.trim().toLowerCase()
-    const customMap = config?.customSublabelFolderMap
-    if (customMap && typeof customMap === 'object') {
-      const customKeys = Object.keys(customMap)
-      const exactKey = customKeys.find(
-        (k) => String(k).trim().toLowerCase() === normalized
-      )
-      if (exactKey && customMap[exactKey]) {
-        return String(customMap[exactKey]).trim()
-      }
-      const prefixKey = customKeys.find((k) => {
-        const lk = String(k).trim().toLowerCase()
-        return lk.endsWith('/*') && normalized.startsWith(lk.slice(0, -1))
-      })
-      if (prefixKey && customMap[prefixKey]) {
-        return String(customMap[prefixKey]).trim()
-      }
+    const customMatch = matchCustomSublabelFolderMap(
+      config?.customSublabelFolderMap,
+      normalized
+    )
+    if (customMatch) {
+      return customMatch
     }
     if (INGESTER_SUBLABEL_FOLDER_MAP[normalized]) {
       return INGESTER_SUBLABEL_FOLDER_MAP[normalized]
@@ -880,25 +979,7 @@ function getOrCreateFolder_(parent, name) {
 }
 
 function resolveCollisionName_(destFolder, desiredName) {
-  if (!destFolder || typeof destFolder.getFilesByName !== 'function') {
-    return desiredName
-  }
-  const check = destFolder.getFilesByName(desiredName)
-  if (!check || typeof check.hasNext !== 'function' || !check.hasNext()) {
-    return desiredName
-  }
-  const dotIdx = desiredName.lastIndexOf('.')
-  const stem = dotIdx > 0 ? desiredName.slice(0, dotIdx) : desiredName
-  const ext = dotIdx > 0 ? desiredName.slice(dotIdx) : ''
-  let v = 2
-  while (true) {
-    const candidate = stem + ' (v' + v + ')' + ext
-    const iter = destFolder.getFilesByName(candidate)
-    if (!iter || typeof iter.hasNext !== 'function' || !iter.hasNext()) {
-      return candidate
-    }
-    v++
-  }
+  return nextVersionedDriveFilename(destFolder, desiredName)
 }
 
 /**
@@ -1047,8 +1128,11 @@ function getNotePathForDomain(domain, _subLabel, dateStr, shardingMode) {
       .trim()
       .match(/^(\d{4})-(\d{2})/)
     if (m) {
-      const q = Math.floor((Number.parseInt(m[2], 10) - 1) / 3) + 1
-      return domain + '/activity/' + m[1] + '-Q' + q + '.md'
+      const monthNum = Number.parseInt(m[2], 10)
+      if (monthNum >= 1 && monthNum <= 12) {
+        const q = Math.floor((monthNum - 1) / 3) + 1
+        return domain + '/activity/' + m[1] + '-Q' + q + '.md'
+      }
     }
   }
   return basePath
@@ -1103,6 +1187,7 @@ function formatDriveIngestionEntry(
   }
   return entry
 }
+
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     processDriveFilesWithAiIngester: processDriveFilesWithAiIngester,
