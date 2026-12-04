@@ -3,7 +3,7 @@
 
 > **Org-wide standards:** This project inherits shared development standards from [combsmith/.github/AGENTS.md](https://github.com/combsmith/.github/blob/main/AGENTS.md).
 
-# Google Apps Script — Claude Code Project Context
+# OrganizerBot — Claude Code Project Context
 
 This file provides Claude Code-specific instructions. For comprehensive agent guidelines (repo layout, setup, testing, code style, PR reviews), see [AGENTS.md](./AGENTS.md).
 

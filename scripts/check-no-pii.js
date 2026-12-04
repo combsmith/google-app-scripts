@@ -2,7 +2,7 @@
 // pii-scanner-definition
 
 /**
- * Strict No-PII Scanner for petry-projects/google-app-scripts
+ * Strict No-PII Scanner for OrganizerBot (combsmith/google-app-scripts)
  * Ensures that open-source code, docs, and tests remain completely generic
  * and free of personal household identities, addresses, and private businesses.
  *
@@ -399,7 +399,7 @@ function main() {
       '─────────────────────────────────────────────────────────────────'
     )
     console.error(
-      'The petry-projects/google-app-scripts repository is a generic open-source'
+      'The OrganizerBot (combsmith/google-app-scripts) repository is a generic open-source'
     )
     console.error(
       'harness. Personal student names, private businesses, and household addresses'
