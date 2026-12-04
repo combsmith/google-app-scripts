@@ -4,23 +4,87 @@
  */
 
 function getDriveIngesterConfig() {
-  var props = PropertiesService.getScriptProperties()
+  var props =
+    typeof PropertiesService !== 'undefined' &&
+    PropertiesService &&
+    typeof PropertiesService.getScriptProperties === 'function'
+      ? PropertiesService.getScriptProperties()
+      : null
+  var getProp = function (key) {
+    return props && typeof props.getProperty === 'function'
+      ? props.getProperty(key)
+      : null
+  }
   var userEmail = null
   try {
     userEmail =
       Session.getEffectiveUser().getEmail() ||
-      props.getProperty('USER_ACCOUNT_EMAIL') ||
+      getProp('USER_ACCOUNT_EMAIL') ||
       null
   } catch (e) {
-    userEmail = props.getProperty('USER_ACCOUNT_EMAIL') || null
+    userEmail = getProp('USER_ACCOUNT_EMAIL') || null
   }
 
+  var rawModels = getProp('GEMINI_MODELS')
+  var geminiModels = rawModels
+    ? rawModels
+        .split(',')
+        .map(function (m) {
+          return m.trim()
+        })
+        .filter(Boolean)
+    : ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemma-4-31b-it']
+
+  var customSublabelFolderMap = {}
+  var rawSublabelMap = getProp('CUSTOM_SUBLABEL_FOLDER_MAP')
+  if (rawSublabelMap) {
+    try {
+      var parsedMap = JSON.parse(rawSublabelMap)
+      if (
+        parsedMap &&
+        typeof parsedMap === 'object' &&
+        !Array.isArray(parsedMap)
+      ) {
+        customSublabelFolderMap = parsedMap
+      }
+    } catch {
+      console.warn(
+        '[getDriveIngesterConfig] Invalid CUSTOM_SUBLABEL_FOLDER_MAP JSON; ignoring.'
+      )
+    }
+  }
+
+  var rawExcluded = getProp('EXCLUDED_DRIVE_FOLDERS')
+  var excludedFolders = rawExcluded
+    ? rawExcluded
+        .split(',')
+        .map(function (f) {
+          return f.trim()
+        })
+        .filter(Boolean)
+    : [
+        'Device_Backups',
+        'Device-Backups',
+        'NAS_Backups',
+        'System_Archives',
+        'Hardware_Licenses',
+        'Tasker',
+        'Historical_Archives',
+      ]
+
   return {
-    geminiApiKey: props.getProperty('GEMINI_API_KEY') || '',
-    githubToken: props.getProperty('GITHUB_PAT') || '',
-    githubRepoOwner: props.getProperty('GITHUB_REPO_OWNER') || '',
-    githubRepoName: props.getProperty('GITHUB_REPO_NAME') || '',
+    geminiApiKey: getProp('GEMINI_API_KEY') || '',
+    geminiModels: geminiModels,
+    githubToken: getProp('GITHUB_PAT') || '',
+    githubRepoOwner: getProp('GITHUB_REPO_OWNER') || '',
+    githubRepoName: getProp('GITHUB_REPO_NAME') || '',
     userAccountEmail: userEmail,
+    inboxFolderName: getProp('DRIVE_INBOX_FOLDER_NAME') || '00_Inbox',
+    noteLogSharding: getProp('NOTE_LOG_SHARDING') || 'quarterly',
+    driveRootFolderName: getProp('DRIVE_ROOT_FOLDER_NAME') || '',
+    driveRootFolderId: getProp('DRIVE_ROOT_FOLDER_ID') || '',
+    customSublabelFolderMap: customSublabelFolderMap,
+    excludedFolders: excludedFolders,
 
     // 7 Canonical Domain Folders & Label Tree
     canonicalDomains: [

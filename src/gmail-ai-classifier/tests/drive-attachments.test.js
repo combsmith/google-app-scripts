@@ -1,6 +1,12 @@
 const {
   isCanonicalClassification,
   resolveTaxonomySubfolderName,
+  sanitizeDriveSegment,
+  extractSenderOrg_,
+  formatCanonicalAttachmentName,
+  computeMessageAttachmentName_,
+  formatAiDescriptionBlock_,
+  setDriveApiPropertiesSafe_,
   evaluateAttachmentEligibility,
   isEligibleAttachment,
   getMessageAttachments_,
@@ -241,16 +247,59 @@ describe('Drive Attachment Persistence along Taxonomy Path', () => {
       ).toBe('Taxes')
     })
 
-    test('sanitizes unknown sublabels cleanly', () => {
+    test('gates unknown dynamic sublabels by default and allows them only with allowDynamicSubfolders: true', () => {
       expect(
         resolveTaxonomySubfolderName(
           '02_Finance_Legal',
           'Finance/Direct-Deposit'
         )
-      ).toBe('Direct_Deposit')
+      ).toBe('Banking')
       expect(
         resolveTaxonomySubfolderName('01_Household', 'Remodeling Bids')
+      ).toBe('Primary_House')
+
+      expect(
+        resolveTaxonomySubfolderName(
+          '02_Finance_Legal',
+          'Finance/Direct-Deposit',
+          { allowDynamicSubfolders: true }
+        )
+      ).toBe('Direct_Deposit')
+      expect(
+        resolveTaxonomySubfolderName('01_Household', 'Remodeling Bids', {
+          allowDynamicSubfolders: true,
+        })
       ).toBe('Remodeling_Bids')
+    })
+
+    test('applies customSublabelFolderMap exact and wildcard overrides before defaults', () => {
+      const cfg = {
+        customSublabelFolderMap: {
+          'Tech/Alerts': 'System_Archives',
+          'Family/School/*': 'Kids_Students',
+        },
+      }
+      expect(
+        resolveTaxonomySubfolderName(
+          '05_Tech_Infrastructure',
+          'Tech/Alerts',
+          cfg
+        )
+      ).toBe('System_Archives')
+      expect(
+        resolveTaxonomySubfolderName(
+          '04_Family_Health',
+          'Family/School/Jordan',
+          cfg
+        )
+      ).toBe('Kids_Students')
+      expect(
+        resolveTaxonomySubfolderName(
+          '02_Finance_Legal',
+          'Finance/Insurance',
+          cfg
+        )
+      ).toBe('Insurance')
     })
 
     test('falls back to default subfolder per domain when subLabel is omitted', () => {
@@ -577,8 +626,36 @@ describe('Drive Attachment Persistence along Taxonomy Path', () => {
       expect(names).toEqual(["O'Brien_report_123.pdf"])
       expect(folder.getFiles).not.toHaveBeenCalled()
       expect(folder.searchFiles).toHaveBeenCalledWith(
-        "title contains 'o\\'brien_report_'"
+        "title contains 'o\\'brien_report'"
       )
+    })
+
+    test('collectCandidateDriveFiles_ matches (v2) collision files and alternate raw/canonical names', () => {
+      const makeIter = (list) => {
+        let i = 0
+        return { hasNext: () => i < list.length, next: () => list[i++] }
+      }
+      const v2File = { getName: () => '2026-10-01 - Acme - Invoice (v2).pdf' }
+      const rawLegacyFile = { getName: () => 'invoice.pdf' }
+      const folder = {
+        getFilesByName: jest.fn((n) =>
+          n === 'invoice.pdf' ? makeIter([rawLegacyFile]) : makeIter([])
+        ),
+        searchFiles: jest.fn((q) =>
+          q.includes('2026-10-01') ? makeIter([v2File]) : makeIter([])
+        ),
+      }
+      const iter = collectCandidateDriveFiles_(
+        folder,
+        '2026-10-01 - Acme - Invoice.pdf',
+        ['invoice.pdf', '']
+      )
+      const names = []
+      while (iter.hasNext()) names.push(iter.next().getName())
+      expect(names).toEqual([
+        '2026-10-01 - Acme - Invoice (v2).pdf',
+        'invoice.pdf',
+      ])
     })
 
     test('identifies exact duplicate file by size and MD5 hash', () => {
@@ -668,7 +745,7 @@ describe('Drive Attachment Persistence along Taxonomy Path', () => {
       ).toBe(true)
     })
 
-    test('resolveAttachmentName appends timestamp when file of same name exists with different content', () => {
+    test('resolveAttachmentName appends (v2), (v3) when files of same name exist with different content', () => {
       const folder = createMockFolder('Bills')
       const blob1 = createMockAttachment({
         name: 'bill.pdf',
@@ -680,10 +757,17 @@ describe('Drive Attachment Persistence along Taxonomy Path', () => {
         name: 'bill.pdf',
         content: 'B',
       })
-      const resolved = resolveAttachmentName(folder, 'bill.pdf', blob2, {})
-      expect(resolved).not.toBe('bill.pdf')
-      expect(resolved).toMatch(/^bill_[\w-]+\.pdf$/)
-      expect(blob2.getName()).toBe(resolved)
+      const resolved2 = resolveAttachmentName(folder, 'bill.pdf', blob2, {})
+      expect(resolved2).toBe('bill (v2).pdf')
+      expect(blob2.getName()).toBe('bill (v2).pdf')
+      folder.createFile(blob2)
+
+      const blob3 = createMockAttachment({
+        name: 'bill.pdf',
+        content: 'C',
+      })
+      const resolved3 = resolveAttachmentName(folder, 'bill.pdf', blob3, {})
+      expect(resolved3).toBe('bill (v3).pdf')
     })
 
     test('resolveAttachmentName safely returns fileName when folder.getFilesByName returns null or invalid', () => {
@@ -995,7 +1079,7 @@ describe('Drive Attachment Persistence along Taxonomy Path', () => {
       }
       const classification = {
         canonicalDomain: '06_Work_Career',
-        subLabel: 'Work/Career-Jobs',
+        subLabel: 'Career/Jobs',
       }
       const mockUnzippedEntries = [
         createMockAttachment({
@@ -1275,7 +1359,7 @@ describe('Drive Attachment Persistence along Taxonomy Path', () => {
         )
         expect(results).toHaveLength(25)
         expect(results[0].name).toBe('collision_test/report.pdf')
-        expect(results[1].name).toBe('collision_test/report_120000123.pdf')
+        expect(results[1].name).toBe('collision_test/report (v2).pdf')
         expect(warnSpy).toHaveBeenCalledWith(
           expect.stringContaining('truncating extraction')
         )
@@ -1881,6 +1965,329 @@ describe('Drive Attachment Persistence along Taxonomy Path', () => {
       expect(resolveCanonicalDomainFromLabels(null)).toBeNull()
       expect(resolveCanonicalDomainFromLabels(['INBOX', 'UNREAD'])).toBeNull()
       expect(resolveCanonicalDomainFromLabels(['Promotions/Sale'])).toBeNull()
+    })
+  })
+
+  describe('ISO naming, sanitization, AI_INDEXED:v2 metadata, & config overrides', () => {
+    const { getAiClassifierConfig } = require('../config.gs')
+
+    test('sanitizeDriveSegment strips OneDrive/HBS3 reserved characters and truncates cleanly', () => {
+      expect(sanitizeDriveSegment(null)).toBe('')
+      expect(
+        sanitizeDriveSegment('  ..Re: $100 / Invoice: "Q4" <Draft>?..  ')
+      ).toBe('Re 100 Invoice Q4 Draft')
+      const longSeg = sanitizeDriveSegment(
+        'Alpha Beta Gamma Delta Epsilon Zeta Eta Theta Iota Kappa Lambda Mu Nu',
+        32
+      )
+      expect(longSeg.length).toBeLessThanOrEqual(32)
+      expect(longSeg).toBe('Alpha Beta Gamma Delta Epsilon')
+      expect(
+        sanitizeDriveSegment('Supercalifragilisticexpialidocious', 10)
+      ).toBe('Supercalif')
+    })
+
+    test('extractSenderOrg_ parses display names, generic no-reply boxes, and domain fallbacks', () => {
+      expect(extractSenderOrg_('')).toBe('Email')
+      expect(
+        extractSenderOrg_('"Acme Mutual Insurance" <claims@acme.com>')
+      ).toBe('Acme Mutual Insurance')
+      expect(extractSenderOrg_('noreply <noreply@mail.statebank.org>')).toBe(
+        'Statebank'
+      )
+      expect(extractSenderOrg_('localhost')).toBe('localhost')
+      expect(extractSenderOrg_('///')).toBe('Email')
+      expect(extractSenderOrg_('billing@intranet')).toBe('Intranet')
+      expect(extractSenderOrg_('invalid-header-only')).toBe(
+        'invalid-header-only'
+      )
+    })
+
+    test('formatCanonicalAttachmentName builds ISO names, preserves dated names, and appends distinctive stems', () => {
+      const dt = new Date('2026-10-15T14:00:00Z')
+      expect(
+        formatCanonicalAttachmentName(
+          '2026-10-01 - Acme - Prior.pdf',
+          dt,
+          'Acme <a@acme.com>',
+          'New Subj'
+        )
+      ).toBe('2026-10-01 - Acme - Prior.pdf')
+
+      expect(
+        formatCanonicalAttachmentName(
+          'document.pdf',
+          null,
+          'Acme <a@acme.com>',
+          'Policy'
+        )
+      ).toBe('document.pdf')
+
+      expect(
+        formatCanonicalAttachmentName(
+          'document.pdf',
+          '2026-10-15T14:00:00Z',
+          'Acme Corp <info@acmecorp.com>',
+          'Fwd: Annual Policy Packet'
+        )
+      ).toBe('2026-10-15 - Acme Corp - Annual Policy Packet.pdf')
+
+      expect(
+        formatCanonicalAttachmentName(
+          'Form_1099_INT.pdf',
+          dt,
+          'Sample Brokerage <docs@broker.example>',
+          'Tax Forms Ready',
+          {
+            Utilities: { formatDate: () => '2026-10-15' },
+            Session: { getScriptTimeZone: () => 'America/Chicago' },
+          }
+        )
+      ).toBe(
+        '2026-10-15 - Sample Brokerage - Tax Forms Ready - Form_1099_INT.pdf'
+      )
+    })
+
+    test('computeMessageAttachmentName_ formats when msg.getDate is valid and falls back otherwise', () => {
+      expect(computeMessageAttachmentName_('raw.pdf', {}, 'Subj')).toBe(
+        'raw.pdf'
+      )
+      expect(
+        computeMessageAttachmentName_(
+          'raw.pdf',
+          { getDate: () => 'not-a-date' },
+          'Subj'
+        )
+      ).toBe('raw.pdf')
+      expect(
+        computeMessageAttachmentName_(
+          'statement.pdf',
+          {
+            getDate: () => new Date('2026-11-02T12:00:00Z'),
+            getFrom: () => 'City Water <billing@citywater.example>',
+            getSubject: () => 'Monthly Statement',
+          },
+          'Fallback Subject'
+        )
+      ).toBe('2026-11-02 - City Water - Monthly Statement.pdf')
+    })
+
+    test('formatAiDescriptionBlock_ and setDriveApiPropertiesSafe_ handle v2 tags, UTF-8 byte limits, and errors', () => {
+      const desc = formatAiDescriptionBlock_({
+        indexedAt: '2026-11-02T00:00:00Z',
+        domain: '02_Finance_Legal',
+        subLabel: 'Finance/Banking',
+        source: 'Gmail Attachment',
+        org: 'City Bank',
+        docDate: '2026-11-01',
+        threadId: 'th-1',
+        subject: 'Statement',
+        originalName: 'statement.pdf',
+      })
+      expect(desc).toContain('[AI_INDEXED] [AI_INDEXED:v2]')
+      expect(desc).toContain('Org: City Bank')
+      expect(desc).toContain('Original-Filename: statement.pdf')
+
+      expect(setDriveApiPropertiesSafe_('', { ai_domain: 'x' })).toBe(false)
+      expect(
+        setDriveApiPropertiesSafe_(
+          'id1',
+          { '': 'val', empty: '' },
+          { Drive: { Files: { update: jest.fn() } } }
+        )
+      ).toBe(false)
+
+      const mockUpdate = jest.fn()
+      const ok = setDriveApiPropertiesSafe_(
+        'file-1',
+        {
+          ai_indexed: 'v2',
+          long_value_key: 'é'.repeat(80),
+        },
+        { Drive: { Files: { update: mockUpdate } } }
+      )
+      expect(ok).toBe(true)
+      expect(mockUpdate).toHaveBeenCalledTimes(1)
+      const writtenProps = mockUpdate.mock.calls[0][0].properties
+      expect(writtenProps.ai_indexed).toBe('v2')
+      expect(
+        Buffer.byteLength(
+          'long_value_key' + writtenProps.long_value_key,
+          'utf8'
+        )
+      ).toBeLessThanOrEqual(120)
+
+      const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {})
+      try {
+        expect(
+          setDriveApiPropertiesSafe_(
+            'file-err',
+            { ai_indexed: 'v2' },
+            {
+              Drive: {
+                Files: {
+                  update: () => {
+                    throw new Error('quota')
+                  },
+                },
+              },
+            }
+          )
+        ).toBe(false)
+        expect(warnSpy).toHaveBeenCalled()
+      } finally {
+        warnSpy.mockRestore()
+      }
+    })
+
+    test('persistCanonicalAttachmentsToDrive & auditAndBackfillCanonicalAttachments persist ISO filenames & v2 properties when message has Date', () => {
+      const driveApp = createMockDriveApp()
+      const mockUpdate = jest.fn()
+      const blob = createMockAttachment({
+        name: 'invoice.pdf',
+        content: 'Dated PDF invoice payload',
+        size: 1024,
+      })
+      const thread = {
+        getId: () => 'th-iso-1',
+        getFirstMessageSubject: () => 'October Service Invoice',
+        getMessages: () => [
+          {
+            getDate: () => new Date('2026-10-12T10:00:00Z'),
+            getFrom: () => 'Acme Lawn Care <billing@acmelawn.example>',
+            getSubject: () => 'October Service Invoice',
+            getAttachments: () => [blob],
+          },
+        ],
+        getLabels: () => [
+          { getName: () => '01_Household' },
+          { getName: () => 'Household/Maintenance' },
+        ],
+      }
+
+      const saved = persistCanonicalAttachmentsToDrive(
+        thread,
+        {
+          canonicalDomain: '01_Household',
+          subLabel: 'Household/Maintenance',
+        },
+        {},
+        { DriveApp: driveApp, Drive: { Files: { update: mockUpdate } } }
+      )
+      expect(saved).toHaveLength(1)
+      expect(saved[0].name).toBe(
+        '2026-10-12 - Acme Lawn Care - October Service Invoice.pdf'
+      )
+      expect(mockUpdate).toHaveBeenCalledTimes(1)
+
+      const untaggedFolder = ensureDriveTaxonomyFolder(
+        '01_Household',
+        'Maintenance',
+        driveApp
+      )
+      const rawUntagged = createMockAttachment({
+        name: 'legacy_untagged.pdf',
+        content: 'Legacy untagged bytes',
+        size: 512,
+      })
+      const legacyFile = untaggedFolder.createFile(rawUntagged)
+      const legacyThread = {
+        getId: () => 'th-legacy-1',
+        getFirstMessageSubject: () => 'Legacy Untagged',
+        getLabels: () => [
+          { getName: () => '01_Household' },
+          { getName: () => 'Household/Maintenance' },
+        ],
+        getMessages: () => [
+          {
+            getAttachments: () => [rawUntagged],
+          },
+        ],
+      }
+      const report = auditAndBackfillCanonicalAttachments(
+        { dryRun: false, maxThreads: 5 },
+        { processedLabel: 'Processed' },
+        {
+          GmailApp: { search: () => [legacyThread], getUserLabels: () => [] },
+          DriveApp: driveApp,
+          Drive: { Files: { update: mockUpdate } },
+        }
+      )
+      expect(report.taggedCount).toBe(1)
+      expect(legacyFile.getDescription()).toContain('[AI_INDEXED:v2]')
+      expect(mockUpdate).toHaveBeenCalledTimes(2)
+
+      const missingBlob = createMockAttachment({
+        name: 'receipt.pdf',
+        content: 'Missing PDF bytes to backfill with ISO name',
+        size: 700,
+      })
+      const backfillThread = {
+        getId: () => 'th-backfill-iso',
+        getFirstMessageSubject: () => 'Missing Receipt',
+        getLabels: () => [
+          { getName: () => '01_Household' },
+          { getName: () => 'Household/Maintenance' },
+        ],
+        getMessages: () => [
+          {
+            getDate: () => new Date('2026-10-13T10:00:00Z'),
+            getFrom: () => 'Hardware Co <billing@hardware.example>',
+            getSubject: () => 'Missing Receipt',
+            getAttachments: () => [missingBlob],
+          },
+        ],
+      }
+      const backfillReport = auditAndBackfillCanonicalAttachments(
+        { dryRun: false, maxThreads: 5 },
+        { processedLabel: 'Processed' },
+        {
+          GmailApp: { search: () => [backfillThread], getUserLabels: () => [] },
+          DriveApp: driveApp,
+          Drive: { Files: { update: mockUpdate } },
+        }
+      )
+      expect(backfillReport.backfilledCount).toBe(1)
+      expect(backfillReport.items[0].fileName).toBe(
+        '2026-10-13 - Hardware Co - Missing Receipt.pdf'
+      )
+    })
+
+    test('config.gs parses valid CUSTOM_SUBLABEL_FOLDER_MAP JSON and warns on invalid JSON', () => {
+      const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {})
+      const origProps = global.PropertiesService
+      try {
+        global.PropertiesService = {
+          getScriptProperties: () => ({
+            getProperty: (k) => {
+              if (k === 'CUSTOM_SUBLABEL_FOLDER_MAP') {
+                return '{"Tech/Alerts":"System_Archives"}'
+              }
+              if (k === 'ALLOW_DYNAMIC_SUBFOLDERS') return 'true'
+              return null
+            },
+          }),
+        }
+        const cfgValid = getAiClassifierConfig()
+        expect(cfgValid.customSublabelFolderMap).toEqual({
+          'Tech/Alerts': 'System_Archives',
+        })
+        expect(cfgValid.allowDynamicSubfolders).toBe(true)
+
+        global.PropertiesService = {
+          getScriptProperties: () => ({
+            getProperty: (k) =>
+              k === 'CUSTOM_SUBLABEL_FOLDER_MAP' ? '{bad-json' : null,
+          }),
+        }
+        const cfgInvalid = getAiClassifierConfig()
+        expect(cfgInvalid.customSublabelFolderMap).toEqual({})
+        expect(cfgInvalid.allowDynamicSubfolders).toBe(false)
+        expect(warnSpy).toHaveBeenCalled()
+      } finally {
+        global.PropertiesService = origProps
+        warnSpy.mockRestore()
+      }
     })
   })
 })
