@@ -22,13 +22,7 @@ function pendingShardKey_(idx, gen) {
 
 function readActivePendingGen_(props) {
   if (!props || typeof props.getProperty !== 'function') return 'A'
-  try {
-    return props.getProperty(DRIVE_INGESTER_PENDING_GEN_KEY_) === 'B'
-      ? 'B'
-      : 'A'
-  } catch {
-    return 'A'
-  }
+  return props.getProperty(DRIVE_INGESTER_PENDING_GEN_KEY_) === 'B' ? 'B' : 'A'
 }
 
 function clearGenShards_(props, gen, startIdx) {
@@ -74,9 +68,9 @@ function readPendingTaggingMap_(props) {
   const activeGen = readActivePendingGen_(props)
   const combined = {}
   for (let idx = 0; idx < DRIVE_INGESTER_MAX_PENDING_SHARDS_; idx++) {
+    const raw = props.getProperty(pendingShardKey_(idx, activeGen))
+    if (!raw) break
     try {
-      const raw = props.getProperty(pendingShardKey_(idx, activeGen))
-      if (!raw) break
       const parsed = JSON.parse(raw)
       if (parsed && typeof parsed === 'object') {
         Object.assign(combined, parsed)
@@ -134,13 +128,16 @@ function writePendingTaggingMap_(props, map) {
     )
     return false
   }
-  const curGen = readActivePendingGen_(props)
-  const hasExistingQueue = Boolean(
-    typeof props.getProperty === 'function' &&
-    props.getProperty(pendingShardKey_(0, curGen))
-  )
-  const targetGen = hasExistingQueue ? (curGen === 'B' ? 'A' : 'B') : 'A'
+  let curGen = 'A'
+  let hasExistingQueue = false
+  let targetGen = 'A'
   try {
+    curGen = readActivePendingGen_(props)
+    hasExistingQueue = Boolean(
+      typeof props.getProperty === 'function' &&
+      props.getProperty(pendingShardKey_(0, curGen))
+    )
+    targetGen = hasExistingQueue ? (curGen === 'B' ? 'A' : 'B') : 'A'
     if (shards.length === 0) {
       if (typeof props.deleteProperty === 'function') {
         props.deleteProperty(DRIVE_INGESTER_PENDING_GEN_KEY_)
@@ -191,18 +188,34 @@ function recordPendingTagging_(props, fileId, originalName, metadata) {
   if (!props || !fileId || typeof props.setProperty !== 'function') {
     return false
   }
-  const map = readPendingTaggingMap_(props)
-  const existingOrig = map[fileId] && map[fileId].originalName
-  map[fileId] = compactPendingEntry_(existingOrig || originalName, metadata)
-  return writePendingTaggingMap_(props, map)
+  try {
+    const map = readPendingTaggingMap_(props)
+    const existingOrig = map[fileId] && map[fileId].originalName
+    map[fileId] = compactPendingEntry_(existingOrig || originalName, metadata)
+    return writePendingTaggingMap_(props, map)
+  } catch (e) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Could not read pending tagging state before record: ' +
+        e.message
+    )
+    return false
+  }
 }
 
 function clearPendingTagging_(props, fileId) {
-  if (!props || !fileId) return
-  const map = readPendingTaggingMap_(props)
-  if (!Object.prototype.hasOwnProperty.call(map, fileId)) return
-  delete map[fileId]
-  writePendingTaggingMap_(props, map)
+  if (!props || !fileId) return false
+  try {
+    const map = readPendingTaggingMap_(props)
+    if (!Object.prototype.hasOwnProperty.call(map, fileId)) return true
+    delete map[fileId]
+    return writePendingTaggingMap_(props, map)
+  } catch (e) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Could not read pending tagging state before clear: ' +
+        e.message
+    )
+    return false
+  }
 }
 
 function completeFileFilingAndTagging_(
@@ -214,7 +227,16 @@ function completeFileFilingAndTagging_(
   props
 ) {
   const fileId = typeof file.getId === 'function' ? file.getId() : ''
-  const pendingMap = readPendingTaggingMap_(props)
+  let pendingMap = {}
+  try {
+    pendingMap = readPendingTaggingMap_(props)
+  } catch (e) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Could not read pending tagging state: ' +
+        e.message
+    )
+    return false
+  }
   const alreadyPending = Boolean(
     fileId && Object.prototype.hasOwnProperty.call(pendingMap, fileId)
   )
@@ -275,7 +297,16 @@ function completeFileFilingAndTagging_(
 }
 
 function processPendingTagging_(props, config, services, maxFiles) {
-  const pendingMap = readPendingTaggingMap_(props)
+  let pendingMap = {}
+  try {
+    pendingMap = readPendingTaggingMap_(props)
+  } catch (e) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Could not read pending tagging state for retries: ' +
+        e.message
+    )
+    return 0
+  }
   const pendingIds = Object.keys(pendingMap)
   if (pendingIds.length === 0) return 0
   const driveApp = services && services.DriveApp
@@ -305,13 +336,22 @@ function processPendingTagging_(props, config, services, maxFiles) {
         )
         clearPendingTagging_(props, fileId)
       } else {
-        const latestMap = readPendingTaggingMap_(props)
-        latestMap[fileId] = compactPendingEntry_(
-          entry.originalName,
-          entry.metadata,
-          nextFailures
-        )
-        writePendingTaggingMap_(props, latestMap)
+        try {
+          const latestMap = readPendingTaggingMap_(props)
+          latestMap[fileId] = compactPendingEntry_(
+            entry.originalName,
+            entry.metadata,
+            nextFailures
+          )
+          writePendingTaggingMap_(props, latestMap)
+        } catch (updateErr) {
+          console.warn(
+            '[processDriveFilesWithAiIngester] Could not update lookup failure count for "' +
+              fileId +
+              '": ' +
+              updateErr.message
+          )
+        }
         console.warn(
           '[processDriveFilesWithAiIngester] Pending getFileById lookup failed (' +
             nextFailures +

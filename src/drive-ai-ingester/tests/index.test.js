@@ -1712,6 +1712,59 @@ describe('v2 ingester helpers: sanitization, Drive properties, inline binary, fo
     expect(shiftProps.store.DRIVE_INGESTER_PENDING_TAGGING_GEN).toBeUndefined()
     expect(shiftProps.store.DRIVE_INGESTER_PENDING_TAGGING_B).toBeUndefined()
 
+    // Codex PRRT_kwDORFz9wc6_0vW0: transient getProperty throw on shard 1 aborts queue replacement without losing existing entries
+    const readErrProps = makeQuotaProps(9216)
+    const twoShardQueue = {
+      a: Object.assign({}, entryBig('a'), {
+        metadata: {
+          canonicalDomain: '01_Household',
+          title: 'a-' + 'x'.repeat(5000),
+          tags: ['a'],
+        },
+      }),
+      b: Object.assign({}, entryBig('b'), {
+        metadata: {
+          canonicalDomain: '01_Household',
+          title: 'b-' + 'x'.repeat(5000),
+          tags: ['b'],
+        },
+      }),
+    }
+    expect(writePendingTaggingMap_(readErrProps, twoShardQueue)).toBe(true)
+    expect(readErrProps.store.DRIVE_INGESTER_PENDING_TAGGING_1).toBeDefined()
+    const origGetProp = readErrProps.getProperty
+    readErrProps.getProperty = jest.fn((k) => {
+      if (k === 'DRIVE_INGESTER_PENDING_TAGGING_1') {
+        throw new Error('transient shard 1 read error')
+      }
+      return origGetProp(k)
+    })
+    const abortFile = {
+      getId: () => 'file-c',
+      getName: () => 'c.pdf',
+      setName: jest.fn(),
+      moveTo: jest.fn(),
+      getDescription: () => '',
+      setDescription: jest.fn(),
+    }
+    expect(
+      completeFileFilingAndTagging_(
+        abortFile,
+        { canonicalDomain: '01_Household', title: 'C' },
+        'c.pdf',
+        { canonicalDomains: ['01_Household'] },
+        {},
+        readErrProps
+      )
+    ).toBe(false)
+    expect(abortFile.setName).not.toHaveBeenCalled()
+    expect(abortFile.moveTo).not.toHaveBeenCalled()
+    readErrProps.getProperty = origGetProp
+    expect(Object.keys(readPendingTaggingMap_(readErrProps))).toEqual([
+      'a',
+      'b',
+    ])
+
     // 2. Single oversized entry > 8000B returns false and never calls setProperty
     const tinyEntryFail = writePendingTaggingMap_(quotaProps, {
       oversize: { originalName: 'x', metadata: { title: 'x'.repeat(8500) } },
