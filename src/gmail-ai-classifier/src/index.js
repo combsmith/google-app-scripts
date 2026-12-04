@@ -4,8 +4,92 @@
  * with Jest without a live Google Apps Script environment.
  */
 
-const { getFileHash: gasGetFileHash } = require('../../gas-utils')
+const {
+  getFileHash: gasGetFileHash,
+  utf8ByteLength,
+  truncateUtf8ByBytes,
+  sanitizeDriveSegment,
+  setDriveApiPropertiesSafe: gasSetDriveApiPropertiesSafe,
+  matchCustomSublabelFolderMap,
+  nextVersionedDriveFilename,
+  resolveNoteLogShardSuffix,
+  sanitizeHtmlCommentPayload,
+} = require('../../gas-utils')
 const { getAiClassifierConfig, getClassifierConfig } = require('../config.gs')
+// Apps Script shares one global scope across .gs files, so the GitHub sync
+// helpers exist only in gitHubSync.gs; load them explicitly under Node.
+const {
+  RULE6_PATTERNS,
+  assertClean_,
+  assertNoAsciiReplacement_,
+  extractTopicTitleFromPath,
+  insertEntryIntoLogSection,
+  appendMarkdownEntryToGitHubRepo,
+  executeGitHubCommit,
+  recordGitHubSyncStatus_,
+} = require('../gitHubSync.gs')
+
+let scriptLockDepth_ = 0
+
+function resolveLockService_(services) {
+  if (services && services.LockService) return services.LockService
+  if (services && services.lockService) return services.lockService
+  return typeof LockService !== 'undefined' ? LockService : null
+}
+
+function isScriptLockHeld_(lock) {
+  if (scriptLockDepth_ > 0) return true
+  if (lock && typeof lock.hasLock === 'function') {
+    try {
+      return lock.hasLock() === true
+    } catch {
+      // Fall through when hasLock throws
+    }
+  }
+  return false
+}
+
+function withDriveAttachmentLock_(services, fn) {
+  const lockSvc = resolveLockService_(services)
+  const lock =
+    lockSvc && typeof lockSvc.getScriptLock === 'function'
+      ? lockSvc.getScriptLock()
+      : null
+  let acquired = false
+  if (lock && !isScriptLockHeld_(lock) && typeof lock.tryLock === 'function') {
+    try {
+      acquired = Boolean(lock.tryLock(5000))
+    } catch {
+      acquired = false
+    }
+    if (!acquired) {
+      throw new Error(
+        'Unable to acquire script lock for Drive attachment metadata update'
+      )
+    }
+    scriptLockDepth_++
+  }
+  try {
+    return fn()
+  } finally {
+    if (acquired) {
+      scriptLockDepth_ = Math.max(0, scriptLockDepth_ - 1)
+      if (typeof lock.releaseLock === 'function') {
+        try {
+          lock.releaseLock()
+        } catch {
+          // Ignore lock release errors
+        }
+      }
+    }
+  }
+}
+
+function normalizeDrivePropValue_(propKey, rawValue) {
+  const kBytes = utf8ByteLength(propKey)
+  const maxValBytes = Math.max(0, 120 - kBytes)
+  return truncateUtf8ByBytes(String(rawValue || '').trim(), maxValBytes)
+}
 
 /**
  * Computes MD5 hex digest for a GAS blob safely without throwing for invalid blobs.
@@ -1239,7 +1323,14 @@ function matchesSenderDomain_(sender, domains) {
     const target = String(list[i] || '')
       .trim()
       .toLowerCase()
-    if (target && (host === target || host.endsWith('.' + target))) {
+    if (!target) continue
+    // A configured full address (e.g. "admissions@school.edu") matches that
+    // sender exactly; it would otherwise never equal a bare hostname.
+    if (target.indexOf('@') !== -1) {
+      if (extractSenderAddress_(sender) === target) return true
+      continue
+    }
+    if (host === target || host.endsWith('.' + target)) {
       return true
     }
   }
@@ -1280,6 +1371,75 @@ function containsAny_(textLower, terms) {
     if (list[i] && textLower.indexOf(list[i]) !== -1) return true
   }
   return false
+}
+
+function isWordChar_(ch) {
+  return Boolean(ch) && /[a-z0-9]/i.test(ch)
+}
+
+/**
+ * Like containsAny_, but a term only matches on word boundaries, so "unifi"
+ * does not match "unified" and "bill" does not match "billing". A boundary is
+ * only enforced on a term edge that is itself a letter or digit, so terms such
+ * as "[pypi]", "ordered:" or "interview with " keep their literal meaning.
+ *
+ * @param {string} textLower - Lowercased hay-stack string
+ * @param {string[]|string} terms - Lowercase needle terms (array or pipe-delimited)
+ * @returns {boolean} True if any term is found on word boundaries
+ */
+function containsAnyWord_(textLower, terms) {
+  const list = toTermList_(terms)
+  if (!textLower || list.length === 0) return false
+  for (let i = 0; i < list.length; i++) {
+    const term = list[i]
+    if (!term) continue
+    const checkStart = isWordChar_(term.charAt(0))
+    const checkEnd = isWordChar_(term.charAt(term.length - 1))
+    let from = 0
+    let idx = textLower.indexOf(term, from)
+    while (idx !== -1) {
+      const before = idx > 0 ? textLower.charAt(idx - 1) : ''
+      const after = textLower.charAt(idx + term.length)
+      if (
+        (!checkStart || !isWordChar_(before)) &&
+        (!checkEnd || !isWordChar_(after))
+      ) {
+        return true
+      }
+      from = idx + 1
+      idx = textLower.indexOf(term, from)
+    }
+  }
+  return false
+}
+
+// Single words that are reliable exclusions in a subject line but routinely
+// appear in benign receipt and newsletter bodies ("Billing address", "due to",
+// "national security", "SSO login", "Invoice ID"). Body snippets are checked
+// against the remaining exclusion terms only.
+const SUBJECT_ONLY_EXCLUSION_TERMS_ = [
+  'bill',
+  'due',
+  'security',
+  'login',
+  'sign-in',
+  'verify',
+  'verification',
+  'request',
+  'requested',
+  'invoice',
+  'receipt',
+  'billing',
+  'payment',
+  'transaction',
+  'urgent',
+  'appeal',
+]
+
+function snippetExclusionTerms_(excludeTerms) {
+  return toTermList_(excludeTerms).filter(
+    (t) => t && SUBJECT_ONLY_EXCLUSION_TERMS_.indexOf(t) === -1
+  )
 }
 
 /**
@@ -1337,7 +1497,7 @@ function normalizeConfigTermList_(value) {
 }
 
 const SCHOOL_BROADCAST_TERMS_ =
-  'weekly|newsletter|bulletin|school update|campus update|district update|digest|progress is ready|lunch|menu|portraits|news|noteworthy|announcement|athletics|e learning|e-learning|report card update|trunk or treat|spirit week|pto|pta|open house|picture day|fall festival|spring festival|school announcement|tryouts|tryout|try-outs|try-out|auditions|audition|team tryouts|absent|attendance|tardy|tuition|billing statement|assignment posted|new assignment|grade updated|score published|family portal|parent portal'
+  'weekly|newsletter|bulletin|school update|campus update|district update|digest|progress is ready|lunch|menu|portraits|news|noteworthy|announcement|athletics|e learning|e-learning|report card update|trunk or treat|spirit week|pto|pta|open house|picture day|fall festival|spring festival|school announcement|tryouts|tryout|try-outs|try-out|auditions|audition|team tryouts|absent|attendance|tardy|assignment posted|new assignment|grade updated|score published|family portal|parent portal'
 
 const SCHOOL_ACTIONABLE_TERMS_ =
   'urgent|conference|disciplin|suspension|expulsion|action required|action needed|reply required|response required|please respond|please reply|immediate attention'
@@ -1348,14 +1508,26 @@ const SECURITY_WARNING_SUBJECT_TERMS_ =
 const SECURITY_WARNING_SNIPPET_TERMS_ =
   'suspicious activity|suspicious sign-in|suspicious login|unauthorized access|account was compromised|account has been compromised'
 
+const FINANCIAL_SECURITY_SENDER_DOMAINS_ =
+  'chase.com|bankofamerica.com|wellsfargo.com|citi.com|citibank.com|capitalone.com|americanexpress.com|aexp.com|discover.com|usbank.com|truist.com|regions.com|pnc.com|paypal.com|venmo.com|cash.app|zellepay.com|schwab.com|fidelity.com|vanguard.com|empower.com'
+
 const MANUAL_PAYMENT_SNIPPET_TERMS_ =
   'autopay is disabled|autopay is off|autopay is not enabled|auto-pay is off|not enrolled in autopay|please pay|pay by|pay now|payment is due|amount due|balance due|payment due|payment request|money request|sent you an invoice|sent you a money request|to avoid interruption|to avoid a late fee|to avoid late fees|manual payment'
 
 const CAREER_SUBJECT_TERMS_ =
-  'employment agreement|employment contract|offer letter|job offer|employment offer|terms of employment|independent contractor agreement|restrictive covenant|confidentiality agreement|interview confirmation|interview invitation|invitation to interview|interview with |schedule an interview|recruiter screen|phone screen|interview schedule|schedule your interview|interview availability|next round of interview|next round of interviews|round 1 interview|round 2 interview|round 3 interview|final round interview|panel interview|leadership interview|interview follow up|interview follow-up|interview debrief|next steps in the interview|connecting on |opportunities at |introductory phone call|introductory call|time to connect regarding|update on your candidacy|update on your application|your application for|application status:'
+  'employment agreement|employment contract|offer letter|job offer|employment offer|terms of employment|independent contractor agreement|restrictive covenant|confidentiality agreement|interview confirmation|interview invitation|invitation to interview|interview with |schedule an interview|recruiter screen|phone screen|interview schedule|schedule your interview|interview availability|next round of interview|next round of interviews|round 1 interview|round 2 interview|round 3 interview|final round interview|panel interview|leadership interview|interview follow up|interview follow-up|interview debrief|next steps in the interview|update on your candidacy|update on your application|your application for|application status:'
 
 const CAREER_SNIPPET_TERMS_ =
-  'employment agreement|offer of employment|terms of employment|pleased to offer you the position|pleased to offer you|pleased to confirm our offer|congratulations on your offer|employment document|restrictive covenants agreement|interview schedule|schedule your interview|schedule an interview|interview availability|next round of interview|next round of interviews|next steps in the interview|interview with our team|speak with our team|discuss the role|candidacy for the position|your application for the position|invitation to interview|talent acquisition|reaching out regarding your application|reaching out regarding your resume|regarding your resume and application|introductory phone call|introductory call|schedule a next step interview|scheduling a next step interview|discuss opportunities at|discuss the opportunity'
+  'employment agreement|offer of employment|terms of employment|pleased to offer you the position|pleased to offer you|pleased to confirm our offer|congratulations on your offer|employment document|restrictive covenants agreement|interview schedule|schedule your interview|schedule an interview|interview availability|next round of interview|next round of interviews|next steps in the interview|interview with our team|candidacy for the position|your application for the position|invitation to interview|talent acquisition|reaching out regarding your application|reaching out regarding your resume|regarding your resume and application|schedule a next step interview|scheduling a next step interview'
+
+// Generic outreach phrases ("introductory call", "opportunities at ") are
+// also standard cold-sales and volunteer language, so they only count as career
+// mail when the message also carries recruiting context.
+const CAREER_WEAK_TERMS_ =
+  'connecting on |opportunities at |introductory phone call|introductory call|time to connect regarding|discuss opportunities at|discuss the opportunity|speak with our team|discuss the role'
+
+const CAREER_CONTEXT_TERMS_ =
+  'role|position|resume|candidacy|candidate|recruiter|recruiting|recruitment|hiring|interview|job|career|talent acquisition'
 
 const DOCUMENT_SIGNATURE_COMPLETED_TERMS_ =
   'completed: docusign|docusign: completed|has completed signing|all parties have signed|document is completed|signed copy'
@@ -1559,7 +1731,7 @@ const DETERMINISTIC_RULE_SPECS_ = [
   'sender+sub::ups.com|fedex.com|usps.com|usps.gov::::::delivered|out for delivery|tracking|scheduled delivery|package|shipment::::02_Finance_Legal::Finance/Purchases::Updates::archive::0.98::Carrier Tracking::Carrier parcel shipment or package delivery notification.',
   'sender+sub::amazon.com::::::ordered:|shipped:|delivered:|refund issued|auto-reloaded::::02_Finance_Legal::Finance/Purchases::Updates::archive::0.98::Amazon Routine::Routine Amazon e-commerce order, shipping, or refund update.',
   'sender+sub::chase.com|bankofamerica.com|message.att-mail.com|att-mail.com|citi.com|americanexpress.com|rocketmortgage.com|mycirclecard.target.com|$billingSenderDomains::::capitalone|spectrum|citicards::statement|autopay|payment processed|payment confirmation|payment scheduled|payment received|scheduled payment|bill is ready|bill is available|e-statement|estatement::failed|failure|declined|past due|overdue|action required|unpaid|late fee|returned payment|insufficient funds::02_Finance_Legal::Finance/Bills::Updates::archive::0.98::Routine Billing::Routine billing statement, receipt, or AutoPay confirmation.',
-  'sender+sub::bcbsal.org|bcbs.com|uhc.com|aetna.com|cigna.com|humana.com::::bluecrosspayments|unitedhealthcare::explanation of benefits|claim|claims|eob::::02_Finance_Legal::Finance/Insurance::Updates::archive::0.99::Insurance Claim / EOB Notice::Health insurance claim processing notice or explanation of benefits (EOB) notification routed to Finance/Insurance.',
+  'sender+sub::bcbsal.org|bcbs.com|uhc.com|aetna.com|cigna.com|humana.com::::bluecrosspayments|unitedhealthcare::explanation of benefits|claim|claims|eob::denied|denial|appeal|action required|action needed|additional information|information needed|information requested|records request|medical records|past due|overdue|balance due|amount due::02_Finance_Legal::Finance/Insurance::Updates::archive::0.99::Insurance Claim / EOB Notice::Health insurance claim processing notice or explanation of benefits (EOB) notification routed to Finance/Insurance.',
   'sender+sub::bcbsal.org|bcbs.com|uhc.com|aetna.com|cigna.com|humana.com::::bluecrosspayments|unitedhealthcare::payment|payments|premium|statement|bill|processed|receipt::failed|failure|declined|past due|overdue|action required|unpaid|late fee|returned payment|insufficient funds::02_Finance_Legal::Finance/Bills::Updates::archive::0.99::Insurance Payment Receipt::Health insurance premium payment or processing notification routed to Finance/Bills.',
   'sender+sub::geico.com|progressive.com|statefarm.com::::::auto pay|autopay|payment|bill|statement|policy document|id card::claim|adjuster|settlement|complaint|failed|failure|declined|past due|overdue|action required|unpaid|late fee|returned payment|insufficient funds::02_Finance_Legal::Finance/Bills::Updates::archive::0.99::Auto Insurance Routine Billing::Routine auto insurance billing, AutoPay notice, or policy document routed to Finance/Bills.',
   'sender+sub::chase.com|discover.com::::creditwise|creditkarma|experian|equifax|transunion|myfico|capitalone::credit score|score went up|score went down|creditwise|score changed|credit alert|credit monitoring|credit report|fico score|new credit inquiry::::02_Finance_Legal::Finance/Banking::Updates::archive::0.99::Credit Score Alert::Automated credit score update or credit monitoring notification routed to Updates.',
@@ -1568,8 +1740,8 @@ const DETERMINISTIC_RULE_SPECS_ = [
   'sender+sub::paypal.com::::::receipt|payment sent|payment received|payment confirmation|payment processed|transaction|you sent|you paid|you received|authorized|usd::request|requested|invoice|bill|due|overdue|past due|action required|action needed|failed|failure|declined|unpaid|dispute|unauthorized|suspicious|late fee|returned payment|insufficient funds::02_Finance_Legal::Finance/Purchases::Updates::archive::0.98::Payment Receipt::Electronic payment transaction receipt or transfer confirmation.',
   'sender+sub::homedepot.com::::::order|receipt|picked up|ready for pickup::::02_Finance_Legal::Finance/Purchases::Updates::archive::0.98::Retail Order / Receipt::Home Depot store receipt or order pickup confirmation.',
   'sender+sub::target.com|costco.com|bestbuy.com|walmart.com::::::order|receipt|ready for pickup|picked up|shipped|delivered::::02_Finance_Legal::Finance/Purchases::Updates::archive::0.98::Retail Order / Receipt::Retail store order confirmation, receipt, or pickup notice.',
-  'sender+sub::github.com|stripe.com|cloudflare.com|digitalocean.com|anthropic.com|openai.com::::::payment receipt|payment received|billing receipt|subscription receipt|receipt for|your receipt::::02_Finance_Legal::Finance/Purchases::Updates::archive::0.98::Developer Platform Payment Receipt::Developer platform or cloud service subscription payment receipt routed to Finance/Purchases.',
-  "sender+sub::email.claude.com|claude.ai|anthropic.com|openai.com::::::what’s new|whats new|what's new|release notes|introducing|new in claude|changelog|product update::security|verify|verification|password|login|sign-in|invoice|receipt|billing|payment::05_Tech_Infrastructure::Tech/Alerts::Updates::archive::0.98::AI Platform Product Update::AI platform product release notes, changelog, or feature announcement routed to Tech/Alerts.",
+  'sender+sub::github.com|stripe.com|cloudflare.com|digitalocean.com|anthropic.com|openai.com::::::payment receipt|payment received|billing receipt|subscription receipt|receipt for|your receipt::failed|failure|declined|past due|overdue|action required|action needed|unpaid|dispute|unauthorized|suspicious|late fee|returned payment|insufficient funds::02_Finance_Legal::Finance/Purchases::Updates::archive::0.98::Developer Platform Payment Receipt::Developer platform or cloud service subscription payment receipt routed to Finance/Purchases.',
+  "sender+sub::email.claude.com|claude.ai|anthropic.com|openai.com::::::what’s new|whats new|what's new|release notes|introducing claude|introducing chatgpt|introducing gpt|introducing o1|introducing canvas|introducing projects|introducing models|introducing feature|introducing new|new in claude|changelog|product update::security|verify|verification|password|login|sign-in|invoice|receipt|billing|payment::05_Tech_Infrastructure::Tech/Alerts::Updates::archive::0.98::AI Platform Product Update::AI platform product release notes, changelog, or feature announcement routed to Tech/Alerts.",
   'sender+sub::ereceiptshell.com|autozone.com|advanceautoparts.com|rockauto.com|discounttire.com|tirerack.com::::shell e-receipt::receipt|purchase|order|fuel|tire|tires|appointment::::03_Vehicles::Vehicles/Maintenance::Updates::archive::0.99::Vehicle Fuel/Maintenance Receipt::Automated vehicle fuel purchase receipt or parts order confirmation routed to Vehicles/Maintenance.',
   'sender+sub::evite.com|paperlesspost.com|punchbowl.com|partiful.com|eventbrite.com::::::sale|deal|discount|% off|promo|templates|browse|ideas|invitation designs|holiday collection|cards collection|trending events|popular events|events near you|events in |recommended for you|events you may like|top picks for you|discover events|things to do::::::::Promotions::archive::0.98::Event Platform Promo::Event platform promotional marketing or card template sale routed to Promotions.',
   "sender+sub::eventbrite.com::::::your tickets for|order confirmation for|you're going to|you are going to|registration confirmation|ticket confirmation|tickets for your upcoming::::01_Household::Household/General::Updates::archive::0.99::Event Registration / Tickets::Event ticket or registration confirmation notice routed to Updates.",
@@ -1579,8 +1751,16 @@ const DETERMINISTIC_RULE_SPECS_ = [
 function evaluateDeterministicRuleSpec_(specStr, ctx, subject) {
   const parts = specStr.split('::')
   const mode = parts[0]
-  const excludeSubject = parts[5]
-  if (excludeSubject && containsAny_(ctx.subLower, excludeSubject)) {
+  const excludeTerms = parts[5]
+  // Subject exclusions stay substring matches (failing open to Gemini is the
+  // safe direction). Body exclusions are word-bounded and skip words that are
+  // only meaningful in a subject, so routine receipt and newsletter bodies
+  // ("Billing address", "national security") do not defeat the fast path.
+  if (
+    excludeTerms &&
+    (containsAny_(ctx.subLower, excludeTerms) ||
+      containsAnyWord_(ctx.snipLower, snippetExclusionTerms_(excludeTerms)))
+  ) {
     return null
   }
   // Generic "bill is ready" or payment subjects can hide an outstanding manual
@@ -1623,7 +1803,12 @@ function evaluateDeterministicRuleSpec_(specStr, ctx, subject) {
       matchesSenderDomain_(ctx.sender, domainTerms) ||
       matchesSenderAddress_(ctx.sender, parts[2]) ||
       containsAny_(ctx.sLower, parts[3])
-    const subjectHit = containsAny_(ctx.subLower, parts[4])
+    // In 'any' mode the subject alone decides, from any sender, so it must
+    // match on word boundaries ("unifi" must not catch "Unified School District").
+    const subjectHit =
+      mode === 'sender+sub'
+        ? containsAny_(ctx.subLower, parts[4])
+        : containsAnyWord_(ctx.subLower, parts[4])
     matched =
       mode === 'sender+sub' ? senderHit && subjectHit : senderHit || subjectHit
   }
@@ -1638,6 +1823,44 @@ function evaluateDeterministicRuleSpec_(specStr, ctx, subject) {
     parts[12],
     parts[11]
   )
+}
+
+/**
+ * Chooses the canonical domain and sub-label for a signature request or
+ * completion notice from its content, so school permission slips, medical
+ * consents and offer letters are not all filed as legal documents.
+ *
+ * @param {string} subLower - Lowercased subject
+ * @param {string} snipLower - Lowercased body snippet
+ * @returns {string[]} [canonicalDomain, subLabel]
+ */
+function signatureDocumentFiling_(subLower, snipLower) {
+  const text = subLower + ' ' + snipLower
+  if (
+    containsAnyWord_(
+      text,
+      'offer letter|employment|onboarding|new hire|i-9|w-4|independent contractor'
+    )
+  ) {
+    return ['06_Work_Career', 'Work/Career']
+  }
+  if (
+    containsAnyWord_(
+      text,
+      'patient|medical|consent for treatment|clinic|hipaa|dental|pediatric|therapy'
+    )
+  ) {
+    return ['04_Family_Health', 'Family/Medical']
+  }
+  if (
+    containsAnyWord_(
+      text,
+      'school|student|field trip|permission slip|enrollment|teacher|camp'
+    )
+  ) {
+    return ['04_Family_Health', 'Family/School-Student']
+  }
+  return ['02_Finance_Legal', 'Finance/Legal']
 }
 
 /**
@@ -1798,7 +2021,10 @@ function deterministicRuleClassify_(sender, subject, snippet, thread, config) {
   )
   const isCareerContent =
     containsAny_(subLower, CAREER_SUBJECT_TERMS_) ||
-    containsAny_(snipLower, CAREER_SNIPPET_TERMS_)
+    containsAny_(snipLower, CAREER_SNIPPET_TERMS_) ||
+    ((containsAny_(subLower, CAREER_WEAK_TERMS_) ||
+      containsAny_(snipLower, CAREER_WEAK_TERMS_)) &&
+      containsAnyWord_(subLower + ' ' + snipLower, CAREER_CONTEXT_TERMS_))
   const isJobAlertSpam = containsAny_(
     subLower,
     'job alert|job recommendations|recommended jobs|new jobs matching|jobs you might like'
@@ -1832,30 +2058,34 @@ function deterministicRuleClassify_(sender, subject, snippet, thread, config) {
     containsAny_(snipLower, DOCUMENT_SIGNATURE_REQUEST_SNIPPET_TERMS_)
 
   if (isDocuSignSender && isDocuSignCompleted) {
+    const filing = signatureDocumentFiling_(subLower, snipLower)
     return applyUserSentShield_(
       makeDeterministicResult_(
-        '02_Finance_Legal',
-        'Legal/Legal_Court',
+        filing[0],
+        filing[1],
         'Updates',
         'archive',
         0.99,
         subject,
-        'Completed/executed legal or financial document notification routed to Updates.',
+        'Completed/executed signed document notification routed to Updates.',
         'Document Signature Completed'
       )
     )
   }
 
-  if ((isDocuSignSender && isDocuSignRequest) || isDocuSignRequest) {
+  // Signature requests stay in Primary from any sender; the platform sender is
+  // not required (requests also arrive from law firms and schools directly).
+  if (isDocuSignRequest) {
+    const filing = signatureDocumentFiling_(subLower, snipLower)
     return applyUserSentShield_(
       makeDeterministicResult_(
-        '02_Finance_Legal',
-        'Legal/Legal_Court',
+        filing[0],
+        filing[1],
         'Primary',
         'keep',
         1.0,
         subject,
-        'Legal agreement or financial document signature request preserved in Primary Inbox.',
+        'Document signature request preserved in Primary Inbox.',
         'Document Signature Shield'
       )
     )
@@ -1971,15 +2201,29 @@ function deterministicRuleClassify_(sender, subject, snippet, thread, config) {
     containsAny_(subLower, SECURITY_WARNING_SUBJECT_TERMS_) ||
     containsAny_(snipLower, SECURITY_WARNING_SNIPPET_TERMS_)
   ) {
+    // Card and account-fraud alerts belong with the bank, not with IT security.
+    const isFinancialSecurity =
+      matchesSenderDomain_(
+        sender,
+        FINANCIAL_SECURITY_SENDER_DOMAINS_ +
+          '|' +
+          normalizeConfigTermList_(config && config.billingSenderDomains)
+      ) ||
+      containsAnyWord_(
+        subLower + ' ' + snipLower,
+        'charge|charges|transaction|transactions|purchase|debit card|credit card|your card|card ending|withdrawal|transfer'
+      )
     return applyUserSentShield_(
       makeDeterministicResult_(
-        '05_Tech_Infrastructure',
-        'Tech/Security',
+        isFinancialSecurity ? '02_Finance_Legal' : '05_Tech_Infrastructure',
+        isFinancialSecurity ? 'Finance/Banking' : 'Tech/Security',
         'Primary',
         'keep',
         0.99,
         subject,
-        'Suspicious sign-in or account-security warning preserved in Primary Inbox.',
+        isFinancialSecurity
+          ? 'Possible fraudulent charge or account-security alert from a financial institution preserved in Primary Inbox.'
+          : 'Suspicious sign-in or account-security warning preserved in Primary Inbox.',
         'Security Warning Shield'
       )
     )
@@ -2317,149 +2561,12 @@ function processThreadBatch(threads, config, services) {
   return results
 }
 
-const RULE6_PATTERNS = [
-  [/\S \? \S/, "' ? ' between words (was an em dash or a · separator)"],
-  [/\?\?/, "'??' (was a multi-codepoint emoji)"],
-  [/[A-Za-z]\?[A-Za-z]/, "'?' inside a word (was a curly apostrophe)"],
-  [/\uFFFD/, 'U+FFFD replacement character'],
-]
-
 /**
- * Resolves the target GitHub repository owner and name from injected services,
- * environment variables, ScriptProperties, or config.
- *
- * @param {Object} [services] - Optional injected services
- * @returns {{ repoOwner: string, repoName: string }}
+ * Formats one ingested-email log entry. When `sourceRef` is given (e.g.
+ * "gmail thread=<id> msg=<id>"), an invisible HTML-comment marker is appended so
+ * idempotency keys on the message itself rather than on generated prose, which
+ * changes between runs and collides for same-day lookalike receipts.
  */
-function resolveGitHubRepoTarget_(services) {
-  const props =
-    services?.PropertiesService ||
-    (typeof PropertiesService !== 'undefined' ? PropertiesService : null)
-  const scriptProps = props?.getScriptProperties?.()
-  const cfg =
-    typeof getAiClassifierConfig === 'function' ? getAiClassifierConfig() : {}
-  const envOwner =
-    typeof process !== 'undefined' && process.env
-      ? process.env.GITHUB_REPO_OWNER
-      : ''
-  const envName =
-    typeof process !== 'undefined' && process.env
-      ? process.env.GITHUB_REPO_NAME
-      : ''
-
-  const repoOwner =
-    services?.githubRepoOwner ||
-    envOwner ||
-    scriptProps?.getProperty?.('GITHUB_REPO_OWNER') ||
-    cfg.githubRepoOwner ||
-    ''
-  const repoName =
-    services?.githubRepoName ||
-    envName ||
-    scriptProps?.getProperty?.('GITHUB_REPO_NAME') ||
-    cfg.githubRepoName ||
-    ''
-
-  return { repoOwner, repoName }
-}
-
-/** Refuse to write an entry that already shows mojibake. */
-function assertClean_(text, what) {
-  if (!text) return
-  const scrubbed = String(text).replace(/https?:\/\/\S+/gi, '')
-  for (let i = 0; i < RULE6_PATTERNS.length; i++) {
-    if (RULE6_PATTERNS[i][0].test(scrubbed)) {
-      throw new Error(
-        'Rule 6: refusing to write ' + what + ' — ' + RULE6_PATTERNS[i][1]
-      )
-    }
-  }
-}
-
-/** Refuse to write when a non-ASCII char in the source text became '?' on the way out. */
-function assertNoAsciiReplacement_(source, rendered) {
-  if (!source || !rendered) return
-  if (rendered.indexOf('?') === -1) return
-  const lost = []
-  for (let i = 0; i < source.length; i++) {
-    const c = source.charAt(i)
-    if (
-      c.charCodeAt(0) > 127 &&
-      rendered.indexOf(c) === -1 &&
-      lost.indexOf(c) === -1
-    ) {
-      lost.push(c)
-    }
-  }
-  if (lost.length) {
-    throw new Error(
-      'Rule 6: refusing to write text that flattened non-ASCII to "?": ' +
-        lost.join(' ') +
-        ' — encode as UTF-8, not ASCII.'
-    )
-  }
-}
-
-function extractTopicTitleFromPath(filePath) {
-  if (!filePath || typeof filePath !== 'string') {
-    return 'Ingested Records'
-  }
-  const trimmed = filePath.trim()
-  if (!trimmed || trimmed === '/') {
-    return 'Ingested Records'
-  }
-  const parts = trimmed.split('/').filter(Boolean)
-  if (parts.length === 0) {
-    return 'Ingested Records'
-  }
-  const topic = parts.length > 1 ? parts[parts.length - 2] : parts[0]
-  // Strip any trailing file extension (e.g. ".md") before title-casing so a
-  // single-segment path like "digital-backups.md" becomes "Digital Backups".
-  const cleaned = topic.replace(/\.[^.]+$/, '').replace(/-/g, ' ')
-  if (!cleaned) return 'Ingested Records'
-  return cleaned.replace(/\b\w/g, function (l) {
-    return l.toUpperCase()
-  })
-}
-
-function insertEntryIntoLogSection(fullContent, newEntry) {
-  if (!fullContent && !newEntry) return ''
-  if (!fullContent) return String(newEntry)
-  if (!newEntry) return String(fullContent)
-
-  const section3Marker = '## 3. Ingested Activity'
-  const section3Index = fullContent.indexOf(section3Marker)
-  const detailsMarker = '</details>'
-  // Scope the </details> search to the Activity Log section so earlier
-  // collapsible blocks (Layer 1/2 summaries) are never targeted. Fall back to
-  // the first </details> only when the note has no Section 3 marker.
-  const detailsIndex =
-    section3Index !== -1
-      ? fullContent.indexOf(detailsMarker, section3Index)
-      : fullContent.indexOf(detailsMarker)
-
-  if (detailsIndex !== -1) {
-    return (
-      fullContent.substring(0, detailsIndex) +
-      newEntry +
-      '\n' +
-      fullContent.substring(detailsIndex)
-    )
-  }
-
-  if (section3Index !== -1) {
-    const lineBreakIndex = fullContent.indexOf('\n', section3Index)
-    return (
-      fullContent.substring(0, lineBreakIndex + 1) +
-      newEntry +
-      '\n' +
-      fullContent.substring(lineBreakIndex + 1)
-    )
-  }
-
-  return fullContent + '\n' + newEntry
-}
-
 function formatProgressiveDisclosureEntry(
   dateStr,
   title,
@@ -2467,7 +2574,8 @@ function formatProgressiveDisclosureEntry(
   subject,
   summaryText,
   accountEmail,
-  attachments
+  attachments,
+  sourceRef
 ) {
   let entry = '\n### ' + dateStr + ' — ' + title + '\n'
   entry += '- **Account**: ' + accountEmail + '\n'
@@ -2489,10 +2597,102 @@ function formatProgressiveDisclosureEntry(
       }
     }
   }
+  if (sourceRef) {
+    entry += '<!-- source: ' + sanitizeHtmlCommentPayload(sourceRef) + ' -->\n'
+  }
   return entry
 }
 
-function getNotePathForDomain(domain, _subLabel) {
+/**
+ * True when a sub-label is listed in config.noteExcludedSubLabels
+ * (NOTE_EXCLUDED_SUBLABELS, comma-separated, case-insensitive). A trailing
+ * "/*" excludes a whole branch, e.g. "Tech/Alerts,Promotions/*".
+ *
+ * @param {string} subLabel - Effective sub-label
+ * @param {Object} config - Classifier config
+ * @returns {boolean}
+ */
+function isSubLabelExcludedFromNotes_(subLabel, config) {
+  const label = String(subLabel || '')
+    .trim()
+    .toLowerCase()
+  if (!label) return false
+  const list = String((config && config.noteExcludedSubLabels) || '')
+    .split(',')
+    .map((v) => v.trim().toLowerCase())
+    .filter(Boolean)
+  return list.some((entry) =>
+    entry.endsWith('/*')
+      ? label === entry.slice(0, -2) || label.startsWith(entry.slice(0, -1))
+      : label === entry
+  )
+}
+
+/**
+ * Returns the log-shard suffix ("2026-Q4" or "2026-11") for an entry date, or ''
+ * when the date cannot be read.
+ *
+ * @param {string|Date} entryDate - "yyyy-MM-dd" string or Date
+ * @param {string} mode - "quarterly" or "monthly"
+ * @returns {string}
+ */
+function noteLogShardSuffix_(entryDate, mode) {
+  return resolveNoteLogShardSuffix(entryDate, mode)
+}
+
+/**
+ * Reads an integer pagination offset cursor from ScriptProperties and returns
+ * a best-effort persistence helper for audit/retention batch sweeps.
+ *
+ * @param {Object} [services] - Optional `{ PropertiesService }`
+ * @param {string} cursorKey - ScriptProperty key holding the numeric offset
+ * @returns {{ offset: number, saveCursor: function(number): void }}
+ */
+function bindScriptOffsetCursor_(services, cursorKey) {
+  const propsSvc =
+    services && services.PropertiesService
+      ? services.PropertiesService
+      : typeof PropertiesService !== 'undefined'
+        ? PropertiesService
+        : null
+  const props =
+    propsSvc && typeof propsSvc.getScriptProperties === 'function'
+      ? propsSvc.getScriptProperties()
+      : null
+  const saveCursor = function (value) {
+    try {
+      if (props && typeof props.setProperty === 'function') {
+        props.setProperty(cursorKey, String(value))
+      }
+    } catch {
+      // Best-effort cursor persistence
+    }
+  }
+  let offset = 0
+  try {
+    const stored =
+      props && typeof props.getProperty === 'function'
+        ? Number.parseInt(props.getProperty(cursorKey), 10)
+        : 0
+    offset = Number.isFinite(stored) && stored > 0 ? stored : 0
+  } catch {
+    offset = 0
+  }
+  return { offset: offset, saveCursor: saveCursor }
+}
+
+/**
+ * Maps a canonical domain to the note that receives its ingested log entries.
+ * CUSTOM_NOTE_PATHS (JSON) wins; otherwise NOTE_LOG_SHARDING ("quarterly" or
+ * "monthly") routes entries to `<domain>/activity/<shard>.md` so the domain
+ * index never grows toward the GitHub Contents API's 1 MB read limit.
+ *
+ * @param {string} domain - Canonical domain code
+ * @param {string} [_subLabel] - Unused; reserved for sub-label routing
+ * @param {string|Date} [entryDate] - Entry date used to pick the shard
+ * @returns {string|null} Repo-relative note path
+ */
+function getNotePathForDomain(domain, _subLabel, entryDate) {
   const map = {
     '01_Household': '01_Household/index.md',
     '02_Finance_Legal': '02_Finance_Legal/index.md',
@@ -2502,243 +2702,36 @@ function getNotePathForDomain(domain, _subLabel) {
     '06_Work_Career': '06_Work_Career/index.md',
     '07_Community_NonProfit': '07_Community_NonProfit/index.md',
   }
+  let shardMode = ''
   if (typeof PropertiesService !== 'undefined') {
     try {
-      const customMapJson =
-        PropertiesService.getScriptProperties().getProperty('CUSTOM_NOTE_PATHS')
-      if (customMapJson) {
-        const customMap = JSON.parse(customMapJson)
+      const props = PropertiesService.getScriptProperties()
+      const all =
+        typeof props.getProperties === 'function'
+          ? props.getProperties() || {}
+          : {
+              CUSTOM_NOTE_PATHS: props.getProperty('CUSTOM_NOTE_PATHS'),
+              NOTE_LOG_SHARDING: props.getProperty('NOTE_LOG_SHARDING'),
+            }
+      if (all.CUSTOM_NOTE_PATHS) {
+        const customMap = JSON.parse(all.CUSTOM_NOTE_PATHS)
         if (customMap && customMap[domain]) {
           return customMap[domain]
         }
       }
+      shardMode = String(all.NOTE_LOG_SHARDING || '')
+        .trim()
+        .toLowerCase()
     } catch {
       // Fall through to default map
     }
   }
-  return map[domain] || null
-}
-
-function appendMarkdownEntryToGitHubRepo(
-  filePath,
-  entryMd,
-  commitMessage,
-  services
-) {
-  const props =
-    services?.PropertiesService ||
-    (typeof PropertiesService !== 'undefined' ? PropertiesService : null)
-  const githubToken = props?.getScriptProperties()?.getProperty('GITHUB_PAT')
-  if (!githubToken) {
-    console.log(
-      '[gitHubSync] GITHUB_PAT ScriptProperty not set. Skipping GitHub commit.'
-    )
-    return false
+  const base = map[domain] || null
+  if (base && (shardMode === 'quarterly' || shardMode === 'monthly')) {
+    const suffix = noteLogShardSuffix_(entryDate, shardMode)
+    if (suffix) return domain + '/activity/' + suffix + '.md'
   }
-
-  const sleep = services?.sleepFn || _sleep
-  const maxRetries = 3
-  for (let attempt = 1; attempt <= maxRetries; attempt++) {
-    const result = executeGitHubCommit(
-      filePath,
-      entryMd,
-      commitMessage,
-      githubToken,
-      services
-    )
-    if (result === true || result === 'IDEMPOTENT_SKIP') {
-      return true
-    }
-    console.log(
-      '[gitHubSync] Retry attempt',
-      attempt,
-      'of',
-      maxRetries,
-      'for',
-      filePath
-    )
-    sleep(1000 * attempt)
-  }
-
-  console.error(
-    '[gitHubSync] Failed to commit entry to GitHub after',
-    maxRetries,
-    'attempts:',
-    filePath
-  )
-  return false
-}
-
-function executeGitHubCommit(
-  filePath,
-  entryMd,
-  commitMessage,
-  githubToken,
-  services
-) {
-  if (!filePath || !entryMd) {
-    console.warn('[gitHubSync] Missing filePath or entryMd for GitHub commit.')
-    return false
-  }
-  const urlFetchApp =
-    services?.UrlFetchApp ||
-    (typeof UrlFetchApp !== 'undefined' ? UrlFetchApp : null)
-  const utils =
-    services?.Utilities || (typeof Utilities !== 'undefined' ? Utilities : null)
-
-  const { repoOwner, repoName } = resolveGitHubRepoTarget_(services)
-  if (!repoOwner || !repoName) {
-    console.warn(
-      '[gitHubSync] GITHUB_REPO_OWNER or GITHUB_REPO_NAME not configured. Skipping GitHub commit.'
-    )
-    return false
-  }
-
-  const encodedPath = String(filePath)
-    .split('/')
-    .filter(Boolean)
-    .map(function (segment) {
-      return encodeURIComponent(segment)
-    })
-    .join('/')
-
-  const url =
-    'https://api.github.com/repos/' +
-    encodeURIComponent(repoOwner) +
-    '/' +
-    encodeURIComponent(repoName) +
-    '/contents/' +
-    encodedPath
-  const headers = {
-    Authorization: 'Bearer ' + githubToken,
-    Accept: 'application/vnd.github+json',
-    'X-GitHub-Api-Version': '2022-11-28',
-    'User-Agent': 'Google-Apps-Script',
-  }
-
-  try {
-    const getOptions = {
-      method: 'get',
-      headers: headers,
-      muteHttpExceptions: true,
-    }
-    const res = urlFetchApp.fetch(url, getOptions)
-    const statusCode = res.getResponseCode()
-
-    let sha = null
-    let rawContent = ''
-
-    if (statusCode === 404) {
-      console.log(
-        '[gitHubSync] File not found on GitHub (HTTP 404). Initializing new note:',
-        filePath
-      )
-      const topicTitle = extractTopicTitleFromPath(filePath)
-      const dateStr = utils?.formatDate
-        ? utils.formatDate(new Date(), 'GMT', 'yyyy-MM-dd')
-        : new Date().toISOString().slice(0, 10)
-      rawContent =
-        '---\ntitle: ' +
-        topicTitle +
-        '\ncreated: ' +
-        dateStr +
-        '\nnotebook: household\nsection: general\n---\n\n' +
-        '# ' +
-        topicTitle +
-        '\n\n' +
-        '## 1. Executive Summary & Active Status\n- Ingested records log.\n\n' +
-        '## 2. Key References & Quick Links\n| Topic | Asset |\n| :--- | :--- |\n\n' +
-        '## 3. Ingested Activity Logs\n<details open><summary><b>Activity Logs</b></summary>\n</details>\n'
-    } else if (statusCode === 200) {
-      const fileData = JSON.parse(res.getContentText())
-      sha = fileData.sha
-      // GitHub Contents API wraps Base64 in newlines every 60 chars; strip them
-      // before decoding since some decoders reject embedded whitespace.
-      rawContent = utils
-        .newBlob(
-          utils.base64Decode((fileData.content || '').replace(/[\r\n]/g, ''))
-        )
-        .getDataAsString()
-
-      if (
-        rawContent.indexOf(entryMd.trim()) !== -1 ||
-        (commitMessage && rawContent.indexOf(commitMessage) !== -1)
-      ) {
-        console.log(
-          '[gitHubSync] Idempotent Skip: Entry already exists in',
-          filePath
-        )
-        return 'IDEMPOTENT_SKIP'
-      }
-    } else {
-      console.error(
-        '[gitHubSync] Error fetching file from GitHub (HTTP ' +
-          statusCode +
-          '):',
-        res.getContentText()
-      )
-      return false
-    }
-
-    const updatedContent = insertEntryIntoLogSection(rawContent, entryMd)
-
-    assertClean_(entryMd, 'new entry for ' + filePath)
-
-    const base64Updated = utils.base64Encode(
-      utils.newBlob(updatedContent).getBytes()
-    )
-
-    // Validate the ACTUAL Base64 round trip at the payload boundary: decode what
-    // we are about to PUT and confirm no non-ASCII character was flattened to
-    // '?'. Comparing updatedContent to entryMd/rawContent directly is inert
-    // because updatedContent contains both source strings unchanged.
-    const renderedContent = utils
-      .newBlob(utils.base64Decode(base64Updated))
-      .getDataAsString()
-    assertNoAsciiReplacement_(updatedContent, renderedContent)
-
-    const putPayload = {
-      message:
-        commitMessage ||
-        'feat(ingestion): append ingested document entry via Google Apps Script',
-      content: base64Updated,
-      branch: 'main',
-    }
-    if (sha) {
-      putPayload.sha = sha
-    }
-
-    const putOptions = {
-      method: 'put',
-      headers: headers,
-      contentType: 'application/json',
-      payload: JSON.stringify(putPayload),
-      muteHttpExceptions: true,
-    }
-
-    const putRes = urlFetchApp.fetch(url, putOptions)
-    const putStatus = putRes.getResponseCode()
-
-    if (putStatus === 200 || putStatus === 201) {
-      console.log(
-        '[gitHubSync] Successfully committed markdown entry to GitHub:',
-        filePath
-      )
-      return true
-    } else if (putStatus === 409) {
-      console.warn('[gitHubSync] SHA collision (HTTP 409) on file:', filePath)
-      return false
-    } else {
-      console.error(
-        '[gitHubSync] Error committing to GitHub (HTTP ' + putStatus + '):',
-        putRes.getContentText()
-      )
-      return false
-    }
-  } catch (e) {
-    console.error('[gitHubSync] Exception calling GitHub API:', e.message)
-    return false
-  }
+  return base
 }
 
 function formatAuditDate_(d) {
@@ -3064,7 +3057,11 @@ function auditClassifications(threads, config, services) {
           }
           return isSubLabelOfDomain_(l, domain)
         }) || ''
-      const subfolderName = resolveTaxonomySubfolderName(domain, subLabel)
+      const subfolderName = resolveTaxonomySubfolderName(
+        domain,
+        subLabel,
+        config
+      )
       const msgs = thread.getMessages() || []
       msgs.forEach((msg) => {
         const atts = getMessageAttachments_(msg)
@@ -3075,40 +3072,36 @@ function auditClassifications(threads, config, services) {
                 ? att.getName()
                 : att.name || 'unnamed'
             try {
-              const targetFolder = findDriveTaxonomyFolder_(
-                domain,
-                subfolderName,
-                driveApp,
-                driveRootOptions_(config)
+              const canonicalAttName = computeMessageAttachmentName_(
+                attName,
+                msg,
+                subject,
+                services
               )
-              // Reuse the backfill's content-matching lookup (including conflict-renamed
-              // candidates) so a same-named unrelated file cannot hide a missing attachment.
-              const candidates = targetFolder
-                ? collectCandidateDriveFiles_(targetFolder, attName)
-                : null
+              const altNames =
+                canonicalAttName !== attName ? [attName] : undefined
+              // Reuse the backfill's content-matching lookup across current and legacy
+              // subfolders so a legacy-folder match is not flagged as missing.
               const auditHelperFns = {
                 getFileHash: config?.getFileHash || getFileHash,
                 allowCrossThreadContentMatch: true,
               }
-              let driveFile = null
-              while (
-                candidates &&
-                typeof candidates.hasNext === 'function' &&
-                candidates.hasNext()
-              ) {
-                const candidate = candidates.next()
-                if (
-                  doesDriveFileMatchThreadAttachment_(
-                    candidate,
-                    att,
-                    id,
-                    auditHelperFns
-                  )
-                ) {
-                  driveFile = candidate
-                  break
+              const driveFile = findAuditAttachmentAcrossFolders_(
+                {
+                  domain: domain,
+                  subLabel: subLabel,
+                  subfolderName: subfolderName,
+                  driveApp: driveApp,
+                  config: config,
+                },
+                {
+                  canonicalAttName: canonicalAttName,
+                  altNames: altNames,
+                  att: att,
+                  threadId: id,
+                  auditHelperFns: auditHelperFns,
                 }
-              }
+              )
               if (!driveFile) {
                 flags.push(
                   'MISSING_DRIVE_ATTACHMENT: Eligible attachment "' +
@@ -3269,34 +3262,12 @@ function auditEmailClassifications(customConfig, customServices) {
   const pageSize = 50
   const maxPages =
     config.auditMaxPages && config.auditMaxPages > 0 ? config.auditMaxPages : 5
-  const cursorKey = 'AUDIT_CLASSIFICATIONS_OFFSET'
-  const props =
-    services.PropertiesService &&
-    typeof services.PropertiesService.getScriptProperties === 'function'
-      ? services.PropertiesService.getScriptProperties()
-      : typeof PropertiesService !== 'undefined' &&
-          typeof PropertiesService.getScriptProperties === 'function'
-        ? PropertiesService.getScriptProperties()
-        : null
-  const saveCursor = function (value) {
-    try {
-      if (props && typeof props.setProperty === 'function') {
-        props.setProperty(cursorKey, String(value))
-      }
-    } catch {
-      // Best-effort cursor persistence
-    }
-  }
-  let offset = 0
-  try {
-    const stored =
-      props && typeof props.getProperty === 'function'
-        ? Number.parseInt(props.getProperty(cursorKey), 10)
-        : 0
-    offset = Number.isFinite(stored) && stored > 0 ? stored : 0
-  } catch {
-    offset = 0
-  }
+  const cursorState = bindScriptOffsetCursor_(
+    services,
+    'AUDIT_CLASSIFICATIONS_OFFSET'
+  )
+  let offset = cursorState.offset
+  const saveCursor = cursorState.saveCursor
 
   const rawThreads = []
   const seenThreads = []
@@ -3522,27 +3493,48 @@ const CANONICAL_TAXONOMY_SUBFOLDERS = {
     'Archive_Property',
     'Bills',
     'Maintenance',
+    'Reference_Library',
   ],
   '02_Finance_Legal': [
     'Taxes',
     'Insurance',
+    'Insurance_EOBs',
     'Banking',
     'Legal_Court',
     'Estate_Planning',
     'Bills',
     'Purchases',
   ],
-  '03_Vehicles': ['Car_Hunt', 'Vehicle_Fleet', 'Maintenance'],
+  '03_Vehicles': [
+    'Car_Hunt',
+    'Vehicle_Fleet',
+    'Tractors_Trailers',
+    'Archive_Vehicles',
+    'Insurance',
+    'Maintenance',
+  ],
   '04_Family_Health': [
     'Family_General',
+    'Kids_Students',
     'Students',
     'Adults',
     'Medical_Records',
+    'Insurance_EOBs',
     'Activities_Camps',
   ],
-  '05_Tech_Infrastructure': ['NAS_Backups', 'Tasker', 'Hardware_Licenses'],
+  '05_Tech_Infrastructure': [
+    'Device_Backups',
+    'NAS_Backups',
+    'System_Archives',
+    'Tasker',
+    'Hardware_Licenses',
+  ],
   '06_Work_Career': ['Career_Interviews', 'Employer', 'Expenses_Admin'],
-  '07_Community_NonProfit': ['Community_BOD', 'Projects_Telemetry'],
+  '07_Community_NonProfit': [
+    'Community_BOD',
+    'Projects_Telemetry',
+    'Volunteering',
+  ],
 }
 
 const DEFAULT_DOMAIN_SUBLABEL_MAP = {
@@ -3583,6 +3575,8 @@ const SUBLABEL_TO_FOLDER_MAP = {
   'household/shop-build': 'Shop_Build',
   'household/travel': 'Primary_House',
   'household/supplies': 'Primary_House',
+  'household/deliveries': 'Maintenance',
+  'household/packages': 'Maintenance',
 
   // 02_Finance_Legal
   'finance/banking': 'Banking',
@@ -3625,6 +3619,10 @@ const SUBLABEL_TO_FOLDER_MAP = {
   'family/activities': 'Activities_Camps',
   'family/camps': 'Activities_Camps',
   'family/sisters': 'Family_General',
+  'family/eob': 'Insurance_EOBs',
+  'family/eobs': 'Insurance_EOBs',
+  'family/insurance-eobs': 'Insurance_EOBs',
+  'family/couple': 'Family_General',
 
   // 05_Tech_Infrastructure
   'tech/infrastructure': 'Hardware_Licenses',
@@ -3657,6 +3655,56 @@ const SUBLABEL_TO_FOLDER_MAP = {
   'projects/hog': 'Community_BOD',
   'community/nonprofit-bod': 'Community_BOD',
   'community/charity': 'Community_BOD',
+  'community/volunteering': 'Volunteering',
+  'community/sponsorship': 'Volunteering',
+}
+
+const V2_NEW_SUBLABEL_MAP_KEYS_ = {
+  'household/deliveries': true,
+  'household/packages': true,
+  'family/eob': true,
+  'family/eobs': true,
+  'family/insurance-eobs': true,
+  'family/couple': true,
+  'community/volunteering': true,
+  'community/sponsorship': true,
+}
+
+const V2_NEW_CANONICAL_SUBFOLDERS_ = {
+  Reference_Library: true,
+  Insurance_EOBs: true,
+  Tractors_Trailers: true,
+  Archive_Vehicles: true,
+  Kids_Students: true,
+  Device_Backups: true,
+  System_Archives: true,
+  Volunteering: true,
+}
+
+function hasBuiltInSublabelMapping_(normalized, options) {
+  if (!SUBLABEL_TO_FOLDER_MAP[normalized]) return false
+  if (
+    options &&
+    options.preV2Routing === true &&
+    V2_NEW_SUBLABEL_MAP_KEYS_[normalized]
+  ) {
+    return false
+  }
+  return true
+}
+
+function findCanonicalSubfolderMatch_(canonicalDomain, sanitized, options) {
+  const knownSubfolders = CANONICAL_TAXONOMY_SUBFOLDERS[canonicalDomain] || []
+  const preV2 = Boolean(options && options.preV2Routing === true)
+  const target = sanitized.toLowerCase()
+  return (
+    knownSubfolders.find((sf) => {
+      if (sf.toLowerCase() !== target) return false
+      if (!preV2) return true
+      if (V2_NEW_CANONICAL_SUBFOLDERS_[sf]) return false
+      return !(canonicalDomain === '03_Vehicles' && sf === 'Insurance')
+    }) || null
+  )
 }
 
 /**
@@ -3698,10 +3746,18 @@ function isCanonicalClassification(classification, config) {
  * @param {string} [subLabel] - e.g. "Finance/Banking" or "Bills"
  * @returns {string} Subfolder name
  */
-function resolveTaxonomySubfolderName(canonicalDomain, subLabel) {
+function resolveTaxonomySubfolderName(canonicalDomain, subLabel, options) {
   if (subLabel && typeof subLabel === 'string') {
     const normalized = subLabel.trim().toLowerCase()
-    if (SUBLABEL_TO_FOLDER_MAP[normalized]) {
+    const customMatch = matchCustomSublabelFolderMap(
+      options && options.customSublabelFolderMap,
+      normalized
+    )
+    if (customMatch) {
+      return customMatch
+    }
+
+    if (hasBuiltInSublabelMapping_(normalized, options)) {
       return SUBLABEL_TO_FOLDER_MAP[normalized]
     }
 
@@ -3730,13 +3786,20 @@ function resolveTaxonomySubfolderName(canonicalDomain, subLabel) {
     const subPart = (parts.length > 1 ? parts[1] : parts[0]).trim()
     const sanitized = subPart.replace(/[-\s]+/g, '_')
 
-    const knownSubfolders = CANONICAL_TAXONOMY_SUBFOLDERS[canonicalDomain] || []
-    const match = knownSubfolders.find(
-      (sf) => sf.toLowerCase() === sanitized.toLowerCase()
+    const match = findCanonicalSubfolderMatch_(
+      canonicalDomain,
+      sanitized,
+      options
     )
     if (match) return match
 
-    if (sanitized.length > 0) return sanitized
+    if (
+      options &&
+      options.allowDynamicSubfolders === true &&
+      sanitized.length > 0
+    ) {
+      return sanitized
+    }
   }
 
   const defaults = {
@@ -3749,6 +3812,470 @@ function resolveTaxonomySubfolderName(canonicalDomain, subLabel) {
     '07_Community_NonProfit': 'Community_BOD',
   }
   return defaults[canonicalDomain] || 'General'
+}
+
+/**
+ * Extracts a concise organization or sender name from an RFC-5322 `From` header.
+ *
+ * @param {string} fromHeader - Email From header (e.g. `"Acme Insurance <noreply@acme.com>"`)
+ * @returns {string} OneDrive-safe organization segment
+ */
+function extractSenderOrg_(fromHeader) {
+  const raw = String(fromHeader || '').trim()
+  if (!raw) return 'Email'
+
+  const ltIdx = raw.indexOf('<')
+  const hasAngle = ltIdx !== -1 && raw.endsWith('>')
+  const displayPart = hasAngle
+    ? raw.slice(0, ltIdx).replace(/["']/g, '').trim()
+    : ''
+  const emailPart = (hasAngle ? raw.slice(ltIdx + 1, -1) : raw)
+    .trim()
+    .toLowerCase()
+
+  const genericNames = new Set([
+    'no-reply',
+    'noreply',
+    'do-not-reply',
+    'donotreply',
+    'notifications',
+    'notification',
+    'info',
+    'support',
+    'billing',
+    'admin',
+    'service',
+    'customer service',
+    'mailer',
+  ])
+
+  if (
+    displayPart &&
+    displayPart.indexOf('@') === -1 &&
+    !genericNames.has(displayPart.toLowerCase())
+  ) {
+    const safeDisplay = sanitizeDriveSegment(displayPart, 36)
+    if (safeDisplay) return safeDisplay
+  }
+
+  const atIdx = emailPart.lastIndexOf('@')
+  if (atIdx !== -1) {
+    const host = emailPart.slice(atIdx + 1)
+    const parts = host.split('.').filter(Boolean)
+    const skipSubs = new Set([
+      'mail',
+      'email',
+      'mg',
+      'em',
+      'e',
+      'notify',
+      'notifications',
+      'noreply',
+      'billing',
+      'support',
+      'www',
+      'co',
+      'com',
+      'org',
+      'net',
+      'gov',
+      'edu',
+    ])
+    let domainLabel = ''
+    if (parts.length >= 2) {
+      const candidateParts = parts.slice(0, -1).filter((p) => !skipSubs.has(p))
+      domainLabel =
+        candidateParts[candidateParts.length - 1] || parts[parts.length - 2]
+    } else if (parts.length === 1) {
+      domainLabel = parts[0]
+    }
+    if (domainLabel) {
+      const titled = domainLabel.charAt(0).toUpperCase() + domainLabel.slice(1)
+      const safeDomain = sanitizeDriveSegment(titled, 36)
+      if (safeDomain) return safeDomain
+    }
+  }
+
+  return sanitizeDriveSegment(raw, 36) || 'Email'
+}
+
+/**
+ * Formats an email attachment filename into `YYYY-MM-DD - <Org> - <Subject>.<ext>`.
+ * Preserves already-dated `YYYY-MM-DD - ...` filenames and always strips OneDrive-reserved chars.
+ *
+ * @param {string} originalName - Original attachment filename
+ * @param {Date|string|null} messageDate - Message timestamp
+ * @param {string} [senderHeader] - Email From header
+ * @param {string} [subject] - Email subject or document description
+ * @param {Object} [options] - Optional { Utilities, Session }
+ * @returns {string} Canonical OneDrive-safe filename
+ */
+function resolveScriptTimeZone_(services) {
+  const session =
+    (services && services.Session) ||
+    (typeof Session !== 'undefined' ? Session : null)
+  if (session && typeof session.getScriptTimeZone === 'function') {
+    const tz = session.getScriptTimeZone()
+    if (tz) return tz
+  }
+  return 'America/Chicago'
+}
+
+function formatCanonicalAttachmentName(
+  originalName,
+  messageDate,
+  senderHeader,
+  subject,
+  options
+) {
+  const rawName = String(originalName || 'attachment').trim()
+  const dotIdx = rawName.lastIndexOf('.')
+  const rawStem = dotIdx > 0 ? rawName.slice(0, dotIdx) : rawName
+  const rawExt = dotIdx > 0 ? rawName.slice(dotIdx).toLowerCase() : ''
+  const cleanExt = rawExt.replace(/[^.a-z0-9_-]/gi, '')
+  const cleanStem = sanitizeDriveSegment(rawStem, 110) || 'Attachment'
+
+  if (/^\d{4}-\d{2}-\d{2}\s*-\s*/.test(cleanStem)) {
+    return cleanStem + cleanExt
+  }
+
+  let dateObj = null
+  if (messageDate instanceof Date && !Number.isNaN(messageDate.getTime())) {
+    dateObj = messageDate
+  } else if (messageDate && typeof messageDate === 'string') {
+    const parsed = new Date(messageDate)
+    if (!Number.isNaN(parsed.getTime())) dateObj = parsed
+  }
+
+  if (!dateObj) {
+    return cleanStem + cleanExt
+  }
+
+  const utils =
+    (options && options.Utilities) ||
+    (typeof Utilities !== 'undefined' ? Utilities : null)
+  let datePrefix = ''
+  if (utils && typeof utils.formatDate === 'function') {
+    const tz = resolveScriptTimeZone_(options)
+    const formatted = String(utils.formatDate(dateObj, tz, 'yyyy-MM-dd') || '')
+    if (/^\d{4}-\d{2}-\d{2}$/.test(formatted)) {
+      datePrefix = formatted
+    }
+  }
+  if (!datePrefix) {
+    datePrefix = dateObj.toISOString().slice(0, 10)
+  }
+
+  const org = extractSenderOrg_(senderHeader)
+  const strippedSubj = String(subject || '')
+    .replace(/^(re|fwd|fw):\s*/gi, '')
+    .trim()
+  const cleanSubj = sanitizeDriveSegment(strippedSubj, 70)
+  const genericStems =
+    /^(doc|document|file|scan|scanned|img|image|attachment|download|invoice|receipt|statement|\d+)$/i
+  let desc = cleanSubj || cleanStem
+  if (
+    cleanSubj &&
+    !genericStems.test(cleanStem) &&
+    cleanStem.length > 2 &&
+    cleanSubj.toLowerCase().indexOf(cleanStem.toLowerCase()) === -1
+  ) {
+    desc = sanitizeDriveSegment(cleanSubj + ' - ' + cleanStem, 85)
+  }
+
+  return datePrefix + ' - ' + org + ' - ' + (desc || cleanStem) + cleanExt
+}
+
+/**
+ * Formats a message date as yyyy-MM-dd using the same timezone policy as
+ * canonical attachment filenames so metadata and filenames agree.
+ */
+function formatMessageDocDate_(dateObj, services) {
+  const utils =
+    (services && services.Utilities) ||
+    (typeof Utilities !== 'undefined' ? Utilities : null)
+  if (utils && typeof utils.formatDate === 'function') {
+    const tz = resolveScriptTimeZone_(services)
+    const formatted = String(utils.formatDate(dateObj, tz, 'yyyy-MM-dd') || '')
+    if (/^\d{4}-\d{2}-\d{2}$/.test(formatted)) return formatted
+  }
+  return dateObj.toISOString().slice(0, 10)
+}
+
+function computeMessageAttachmentName_(
+  rawName,
+  msg,
+  fallbackSubject,
+  services
+) {
+  if (!msg || typeof msg.getDate !== 'function') {
+    return rawName
+  }
+  const msgDate = msg.getDate()
+  if (!(msgDate instanceof Date) || Number.isNaN(msgDate.getTime())) {
+    return rawName
+  }
+  const fromHeader = typeof msg.getFrom === 'function' ? msg.getFrom() : ''
+  const msgSubject =
+    typeof msg.getSubject === 'function'
+      ? msg.getSubject() || fallbackSubject
+      : fallbackSubject
+  return formatCanonicalAttachmentName(
+    rawName,
+    msgDate,
+    fromHeader,
+    msgSubject,
+    services
+  )
+}
+
+/**
+ * Formats an `AI_INDEXED:v2` native Drive description block while preserving
+ * `[AI_INDEXED]`, `Domain:`, `Sub-label:`, and `Thread-ID:` lines for v1 readers.
+ *
+ * @param {Object} meta - Tag metadata fields
+ * @returns {string} Multi-line description block
+ */
+function formatAiDescriptionBlock_(meta) {
+  const m = meta || {}
+  const lines = [
+    '[AI_INDEXED] [AI_INDEXED:v2] ' + (m.indexedAt || new Date().toISOString()),
+    'Domain: ' + (m.domain || ''),
+    'Sub-label: ' + (m.subLabel || ''),
+    'Source: ' + (m.source || 'Gmail Attachment'),
+  ]
+  if (m.org) lines.push('Org: ' + m.org)
+  if (m.docDate) lines.push('Doc-Date: ' + m.docDate)
+  if (m.threadId) lines.push('Thread-ID: ' + m.threadId)
+  if (m.subject) lines.push('Email-Subject: ' + m.subject)
+  if (m.originalName) lines.push('Original-Filename: ' + m.originalName)
+  return lines.join('\n')
+}
+
+function setDriveApiPropertiesSafe_(fileId, props, services) {
+  return gasSetDriveApiPropertiesSafe(fileId, props, services)
+}
+
+function parseStoredAiDescription_(desc) {
+  const out = {
+    domain: '',
+    subLabel: '',
+    org: '',
+    docDate: '',
+    threadId: '',
+    originalName: '',
+  }
+  if (!desc) return out
+  const lines = String(desc).split(/\r?\n/)
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim()
+    const lower = trimmed.toLowerCase()
+    if (!out.domain && lower.startsWith('domain:')) {
+      out.domain = trimmed.slice('domain:'.length).trim()
+    } else if (!out.subLabel && lower.startsWith('sub-label:')) {
+      out.subLabel = trimmed.slice('sub-label:'.length).trim()
+    } else if (!out.org && lower.startsWith('org:')) {
+      out.org = trimmed.slice('org:'.length).trim()
+    } else if (!out.docDate && lower.startsWith('doc-date:')) {
+      out.docDate = trimmed.slice('doc-date:'.length).trim()
+    } else if (!out.threadId && lower.startsWith('thread-id:')) {
+      out.threadId = trimmed.slice('thread-id:'.length).trim()
+    } else if (!out.originalName && lower.startsWith('original-filename:')) {
+      out.originalName = trimmed.slice('original-filename:'.length).trim()
+    }
+  }
+  return out
+}
+
+function readRepairLiveDescription_(file, fallbackDesc, foundId) {
+  if (file && typeof file.getDescription === 'function') {
+    try {
+      const currentDesc = file.getDescription()
+      return {
+        ok: true,
+        desc:
+          typeof currentDesc === 'string' && currentDesc
+            ? currentDesc
+            : fallbackDesc || '',
+      }
+    } catch (err) {
+      console.warn(
+        '[repairIndexedFileProperties_] Could not read description for ' +
+          foundId +
+          ': ' +
+          err.message
+      )
+      return { ok: false, desc: '' }
+    }
+  }
+  return { ok: true, desc: (file && file.description) || fallbackDesc || '' }
+}
+
+function fetchExistingDriveProperties_(driveApi, foundId) {
+  let fileMeta = null
+  let readErr = null
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      fileMeta = driveApi.Files.get(foundId, {
+        fields: 'properties',
+        supportsAllDrives: true,
+      })
+      readErr = null
+      break
+    } catch (err) {
+      readErr = err
+    }
+  }
+  if (readErr) {
+    console.warn(
+      '[repairIndexedFileProperties_] Could not read properties for ' +
+        foundId +
+        ': ' +
+        readErr.message
+    )
+    return { ok: false, properties: {} }
+  }
+  return { ok: true, properties: (fileMeta && fileMeta.properties) || {} }
+}
+
+function resolveRepairSublabelState_(
+  liveDesc,
+  parsed,
+  existing,
+  currentDriveProps,
+  sharedWithOthers
+) {
+  const callerHasSublabelProp = Object.prototype.hasOwnProperty.call(
+    currentDriveProps,
+    'ai_sublabel'
+  )
+  const exclusiveCleared =
+    !sharedWithOthers && callerHasSublabelProp && !currentDriveProps.ai_sublabel
+  const descCleared =
+    !parsed.subLabel &&
+    String(liveDesc || '')
+      .split('\n')
+      .some((line) => line.trim().toLowerCase() === 'sub-label:')
+  if (exclusiveCleared) {
+    return {
+      targetSublabel: '',
+      shouldClearSublabel: Boolean(existing.ai_sublabel),
+    }
+  }
+  const targetSublabel =
+    (!sharedWithOthers && currentDriveProps.ai_sublabel) ||
+    parsed.subLabel ||
+    (descCleared ? '' : existing.ai_sublabel) ||
+    currentDriveProps.ai_sublabel ||
+    ''
+  return {
+    targetSublabel: targetSublabel,
+    shouldClearSublabel: Boolean(
+      descCleared && !targetSublabel && existing.ai_sublabel
+    ),
+  }
+}
+
+function repairIndexedFileProperties_(
+  file,
+  desc,
+  currentDriveProps,
+  currentThreadId,
+  services
+) {
+  const foundId = file && typeof file.getId === 'function' ? file.getId() : ''
+  const driveApi =
+    (services && services.Drive) ||
+    (typeof Drive !== 'undefined' ? Drive : null)
+  if (
+    !foundId ||
+    !driveApi ||
+    !driveApi.Files ||
+    typeof driveApi.Files.get !== 'function'
+  ) {
+    return 'unchanged'
+  }
+  const fetchedProps = fetchExistingDriveProperties_(driveApi, foundId)
+  if (!fetchedProps.ok) {
+    return 'error'
+  }
+  const existing = fetchedProps.properties
+  const descRead = readRepairLiveDescription_(file, desc, foundId)
+  if (!descRead.ok) {
+    return 'error'
+  }
+  const liveDesc = descRead.desc
+  const parsed = parseStoredAiDescription_(liveDesc)
+  const sharedWithOthers = isDescriptionSharedWithOtherThreads_(
+    liveDesc,
+    currentThreadId
+  )
+  const targetDomain =
+    (!sharedWithOthers && currentDriveProps.ai_domain) ||
+    parsed.domain ||
+    existing.ai_domain ||
+    currentDriveProps.ai_domain ||
+    ''
+  const sublabelState = resolveRepairSublabelState_(
+    liveDesc,
+    parsed,
+    existing,
+    currentDriveProps,
+    sharedWithOthers
+  )
+  const targetSublabel = sublabelState.targetSublabel
+  const shouldClearSublabel = sublabelState.shouldClearSublabel
+  const samePrimaryThread =
+    !parsed.threadId || parsed.threadId === currentThreadId
+  const targetThreadId =
+    existing.ai_thread_id ||
+    parsed.threadId ||
+    currentDriveProps.ai_thread_id ||
+    ''
+  const targetDocDate =
+    existing.ai_doc_date ||
+    parsed.docDate ||
+    (samePrimaryThread ? currentDriveProps.ai_doc_date : '') ||
+    ''
+  const targetOrg =
+    existing.ai_org ||
+    parsed.org ||
+    (samePrimaryThread ? currentDriveProps.ai_org : '') ||
+    ''
+
+  const normalizedTargetDomain = targetDomain
+    ? normalizeDrivePropValue_('ai_domain', targetDomain)
+    : ''
+  const normalizedTargetSublabel = targetSublabel
+    ? normalizeDrivePropValue_('ai_sublabel', targetSublabel)
+    : ''
+  const needsUpdate =
+    existing.ai_indexed !== 'v2' ||
+    (normalizedTargetDomain && existing.ai_domain !== normalizedTargetDomain) ||
+    shouldClearSublabel ||
+    Boolean(
+      normalizedTargetSublabel &&
+      existing.ai_sublabel !== normalizedTargetSublabel
+    )
+  if (!needsUpdate) {
+    return 'unchanged'
+  }
+
+  const nextProps = {
+    ai_indexed: 'v2',
+    ai_domain: targetDomain,
+    ai_sublabel: targetSublabel || (shouldClearSublabel ? null : ''),
+    ai_org: targetOrg,
+    ai_doc_date: targetDocDate,
+    ai_thread_id: targetThreadId,
+  }
+  const origName = existing.ai_orig_name || parsed.originalName || ''
+  if (origName) {
+    nextProps.ai_orig_name = origName
+  }
+  return setDriveApiPropertiesSafe_(foundId, nextProps, services)
+    ? 'repaired'
+    : 'error'
 }
 
 /**
@@ -4118,21 +4645,19 @@ function getOrCreateChildFolder_(parentFolder, folderName, lockService) {
   let acquired = false
   // tryLock is a no-op when this execution already holds the script lock, so a
   // caller-held lock must be left untouched (never released here).
-  let alreadyHeld = false
-  if (lock && typeof lock.hasLock === 'function') {
-    try {
-      alreadyHeld = lock.hasLock() === true
-    } catch {}
-  }
+  const alreadyHeld = isScriptLockHeld_(lock)
   if (!alreadyHeld && lock && typeof lock.tryLock === 'function') {
     try {
       acquired = Boolean(lock.tryLock(5000))
-    } catch {}
+    } catch {
+      acquired = false
+    }
     if (!acquired) {
       throw new Error(
         'Unable to acquire script lock to create Drive folder: ' + folderName
       )
     }
+    scriptLockDepth_++
   }
   try {
     return (
@@ -4140,11 +4665,14 @@ function getOrCreateChildFolder_(parentFolder, folderName, lockService) {
       parentFolder.createFolder(folderName)
     )
   } finally {
-    if (acquired && lock && typeof lock.releaseLock === 'function') {
-      try {
-        lock.releaseLock()
-      } catch {
-        // Ignore lock release errors
+    if (acquired) {
+      scriptLockDepth_ = Math.max(0, scriptLockDepth_ - 1)
+      if (lock && typeof lock.releaseLock === 'function') {
+        try {
+          lock.releaseLock()
+        } catch {
+          // Ignore lock release errors
+        }
       }
     }
   }
@@ -4320,18 +4848,45 @@ function registerFolderFileNameAlias_(folder, originalName, resolvedName) {
   map.set(key, list)
 }
 
+function queryFolderFilesWithFallback_(folder, searchQuery, state) {
+  const canSearch = folder && typeof folder.searchFiles === 'function'
+  const canList = folder && typeof folder.getFiles === 'function'
+  if (!folder || (!canSearch && !canList)) return null
+  if (canSearch) {
+    try {
+      return folder.searchFiles(searchQuery)
+    } catch (searchErr) {
+      state.lastLookupError = searchErr
+      if (!canList) {
+        state.incompleteLookup = true
+        return null
+      }
+    }
+  }
+  try {
+    return folder.getFiles()
+  } catch (listErr) {
+    state.incompleteLookup = true
+    state.lastLookupError = listErr
+    return null
+  }
+}
+
 /**
  * Collects candidate existing Drive files for duplicate comparison, including both
- * exact filename matches (`getFilesByName(fileName)`) and conflict-renamed variants
- * (`stem_<timestamp>.ext`) when `folder.getFiles()` is available.
+ * exact filename matches (`getFilesByName(fileName)`), conflict-renamed variants
+ * (`stem_<timestamp>.ext` / `stem (vN).ext`), and files whose `Original-Filename:`
+ * description matches an alternate raw attachment name.
  *
  * @param {Object} folder - Drive folder
- * @param {string} fileName - Original attachment filename
+ * @param {string} fileName - Original or canonical attachment filename
+ * @param {string[]} [alternateNames] - Alternate raw filenames to match
  * @returns {{ hasNext: function(): boolean, next: function(): Object }} Iterator over candidate files
  */
-function collectCandidateDriveFiles_(folder, fileName) {
+function collectCandidateDriveFiles_(folder, fileName, alternateNames) {
   const items = []
   const seenRefs = new Set()
+  const state = { incompleteLookup: false, lastLookupError: null }
 
   function addFromIterator(iter, filterFn) {
     if (!iter || typeof iter.hasNext !== 'function') return
@@ -4344,56 +4899,111 @@ function collectCandidateDriveFiles_(folder, fileName) {
     }
   }
 
-  if (folder && typeof folder.getFilesByName === 'function') {
-    addFromIterator(folder.getFilesByName(fileName))
-    if (FOLDER_FILENAME_ALIASES_ && fileName) {
-      const aliasMap = FOLDER_FILENAME_ALIASES_.get(folder)
-      const aliases = aliasMap
-        ? aliasMap.get(String(fileName).trim().toLowerCase())
-        : null
-      if (aliases) {
-        for (let a = 0; a < aliases.length; a++) {
-          addFromIterator(folder.getFilesByName(aliases[a]))
+  const nameList = []
+  if (fileName) nameList.push(String(fileName).trim())
+  const altLowerSet = new Set()
+  if (Array.isArray(alternateNames)) {
+    for (let i = 0; i < alternateNames.length; i++) {
+      const alt = String(alternateNames[i] || '').trim()
+      if (alt) {
+        altLowerSet.add(alt.toLowerCase())
+        if (nameList.indexOf(alt) === -1) {
+          nameList.push(alt)
         }
       }
     }
   }
 
-  const canSearch = folder && typeof folder.searchFiles === 'function'
-  if (
-    folder &&
-    (canSearch || typeof folder.getFiles === 'function') &&
-    fileName
-  ) {
-    const clean = String(fileName).trim()
+  for (let n = 0; n < nameList.length; n++) {
+    const clean = nameList[n]
+    if (folder && typeof folder.getFilesByName === 'function') {
+      try {
+        addFromIterator(folder.getFilesByName(clean))
+        if (FOLDER_FILENAME_ALIASES_) {
+          const aliasMap = FOLDER_FILENAME_ALIASES_.get(folder)
+          const aliases = aliasMap ? aliasMap.get(clean.toLowerCase()) : null
+          if (aliases) {
+            for (let a = 0; a < aliases.length; a++) {
+              addFromIterator(folder.getFilesByName(aliases[a]))
+            }
+          }
+        }
+      } catch (exactErr) {
+        state.incompleteLookup = true
+        state.lastLookupError = exactErr
+      }
+    }
+
     const dotIdx = clean.lastIndexOf('.')
     const stem = (dotIdx > 0 ? clean.slice(0, dotIdx) : clean).toLowerCase()
     const ext = dotIdx > 0 ? clean.slice(dotIdx).toLowerCase() : ''
-
-    // Prefer a targeted Drive query over enumerating every file in the folder,
-    // which grows unbounded as taxonomy folders accumulate documents.
-    const candidates = canSearch
-      ? folder.searchFiles(
-          "title contains '" +
-            (stem + '_').replace(/\\/g, '\\\\').replace(/'/g, "\\'") +
-            "'"
+    const candidates = queryFolderFilesWithFallback_(
+      folder,
+      "title contains '" +
+        stem.replace(/\\/g, '\\\\').replace(/'/g, "\\'") +
+        "'",
+      state
+    )
+    if (candidates) {
+      addFromIterator(candidates, function (f) {
+        const fName = (
+          typeof f.getName === 'function' ? f.getName() : f.name || ''
+        ).toLowerCase()
+        if (!fName) return false
+        if (fName === clean.toLowerCase()) return true
+        if (ext && !fName.endsWith(ext)) return false
+        const fStem = ext ? fName.slice(0, fName.length - ext.length) : fName
+        return (
+          fName.startsWith(stem + '_') ||
+          (fStem.startsWith(stem + ' (v') && /\s\(v\d+\)$/.test(fStem))
         )
-      : folder.getFiles()
+      })
+    }
+  }
 
-    addFromIterator(candidates, function (f) {
-      const fName = (
-        typeof f.getName === 'function' ? f.getName() : f.name || ''
-      ).toLowerCase()
-      if (!fName) return false
-      if (fName === clean.toLowerCase()) return true
-      return fName.startsWith(stem + '_') && (ext === '' || fName.endsWith(ext))
-    })
+  if (folder && altLowerSet.size > 0) {
+    const origCandidates = queryFolderFilesWithFallback_(
+      folder,
+      "fullText contains 'Original-Filename:'",
+      state
+    )
+    if (origCandidates) {
+      addFromIterator(origCandidates, function (f) {
+        const desc =
+          typeof f.getDescription === 'function'
+            ? f.getDescription()
+            : f.description || ''
+        if (!desc) return false
+        const lines = String(desc).split(/\r?\n/)
+        for (let i = 0; i < lines.length; i++) {
+          const trimmedLine = lines[i].trim()
+          if (trimmedLine.toLowerCase().startsWith('original-filename:')) {
+            const origVal = trimmedLine
+              .slice('original-filename:'.length)
+              .trim()
+              .toLowerCase()
+            if (origVal && altLowerSet.has(origVal)) {
+              return true
+            }
+          }
+        }
+        return false
+      })
+    }
+  }
+
+  if (items.length === 0 && state.incompleteLookup && state.lastLookupError) {
+    throw state.lastLookupError
   }
 
   let idx = 0
   return {
     hasNext: function () {
-      return idx < items.length
+      if (idx < items.length) return true
+      if (state.incompleteLookup && state.lastLookupError) {
+        throw state.lastLookupError
+      }
+      return false
     },
     next: function () {
       return items[idx++]
@@ -4467,46 +5077,22 @@ function isDuplicateAttachment(existingFiles, newFileBlob, helperFns) {
 
 /**
  * Resolves naming conflicts for attachments. If a file of the same name exists
- * with different content, appends a timestamp before the extension.
+ * with different content, appends ` (v2)`, ` (v3)`, ... before the extension.
  *
  * @param {Object} folder - Target Drive folder
  * @param {string} fileName - Attachment filename
  * @param {Object} newFileBlob - Blob being saved
- * @param {Object} [options] - Injected GAS services ({ Utilities, Session })
+ * @param {Object} [_options] - Unused legacy options parameter (kept for signature stability)
  * @returns {string} Safe filename
  */
-function resolveAttachmentName(folder, fileName, newFileBlob, options) {
-  const existingFiles =
-    folder && typeof folder.getFilesByName === 'function'
-      ? folder.getFilesByName(fileName)
-      : null
-  if (
-    !existingFiles ||
-    typeof existingFiles.hasNext !== 'function' ||
-    !existingFiles.hasNext()
-  ) {
+function resolveAttachmentName(folder, fileName, newFileBlob, _options) {
+  const finalName = nextVersionedDriveFilename(folder, fileName)
+  if (finalName === null) {
+    throw new Error('Attachment version limit exhausted for ' + fileName)
+  }
+  if (finalName === fileName) {
     return fileName
   }
-
-  const utils =
-    options?.Utilities || (typeof Utilities !== 'undefined' ? Utilities : null)
-  const session =
-    options?.Session || (typeof Session !== 'undefined' ? Session : null)
-
-  let timeTag =
-    utils &&
-    session &&
-    typeof utils.formatDate === 'function' &&
-    typeof session.getScriptTimeZone === 'function'
-      ? utils.formatDate(new Date(), session.getScriptTimeZone(), '_HHmmssSSS')
-      : '_' + Date.now()
-
-  if (typeof timeTag === 'string' && !timeTag.startsWith('_')) {
-    timeTag = '_' + timeTag.replace(/[^a-zA-Z0-9]/g, '')
-  }
-
-  const renamed = fileName.replace(/(\.[\w-]+)$/i, timeTag + '$1')
-  const finalName = renamed === fileName ? fileName + timeTag : renamed
 
   if (newFileBlob && typeof newFileBlob.setName === 'function') {
     newFileBlob.setName(finalName)
@@ -4746,6 +5332,730 @@ function unzipExistingDriveArchive(fileIdOrName, targetFolder, services) {
   })
 }
 
+function recordAndRepairDuplicateAttachment_(
+  duplicateFile,
+  dupThreadId,
+  msg,
+  canonicalDomain,
+  subLabel,
+  services
+) {
+  withDriveAttachmentLock_(services, function () {
+    // Record this thread as a co-owner so realigning the original thread
+    // copies rather than moves the shared file.
+    recordDriveFileCoOwner_(duplicateFile, dupThreadId)
+    let dupDesc = ''
+    try {
+      dupDesc =
+        typeof duplicateFile.getDescription === 'function'
+          ? duplicateFile.getDescription() || ''
+          : ''
+    } catch (descErr) {
+      console.warn(
+        '[persistCanonicalAttachmentsToDrive] Could not read duplicate description for repair: ' +
+          descErr.message
+      )
+      return
+    }
+    if (!dupDesc || !dupDesc.includes('[AI_INDEXED]')) {
+      return
+    }
+    const dupFrom =
+      msg && typeof msg.getFrom === 'function' ? msg.getFrom() : ''
+    const dupOrg = dupFrom ? extractSenderOrg_(dupFrom) : ''
+    const dupDateObj =
+      msg && typeof msg.getDate === 'function' ? msg.getDate() : null
+    const dupDocDate =
+      dupDateObj instanceof Date && !Number.isNaN(dupDateObj.getTime())
+        ? formatMessageDocDate_(dupDateObj, services)
+        : ''
+    repairIndexedFileProperties_(
+      duplicateFile,
+      dupDesc,
+      {
+        ai_indexed: 'v2',
+        ai_domain: canonicalDomain,
+        ai_sublabel: subLabel,
+        ai_org: dupOrg,
+        ai_doc_date: dupDocDate,
+        ai_thread_id: dupThreadId,
+      },
+      dupThreadId,
+      services
+    )
+  })
+}
+
+function findExistingBackfillAttachment_(
+  targetFolder,
+  targetName,
+  altNames,
+  newFileBlob,
+  helperFns
+) {
+  if (!targetFolder) return null
+  const existingFiles = collectCandidateDriveFiles_(
+    targetFolder,
+    targetName,
+    altNames
+  )
+  return findMatchingDuplicateFile_(existingFiles, newFileBlob, helperFns)
+}
+
+function resolveLegacySubfolderCandidates_(
+  domain,
+  subLabel,
+  excludeSubfolder,
+  cfg
+) {
+  if (!domain) return []
+  const variants = [
+    cfg,
+    Object.assign({}, cfg, { customSublabelFolderMap: null }),
+    Object.assign({}, cfg, { allowDynamicSubfolders: true }),
+    Object.assign({}, cfg, {
+      customSublabelFolderMap: null,
+      allowDynamicSubfolders: true,
+    }),
+    Object.assign({}, cfg, {
+      customSublabelFolderMap: null,
+      preV2Routing: true,
+      allowDynamicSubfolders: true,
+    }),
+  ]
+  const candidates = []
+  for (let i = 0; i < variants.length; i++) {
+    const sf = resolveTaxonomySubfolderName(domain, subLabel, variants[i])
+    if (
+      sf &&
+      candidates.indexOf(sf) === -1 &&
+      (!excludeSubfolder || sf !== excludeSubfolder)
+    ) {
+      candidates.push(sf)
+    }
+  }
+  return candidates
+}
+
+function resolveBackfillLegacyFolders_(
+  canonicalDomain,
+  subLabel,
+  subfolderName,
+  drive,
+  cfg,
+  folderCache
+) {
+  const legacyNames = resolveLegacySubfolderCandidates_(
+    canonicalDomain,
+    subLabel,
+    subfolderName,
+    cfg
+  )
+  const result = []
+  for (let i = 0; i < legacyNames.length; i++) {
+    const legacySub = legacyNames[i]
+    const cacheKey = `${canonicalDomain}::legacy::${legacySub}`
+    let legacyFolder = folderCache[cacheKey]
+    if (legacyFolder === undefined) {
+      legacyFolder = findDriveTaxonomyFolder_(
+        canonicalDomain,
+        legacySub,
+        drive,
+        driveRootOptions_(cfg)
+      )
+      folderCache[cacheKey] = legacyFolder
+    }
+    if (legacyFolder) {
+      result.push({ subfolder: legacySub, folder: legacyFolder })
+    }
+  }
+  return result
+}
+
+function findMatchingAuditAttachmentInFolder_(folder, lookupOpts) {
+  if (!folder) return null
+  const candidates = collectCandidateDriveFiles_(
+    folder,
+    lookupOpts.canonicalAttName,
+    lookupOpts.altNames
+  )
+  while (
+    candidates &&
+    typeof candidates.hasNext === 'function' &&
+    candidates.hasNext()
+  ) {
+    const candidate = candidates.next()
+    if (
+      doesDriveFileMatchThreadAttachment_(
+        candidate,
+        lookupOpts.att,
+        lookupOpts.threadId,
+        lookupOpts.auditHelperFns
+      )
+    ) {
+      return candidate
+    }
+  }
+  return null
+}
+
+function findAuditAttachmentAcrossFolders_(auditCtx, lookupOpts) {
+  const rootOpts = driveRootOptions_(auditCtx.config)
+  const targetFolder = findDriveTaxonomyFolder_(
+    auditCtx.domain,
+    auditCtx.subfolderName,
+    auditCtx.driveApp,
+    rootOpts
+  )
+  const inTarget = findMatchingAuditAttachmentInFolder_(
+    targetFolder,
+    lookupOpts
+  )
+  if (inTarget) return inTarget
+  const legacySubs = resolveLegacySubfolderCandidates_(
+    auditCtx.domain,
+    auditCtx.subLabel,
+    auditCtx.subfolderName,
+    auditCtx.config
+  )
+  for (let i = 0; i < legacySubs.length; i++) {
+    const legacyFolder = findDriveTaxonomyFolder_(
+      auditCtx.domain,
+      legacySubs[i],
+      auditCtx.driveApp,
+      rootOpts
+    )
+    const inLegacy = findMatchingAuditAttachmentInFolder_(
+      legacyFolder,
+      lookupOpts
+    )
+    if (inLegacy) return inLegacy
+  }
+  return null
+}
+
+function relocateLegacyBackfillFileIfOwned_(
+  legacyFile,
+  relocateOpts,
+  services
+) {
+  const targetFolder = relocateOpts.targetFolder
+  if (!targetFolder || typeof legacyFile.moveTo !== 'function') return false
+  return withDriveAttachmentLock_(services, function () {
+    const isShared =
+      typeof legacyFile.makeCopy === 'function' &&
+      isDriveFileSharedWithOtherThreads_(legacyFile, relocateOpts.threadId)
+    if (isShared) return false
+    const curName =
+      typeof legacyFile.getName === 'function'
+        ? legacyFile.getName()
+        : relocateOpts.rawAttName || ''
+    const destName = curName
+      ? resolveAttachmentName(targetFolder, curName, legacyFile, services)
+      : ''
+    if (
+      relocateOpts.rawAttName &&
+      destName &&
+      destName !== relocateOpts.rawAttName
+    ) {
+      registerFolderFileNameAlias_(
+        targetFolder,
+        relocateOpts.rawAttName,
+        destName
+      )
+    }
+    if (destName && destName !== curName) {
+      renameDriveEntityForRelocation_(legacyFile, destName)
+    }
+    legacyFile.moveTo(targetFolder)
+    const effectiveZipName = (
+      destName ||
+      curName ||
+      relocateOpts.rawAttName ||
+      ''
+    ).toLowerCase()
+    if (relocateOpts.sourceFolder && effectiveZipName.endsWith('.zip')) {
+      const oldZipStem = curName.replace(/\.zip$/i, '')
+      const destZipStem = (destName || curName).replace(/\.zip$/i, '')
+      relocateZipExtractedFolder_(
+        relocateOpts.sourceFolder,
+        targetFolder,
+        oldZipStem,
+        destZipStem,
+        false
+      )
+    }
+    return true
+  })
+}
+
+function pushUniqueZipStem_(stems, rawZipName) {
+  const clean = String(rawZipName || '').trim()
+  if (!clean.toLowerCase().endsWith('.zip')) return
+  const stem = clean.slice(0, -4)
+  if (stem && stems.indexOf(stem) === -1) {
+    stems.push(stem)
+  }
+}
+
+function collectCandidateLegacyZipStems_(
+  foundZipFile,
+  destZipStem,
+  lookupSpec
+) {
+  const stems = []
+  if (destZipStem) {
+    stems.push(destZipStem)
+    const unversioned = destZipStem.replace(/ \(v\d+\)$/i, '')
+    if (unversioned && stems.indexOf(unversioned) === -1) {
+      stems.push(unversioned)
+    }
+  }
+  const desc =
+    typeof foundZipFile.getDescription === 'function'
+      ? foundZipFile.getDescription() || ''
+      : ''
+  const parsedOrig = desc ? parseStoredAiDescription_(desc).originalName : ''
+  pushUniqueZipStem_(stems, parsedOrig)
+  pushUniqueZipStem_(stems, lookupSpec && lookupSpec.fileName)
+  pushUniqueZipStem_(stems, lookupSpec && lookupSpec.targetName)
+  return stems
+}
+
+function hasZipArchiveWithStemInFolder_(folder, stem) {
+  if (!folder || !stem || typeof folder.getFilesByName !== 'function') {
+    return false
+  }
+  const iter = folder.getFilesByName(stem + '.zip')
+  return Boolean(iter && typeof iter.hasNext === 'function' && iter.hasNext())
+}
+
+function retryStemsInLegacyFolder_(
+  legacyFolder,
+  targetFolder,
+  stems,
+  destZipStem
+) {
+  for (let j = 0; j < stems.length; j++) {
+    const stem = stems[j]
+    if (!hasZipArchiveWithStemInFolder_(legacyFolder, stem)) {
+      relocateZipExtractedFolder_(
+        legacyFolder,
+        targetFolder,
+        stem,
+        destZipStem,
+        false
+      )
+    }
+  }
+}
+
+function retryOrphanedLegacyZipCompanion_(
+  foundFile,
+  targetFolder,
+  legacyFolders,
+  lookupSpec,
+  services
+) {
+  if (
+    lookupSpec.isDryRun ||
+    !targetFolder ||
+    !legacyFolders ||
+    legacyFolders.length === 0
+  ) {
+    return
+  }
+  const curZipName =
+    typeof foundFile.getName === 'function' ? foundFile.getName() || '' : ''
+  if (!curZipName.toLowerCase().endsWith('.zip')) return
+  const destZipStem = curZipName.slice(0, -4)
+  const stems = collectCandidateLegacyZipStems_(
+    foundFile,
+    destZipStem,
+    lookupSpec
+  )
+  withDriveAttachmentLock_(services, function () {
+    if (isDriveFileSharedWithOtherThreads_(foundFile, lookupSpec.threadId)) {
+      return
+    }
+    for (let i = 0; i < legacyFolders.length; i++) {
+      retryStemsInLegacyFolder_(
+        legacyFolders[i].folder,
+        targetFolder,
+        stems,
+        destZipStem
+      )
+    }
+  })
+}
+
+function findBackfillAttachmentAcrossFolders_(
+  targetFolder,
+  legacyFolders,
+  lookupSpec,
+  services
+) {
+  const foundInTarget = findExistingBackfillAttachment_(
+    targetFolder,
+    lookupSpec.targetName,
+    lookupSpec.altNames,
+    lookupSpec.newFileBlob,
+    lookupSpec.helperFns
+  )
+  if (foundInTarget) {
+    retryOrphanedLegacyZipCompanion_(
+      foundInTarget,
+      targetFolder,
+      legacyFolders,
+      lookupSpec,
+      services
+    )
+    return { file: foundInTarget, effectiveSubfolder: null }
+  }
+  for (let i = 0; i < legacyFolders.length; i++) {
+    const entry = legacyFolders[i]
+    const matched = findExistingBackfillAttachment_(
+      entry.folder,
+      lookupSpec.targetName,
+      lookupSpec.altNames,
+      lookupSpec.newFileBlob,
+      lookupSpec.helperFns
+    )
+    if (!matched) continue
+    if (!lookupSpec.isDryRun) {
+      const moved = relocateLegacyBackfillFileIfOwned_(
+        matched,
+        {
+          sourceFolder: entry.folder,
+          targetFolder: targetFolder,
+          threadId: lookupSpec.threadId,
+          rawAttName: lookupSpec.fileName,
+        },
+        services
+      )
+      return {
+        file: matched,
+        effectiveSubfolder: moved ? null : entry.subfolder,
+      }
+    }
+    return { file: matched, effectiveSubfolder: entry.subfolder }
+  }
+  return { file: null, effectiveSubfolder: null }
+}
+
+function pushBackfillReportItem_(report, itemCtx, status, extra) {
+  const row = {
+    threadId: itemCtx.threadId,
+    subject: itemCtx.subject,
+    fileName: itemCtx.fileName,
+    fileSizeKb: itemCtx.fileSizeKb,
+    mimeType: itemCtx.mimeType,
+    extension: itemCtx.ext,
+    domain: itemCtx.canonicalDomain,
+    subfolder: itemCtx.subfolder,
+    status: status,
+  }
+  if (extra && extra.error) {
+    row.error = extra.error
+  }
+  report.items.push(row)
+}
+
+function extractBackfillAttachmentMetrics_(att, msg, subject, services) {
+  const fileName =
+    typeof att.getName === 'function' ? att.getName() : att.name || 'unnamed'
+  const targetName = computeMessageAttachmentName_(
+    fileName,
+    msg,
+    subject,
+    services
+  )
+  const cleanName = targetName.trim()
+  const dotIndex = cleanName.lastIndexOf('.')
+  const ext =
+    dotIndex > 0 ? cleanName.slice(dotIndex + 1).toLowerCase() : 'other'
+
+  let fileSize = extractFileSize_(att)
+  if (!fileSize && typeof att.getBytes === 'function') {
+    const b = att.getBytes()
+    fileSize = b ? b.length : 0
+  }
+  const fileSizeKb = Math.round((fileSize / 1024) * 10) / 10
+  const mimeType =
+    typeof att.getContentType === 'function'
+      ? att.getContentType()
+      : att.contentType || ''
+
+  return {
+    fileName: fileName,
+    targetName: targetName,
+    ext: ext,
+    fileSizeKb: fileSizeKb,
+    mimeType: mimeType,
+    newFileBlob: typeof att.copyBlob === 'function' ? att.copyBlob() : att,
+    altNames: targetName !== fileName ? [fileName] : undefined,
+  }
+}
+
+function recordThreadLookupErrorItems_(
+  report,
+  eligibleAtts,
+  threadCtx,
+  services,
+  errMessage
+) {
+  report.threadsWithEligibleAttachments++
+  eligibleAtts.forEach((item) => {
+    report.totalEligibleAttachments++
+    const meta = extractBackfillAttachmentMetrics_(
+      item.att,
+      item.msg,
+      threadCtx.subject,
+      services
+    )
+    report.eligibleByType[meta.ext] = (report.eligibleByType[meta.ext] || 0) + 1
+    pushBackfillReportItem_(
+      report,
+      {
+        threadId: threadCtx.threadId,
+        subject: threadCtx.subject,
+        fileName: meta.fileName,
+        fileSizeKb: meta.fileSizeKb,
+        mimeType: meta.mimeType,
+        ext: meta.ext,
+        canonicalDomain: threadCtx.canonicalDomain,
+        subfolder: threadCtx.subfolderName,
+      },
+      'LOOKUP_ERROR',
+      { error: errMessage }
+    )
+  })
+}
+
+function isAlreadyIndexedSafe_(file) {
+  try {
+    const desc =
+      file && typeof file.getDescription === 'function'
+        ? file.getDescription() || ''
+        : ''
+    return Boolean(desc && desc.includes('[AI_INDEXED]'))
+  } catch {
+    return false
+  }
+}
+
+function repairIndexedFileUnderLock_(
+  foundFile,
+  liveDesc,
+  itemCtx,
+  report,
+  services
+) {
+  recordDriveFileCoOwner_(foundFile, itemCtx.threadId)
+  if (
+    repairIndexedFileProperties_(
+      foundFile,
+      liveDesc,
+      itemCtx.driveProps,
+      itemCtx.threadId,
+      services
+    ) === 'repaired'
+  ) {
+    report.propertiesRepaired++
+  }
+  report.alreadyStoredAndTagged++
+  pushBackfillReportItem_(report, itemCtx, 'ALREADY_STORED_AND_TAGGED')
+}
+
+function tagUntaggedFileUnderLock_(
+  foundFile,
+  liveDesc,
+  itemCtx,
+  report,
+  services
+) {
+  if (typeof foundFile.setDescription !== 'function') {
+    report.alreadyStoredUntagged++
+    pushBackfillReportItem_(report, itemCtx, 'TAG_ERROR', {
+      error: 'File description is not writable',
+    })
+    return
+  }
+  const nextDesc = liveDesc
+    ? liveDesc + '\n' + itemCtx.tagBlock
+    : itemCtx.tagBlock
+  foundFile.setDescription(nextDesc)
+  recordDriveFileCoOwner_(foundFile, itemCtx.threadId)
+  if (typeof foundFile.getId === 'function') {
+    setDriveApiPropertiesSafe_(foundFile.getId(), itemCtx.driveProps, services)
+  }
+  report.alreadyStoredUntagged++
+  report.taggedCount++
+  pushBackfillReportItem_(report, itemCtx, 'TAGGED_EXISTING')
+}
+
+function reconcileFoundBackfillFileLive_(foundFile, itemCtx, report, services) {
+  let sawIndexed = null
+  try {
+    withDriveAttachmentLock_(services, function () {
+      const liveDesc =
+        typeof foundFile.getDescription === 'function'
+          ? foundFile.getDescription() || ''
+          : ''
+      sawIndexed = liveDesc.includes('[AI_INDEXED]')
+      if (sawIndexed) {
+        repairIndexedFileUnderLock_(
+          foundFile,
+          liveDesc,
+          itemCtx,
+          report,
+          services
+        )
+        return
+      }
+      tagUntaggedFileUnderLock_(foundFile, liveDesc, itemCtx, report, services)
+    })
+  } catch (err) {
+    const alreadyIndexed =
+      sawIndexed !== null ? sawIndexed : isAlreadyIndexedSafe_(foundFile)
+    if (alreadyIndexed) {
+      console.warn(
+        '[auditAndBackfillCanonicalAttachments] Could not repair properties: ' +
+          err.message
+      )
+      report.alreadyStoredAndTagged++
+      pushBackfillReportItem_(report, itemCtx, 'ALREADY_STORED_AND_TAGGED')
+      return
+    }
+    report.alreadyStoredUntagged++
+    pushBackfillReportItem_(report, itemCtx, 'TAG_ERROR', {
+      error: err.message,
+    })
+  }
+}
+
+function createOrReconcileMissingBackfillFileLive_(
+  targetFolder,
+  legacyFolders,
+  lookupSpec,
+  itemCtx,
+  report,
+  services
+) {
+  try {
+    withDriveAttachmentLock_(services, function () {
+      const recheck = findBackfillAttachmentAcrossFolders_(
+        targetFolder,
+        legacyFolders,
+        lookupSpec,
+        services
+      )
+      if (recheck && recheck.file) {
+        const liveItemCtx = recheck.effectiveSubfolder
+          ? Object.assign({}, itemCtx, {
+              subfolder: recheck.effectiveSubfolder,
+            })
+          : itemCtx
+        reconcileFoundBackfillFileLive_(
+          recheck.file,
+          liveItemCtx,
+          report,
+          services
+        )
+        return
+      }
+      if (
+        itemCtx.targetName !== itemCtx.fileName &&
+        lookupSpec.newFileBlob &&
+        typeof lookupSpec.newFileBlob.setName === 'function'
+      ) {
+        lookupSpec.newFileBlob.setName(itemCtx.targetName)
+      }
+      const finalName = resolveAttachmentName(
+        targetFolder,
+        itemCtx.targetName,
+        lookupSpec.newFileBlob,
+        services
+      )
+      const createdFile = targetFolder.createFile(lookupSpec.newFileBlob)
+      if (createdFile && typeof createdFile.setDescription === 'function') {
+        createdFile.setDescription(itemCtx.tagBlock)
+      }
+      if (createdFile && typeof createdFile.getId === 'function') {
+        setDriveApiPropertiesSafe_(
+          createdFile.getId(),
+          itemCtx.driveProps,
+          services
+        )
+      }
+      report.missingFromDrive++
+      report.backfilledCount++
+      pushBackfillReportItem_(
+        report,
+        Object.assign({}, itemCtx, { fileName: finalName }),
+        'BACKFILLED_TO_DRIVE'
+      )
+    })
+  } catch (saveErr) {
+    report.missingFromDrive++
+    pushBackfillReportItem_(report, itemCtx, 'BACKFILL_ERROR', {
+      error: saveErr.message,
+    })
+  }
+}
+
+function relocateMatchedAttachmentFile_(
+  fileToMove,
+  attName,
+  newFolder,
+  newDomain,
+  newSubLabel,
+  threadId,
+  relocServices
+) {
+  return withDriveAttachmentLock_(relocServices, function () {
+    const oldFileName =
+      typeof fileToMove.getName === 'function' ? fileToMove.getName() : attName
+    const isShared =
+      typeof fileToMove.makeCopy === 'function' &&
+      isDriveFileSharedWithOtherThreads_(fileToMove, threadId)
+    const destFileName = resolveAttachmentName(
+      newFolder,
+      oldFileName,
+      !isShared ? fileToMove : null,
+      relocServices
+    )
+    if (destFileName !== attName) {
+      registerFolderFileNameAlias_(newFolder, attName, destFileName)
+    }
+    let destFile = null
+    if (isShared) {
+      // Shared via cross-thread dedup: keep the source for the
+      // other thread(s) and place a copy in the new folder.
+      destFile = fileToMove.makeCopy(destFileName, newFolder)
+    } else {
+      if (destFileName !== oldFileName) {
+        renameDriveEntityForRelocation_(fileToMove, destFileName)
+      }
+      fileToMove.moveTo(newFolder)
+      destFile = fileToMove
+    }
+    if (destFile) {
+      refreshRelocatedFileClassification_(
+        destFile,
+        newDomain,
+        newSubLabel,
+        relocServices
+      )
+    }
+    return {
+      oldFileName: oldFileName,
+      destFileName: destFileName,
+      isShared: isShared,
+    }
+  })
+}
+
 /**
  * Flags an attachment result array as incomplete (non-enumerable `hadErrors`)
  * so callers can durably queue the thread for retry instead of marking it Processed.
@@ -4812,7 +6122,11 @@ function persistCanonicalAttachmentsToDrive(
   const canonicalDomain =
     classification.canonicalDomain || classification.canonical_label
   const subLabel = classification.subLabel || ''
-  const subfolderName = resolveTaxonomySubfolderName(canonicalDomain, subLabel)
+  const subfolderName = resolveTaxonomySubfolderName(
+    canonicalDomain,
+    subLabel,
+    config
+  )
 
   let targetFolder
   try {
@@ -4858,14 +6172,22 @@ function persistCanonicalAttachmentsToDrive(
 
       const fileName =
         typeof att.getName === 'function' ? att.getName() : att.name
-      let finalName = fileName
+      const targetName = computeMessageAttachmentName_(
+        fileName,
+        msg,
+        subject,
+        services
+      )
+      let finalName = targetName
 
       try {
         const newFileBlob =
           typeof att.copyBlob === 'function' ? att.copyBlob() : att
+        const altNames = targetName !== fileName ? [fileName] : undefined
         const existingFiles = collectCandidateDriveFiles_(
           targetFolder,
-          fileName
+          targetName,
+          altNames
         )
 
         const duplicateFile = findMatchingDuplicateFile_(
@@ -4878,13 +6200,17 @@ function persistCanonicalAttachmentsToDrive(
             '[persistCanonicalAttachmentsToDrive] Skipped exact duplicate attachment: ' +
               fileName
           )
-          // Record this thread as a co-owner so realigning the original thread
-          // copies rather than moves the shared file.
-          recordDriveFileCoOwner_(
-            duplicateFile,
+          const dupThreadId =
             typeof thread.getId === 'function'
               ? thread.getId()
               : thread.id || ''
+          recordAndRepairDuplicateAttachment_(
+            duplicateFile,
+            dupThreadId,
+            msg,
+            canonicalDomain,
+            subLabel,
+            services
           )
           // Still report the already-saved file so retry completion can index every
           // attachment in the thread, not only newly uploaded ones.
@@ -4932,9 +6258,16 @@ function persistCanonicalAttachmentsToDrive(
           return
         }
 
+        if (
+          targetName !== fileName &&
+          newFileBlob &&
+          typeof newFileBlob.setName === 'function'
+        ) {
+          newFileBlob.setName(targetName)
+        }
         finalName = resolveAttachmentName(
           targetFolder,
-          fileName,
+          targetName,
           newFileBlob,
           services
         )
@@ -4963,19 +6296,28 @@ function persistCanonicalAttachmentsToDrive(
                 "yyyy-MM-dd'T'HH:mm:ss'Z'"
               )
             : new Date().toISOString()
-        const tagBlock =
-          '[AI_INDEXED] ' +
-          tagDate +
-          '\nDomain: ' +
-          canonicalDomain +
-          '\nSub-label: ' +
-          (classification.subLabel || '') +
-          '\nSource: Gmail Attachment' +
-          '\nThread-ID: ' +
-          (typeof thread.getId === 'function'
-            ? thread.getId()
-            : thread.id || '') +
-          (subject ? '\nEmail-Subject: ' + subject : '')
+        const threadId =
+          typeof thread.getId === 'function' ? thread.getId() : thread.id || ''
+        const fromHeader =
+          typeof msg.getFrom === 'function' ? msg.getFrom() : ''
+        const orgName = fromHeader ? extractSenderOrg_(fromHeader) : ''
+        const msgDateObj =
+          typeof msg.getDate === 'function' ? msg.getDate() : null
+        const docDate =
+          msgDateObj instanceof Date && !Number.isNaN(msgDateObj.getTime())
+            ? formatMessageDocDate_(msgDateObj, services)
+            : ''
+        const tagBlock = formatAiDescriptionBlock_({
+          indexedAt: tagDate,
+          domain: canonicalDomain,
+          subLabel: classification.subLabel || '',
+          source: 'Gmail Attachment',
+          org: orgName,
+          docDate: docDate,
+          threadId: threadId,
+          subject: subject,
+          originalName: targetName !== fileName ? fileName : '',
+        })
 
         if (typeof file.setDescription === 'function') {
           try {
@@ -4984,6 +6326,18 @@ function persistCanonicalAttachmentsToDrive(
             // Non-blocking metadata description tagging
           }
         }
+        setDriveApiPropertiesSafe_(
+          fileId,
+          {
+            ai_indexed: 'v2',
+            ai_domain: canonicalDomain,
+            ai_sublabel: classification.subLabel || '',
+            ai_org: orgName,
+            ai_doc_date: docDate,
+            ai_thread_id: threadId,
+          },
+          services
+        )
 
         savedFiles.push({
           name: typeof file.getName === 'function' ? file.getName() : finalName,
@@ -5193,6 +6547,7 @@ function auditAndBackfillCanonicalAttachments(options, config, services) {
     missingFromDrive: 0,
     backfilledCount: 0,
     taggedCount: 0,
+    propertiesRepaired: 0,
     dryRun: isDryRun,
     items: [],
   }
@@ -5253,7 +6608,8 @@ function auditAndBackfillCanonicalAttachments(options, config, services) {
       ''
     const subfolderName = resolveTaxonomySubfolderName(
       canonicalDomain,
-      subLabel
+      subLabel,
+      cfg
     )
 
     const msgs =
@@ -5274,7 +6630,7 @@ function auditAndBackfillCanonicalAttachments(options, config, services) {
             (report.filteredByReason[reasonKey] || 0) + 1
           return
         }
-        eligibleAtts.push(att)
+        eligibleAtts.push({ att: att, msg: msg })
       })
     })
 
@@ -5313,168 +6669,177 @@ function auditAndBackfillCanonicalAttachments(options, config, services) {
       }
     }
 
+    let legacyFolders = []
+    try {
+      legacyFolders = resolveBackfillLegacyFolders_(
+        canonicalDomain,
+        subLabel,
+        subfolderName,
+        drive,
+        cfg,
+        folderCache
+      )
+    } catch (legacyErr) {
+      console.warn(
+        '[auditAndBackfillCanonicalAttachments] Legacy folder lookup failed for ' +
+          canonicalDomain +
+          '/' +
+          subfolderName +
+          ': ' +
+          legacyErr.message
+      )
+      recordThreadLookupErrorItems_(
+        report,
+        eligibleAtts,
+        {
+          threadId: threadId,
+          subject: subject,
+          canonicalDomain: canonicalDomain,
+          subfolderName: subfolderName,
+        },
+        services,
+        legacyErr.message
+      )
+      continue
+    }
+
     report.threadsWithEligibleAttachments++
 
-    eligibleAtts.forEach((att) => {
+    eligibleAtts.forEach((item) => {
+      const msg = item.msg
       report.totalEligibleAttachments++
-      const fileName =
-        typeof att.getName === 'function'
-          ? att.getName()
-          : att.name || 'unnamed'
-      const cleanName = fileName.trim()
-      const dotIndex = cleanName.lastIndexOf('.')
-      const ext =
-        dotIndex > 0 ? cleanName.slice(dotIndex + 1).toLowerCase() : 'other'
-      report.eligibleByType[ext] = (report.eligibleByType[ext] || 0) + 1
-
-      let fileSize = extractFileSize_(att)
-      if (!fileSize && typeof att.getBytes === 'function') {
-        const b = att.getBytes()
-        fileSize = b ? b.length : 0
-      }
-      const fileSizeKb = Math.round((fileSize / 1024) * 10) / 10
-      const mimeType =
-        typeof att.getContentType === 'function'
-          ? att.getContentType()
-          : att.contentType || ''
-
-      const newFileBlob =
-        typeof att.copyBlob === 'function' ? att.copyBlob() : att
-
-      const existingFiles = targetFolder
-        ? collectCandidateDriveFiles_(targetFolder, fileName)
-        : null
-      const helperFns = {
-        getFileHash: getFileHash,
-        Utilities: utils,
-      }
-
-      const foundFile = findMatchingDuplicateFile_(
-        existingFiles,
-        newFileBlob,
-        helperFns
+      const metrics = extractBackfillAttachmentMetrics_(
+        item.att,
+        msg,
+        subject,
+        services
       )
+      report.eligibleByType[metrics.ext] =
+        (report.eligibleByType[metrics.ext] || 0) + 1
+
+      const lookupSpec = {
+        targetName: metrics.targetName,
+        fileName: metrics.fileName,
+        altNames: metrics.altNames,
+        newFileBlob: metrics.newFileBlob,
+        helperFns: {
+          getFileHash: getFileHash,
+          Utilities: utils,
+        },
+        threadId: threadId,
+        isDryRun: isDryRun,
+      }
+
+      let foundFile = null
+      let itemSubfolder = subfolderName
+      try {
+        const lookupMatch = findBackfillAttachmentAcrossFolders_(
+          targetFolder,
+          legacyFolders,
+          lookupSpec,
+          services
+        )
+        foundFile = lookupMatch.file
+        if (lookupMatch.effectiveSubfolder) {
+          itemSubfolder = lookupMatch.effectiveSubfolder
+        }
+      } catch (lookupErr) {
+        pushBackfillReportItem_(
+          report,
+          {
+            threadId: threadId,
+            subject: subject,
+            fileName: metrics.fileName,
+            fileSizeKb: metrics.fileSizeKb,
+            mimeType: metrics.mimeType,
+            ext: metrics.ext,
+            canonicalDomain: canonicalDomain,
+            subfolder: subfolderName,
+          },
+          'LOOKUP_ERROR',
+          { error: lookupErr.message }
+        )
+        return
+      }
 
       const tagDate =
         utils && typeof utils.formatDate === 'function'
           ? utils.formatDate(new Date(), 'GMT', "yyyy-MM-dd'T'HH:mm:ss'Z'")
           : new Date().toISOString()
-      const tagBlock =
-        '[AI_INDEXED] ' +
-        tagDate +
-        '\nDomain: ' +
-        canonicalDomain +
-        '\nSub-label: ' +
-        subLabel +
-        '\nSource: Gmail Attachment Backfill' +
-        '\nThread-ID: ' +
-        threadId +
-        '\nEmail-Subject: ' +
-        subject
+      const fromHeader =
+        msg && typeof msg.getFrom === 'function' ? msg.getFrom() : ''
+      const orgName = fromHeader ? extractSenderOrg_(fromHeader) : ''
+      const msgDateObj =
+        msg && typeof msg.getDate === 'function' ? msg.getDate() : null
+      const docDate =
+        msgDateObj instanceof Date && !Number.isNaN(msgDateObj.getTime())
+          ? formatMessageDocDate_(msgDateObj, services)
+          : ''
+      const tagBlock = formatAiDescriptionBlock_({
+        indexedAt: tagDate,
+        domain: canonicalDomain,
+        subLabel: subLabel,
+        source: 'Gmail Attachment Backfill',
+        org: orgName,
+        docDate: docDate,
+        threadId: threadId,
+        subject: subject,
+        originalName:
+          metrics.targetName !== metrics.fileName ? metrics.fileName : '',
+      })
+      const driveProps = {
+        ai_indexed: 'v2',
+        ai_domain: canonicalDomain,
+        ai_sublabel: subLabel,
+        ai_org: orgName,
+        ai_doc_date: docDate,
+        ai_thread_id: threadId,
+      }
+      const itemCtx = {
+        threadId: threadId,
+        subject: subject,
+        fileName: metrics.fileName,
+        targetName: metrics.targetName,
+        fileSizeKb: metrics.fileSizeKb,
+        mimeType: metrics.mimeType,
+        ext: metrics.ext,
+        canonicalDomain: canonicalDomain,
+        subfolder: itemSubfolder,
+        tagBlock: tagBlock,
+        driveProps: driveProps,
+      }
 
-      if (foundFile) {
+      if (foundFile && isDryRun) {
         const desc =
           typeof foundFile.getDescription === 'function'
             ? foundFile.getDescription()
             : ''
-
         if (desc && desc.includes('[AI_INDEXED]')) {
-          if (!isDryRun) {
-            recordDriveFileCoOwner_(foundFile, threadId)
-          }
           report.alreadyStoredAndTagged++
-          report.items.push({
-            threadId: threadId,
-            subject: subject,
-            fileName: fileName,
-            fileSizeKb: fileSizeKb,
-            mimeType: mimeType,
-            extension: ext,
-            domain: canonicalDomain,
-            subfolder: subfolderName,
-            status: 'ALREADY_STORED_AND_TAGGED',
-          })
+          pushBackfillReportItem_(report, itemCtx, 'ALREADY_STORED_AND_TAGGED')
         } else {
           report.alreadyStoredUntagged++
-          if (!isDryRun && typeof foundFile.setDescription === 'function') {
-            try {
-              const nextDesc = desc ? desc + '\n' + tagBlock : tagBlock
-              foundFile.setDescription(nextDesc)
-              recordDriveFileCoOwner_(foundFile, threadId)
-              report.taggedCount++
-            } catch {
-              // Non-blocking
-            }
-          }
-          report.items.push({
-            threadId: threadId,
-            subject: subject,
-            fileName: fileName,
-            fileSizeKb: fileSizeKb,
-            mimeType: mimeType,
-            extension: ext,
-            domain: canonicalDomain,
-            subfolder: subfolderName,
-            status: isDryRun ? 'STORED_BUT_UNTAGGED' : 'TAGGED_EXISTING',
-          })
+          pushBackfillReportItem_(report, itemCtx, 'STORED_BUT_UNTAGGED')
         }
-      } else {
-        report.missingFromDrive++
-        if (!isDryRun && targetFolder) {
-          try {
-            const finalName = resolveAttachmentName(
-              targetFolder,
-              fileName,
-              newFileBlob,
-              services
-            )
-            const createdFile = targetFolder.createFile(newFileBlob)
-            if (
-              createdFile &&
-              typeof createdFile.setDescription === 'function'
-            ) {
-              createdFile.setDescription(tagBlock)
-            }
-            report.backfilledCount++
-            report.items.push({
-              threadId: threadId,
-              subject: subject,
-              fileName: finalName,
-              fileSizeKb: fileSizeKb,
-              mimeType: mimeType,
-              extension: ext,
-              domain: canonicalDomain,
-              subfolder: subfolderName,
-              status: 'BACKFILLED_TO_DRIVE',
-            })
-          } catch (saveErr) {
-            report.items.push({
-              threadId: threadId,
-              subject: subject,
-              fileName: fileName,
-              fileSizeKb: fileSizeKb,
-              mimeType: mimeType,
-              extension: ext,
-              domain: canonicalDomain,
-              subfolder: subfolderName,
-              status: 'BACKFILL_ERROR',
-              error: saveErr.message,
-            })
-          }
-        } else {
-          report.items.push({
-            threadId: threadId,
-            subject: subject,
-            fileName: fileName,
-            fileSizeKb: fileSizeKb,
-            mimeType: mimeType,
-            extension: ext,
-            domain: canonicalDomain,
-            subfolder: subfolderName,
-            status: 'MISSING_FROM_DRIVE',
-          })
-        }
+        return
       }
+      if (foundFile) {
+        reconcileFoundBackfillFileLive_(foundFile, itemCtx, report, services)
+        return
+      }
+      if (!isDryRun && targetFolder) {
+        createOrReconcileMissingBackfillFileLive_(
+          targetFolder,
+          legacyFolders,
+          lookupSpec,
+          itemCtx,
+          report,
+          services
+        )
+        return
+      }
+      report.missingFromDrive++
+      pushBackfillReportItem_(report, itemCtx, 'MISSING_FROM_DRIVE')
     })
   }
 
@@ -5680,15 +7045,19 @@ function recordDriveFileCoOwner_(file, threadId) {
  * @param {string} threadId - Thread being realigned
  * @returns {boolean}
  */
+function isDescriptionSharedWithOtherThreads_(desc, threadId) {
+  const ids = String(desc || '').match(/Thread-ID: *(\S+)/g) || []
+  return ids.some(function (m) {
+    return m.replace(/Thread-ID: */, '') !== threadId
+  })
+}
+
 function isDriveFileSharedWithOtherThreads_(file, threadId) {
   const desc =
     typeof file.getDescription === 'function'
       ? file.getDescription() || ''
       : file.description || ''
-  const ids = desc.match(/Thread-ID: *(\S+)/g) || []
-  return ids.some(function (m) {
-    return m.replace(/Thread-ID: */, '') !== threadId
-  })
+  return isDescriptionSharedWithOtherThreads_(desc, threadId)
 }
 
 /**
@@ -5808,6 +7177,122 @@ function relocateZipExtractedFolder_(
  * @param {Object} [services] - Dependency injection for testing { GmailApp, Utilities, classifyFn }
  * @returns {Object} Report of reclassified threads
  */
+function refreshRelocatedFileClassification_(
+  destFile,
+  newDomain,
+  newSubLabel,
+  services
+) {
+  if (!destFile) return
+  if (
+    typeof destFile.getDescription === 'function' &&
+    typeof destFile.setDescription === 'function'
+  ) {
+    try {
+      const desc = destFile.getDescription() || ''
+      if (desc) {
+        let nextDesc = desc
+        if (newDomain && /^Domain:.*$/m.test(nextDesc)) {
+          nextDesc = nextDesc.replace(/^Domain:.*$/m, 'Domain: ' + newDomain)
+        }
+        if (newSubLabel !== undefined && /^Sub-label:.*$/m.test(nextDesc)) {
+          nextDesc = nextDesc.replace(
+            /^Sub-label:.*$/m,
+            'Sub-label: ' + (newSubLabel || '')
+          )
+        }
+        if (nextDesc !== desc) {
+          destFile.setDescription(nextDesc)
+        }
+      }
+    } catch {
+      // Non-blocking metadata description refresh
+    }
+  }
+  const destId = typeof destFile.getId === 'function' ? destFile.getId() : ''
+  if (destId) {
+    setDriveApiPropertiesSafe_(
+      destId,
+      {
+        ai_domain: newDomain || '',
+        ai_sublabel: newSubLabel ? newSubLabel : null,
+      },
+      services
+    )
+  }
+}
+
+function refreshSameFolderAttachmentsClassification_(
+  msgs,
+  threadId,
+  newDomain,
+  newSubLabel,
+  newSubfolder,
+  title,
+  drive,
+  cfg,
+  relocServices,
+  relocatedAtts
+) {
+  const sameFolder = findDriveTaxonomyFolder_(
+    newDomain,
+    newSubfolder,
+    drive,
+    driveRootOptions_(cfg)
+  )
+  if (!sameFolder) return
+  const helperFns = {
+    getFileHash: relocServices?.getFileHash || getFileHash,
+  }
+  msgs.forEach(function (msg) {
+    const atts = getMessageAttachments_(msg)
+    atts.forEach(function (att) {
+      if (
+        (relocatedAtts && relocatedAtts.has(att)) ||
+        !isEligibleAttachment(att)
+      ) {
+        return
+      }
+      const attName = typeof att.getName === 'function' ? att.getName() : ''
+      if (!attName) return
+      const canonicalAttName = computeMessageAttachmentName_(
+        attName,
+        msg,
+        title || '',
+        relocServices
+      )
+      const altNames = canonicalAttName !== attName ? [attName] : undefined
+      const existingFiles = collectCandidateDriveFiles_(
+        sameFolder,
+        canonicalAttName,
+        altNames
+      )
+      while (
+        existingFiles &&
+        typeof existingFiles.hasNext === 'function' &&
+        existingFiles.hasNext()
+      ) {
+        const cand = existingFiles.next()
+        if (
+          doesDriveFileMatchThreadAttachment_(cand, att, threadId, helperFns)
+        ) {
+          withDriveAttachmentLock_(relocServices, function () {
+            if (!isDriveFileSharedWithOtherThreads_(cand, threadId)) {
+              refreshRelocatedFileClassification_(
+                cand,
+                newDomain,
+                newSubLabel,
+                relocServices
+              )
+            }
+          })
+          break
+        }
+      }
+    })
+  })
+}
+
 function reclassifyThreadsByQuery(searchQuery, options, config, services) {
   const opts = Object.assign(
     { maxThreads: 20, dryRun: false, timeBudgetMs: 240000 },
@@ -6028,141 +7513,194 @@ function reclassifyThreadsByQuery(searchQuery, options, config, services) {
         (services && services.DriveApp) ||
         (typeof DriveApp !== 'undefined' ? DriveApp : null)
       if (drive && isCanonicalClassification(classification, cfg)) {
-        const oldSubfolder = oldDomain
-          ? resolveTaxonomySubfolderName(oldDomain, oldSubLabel)
-          : null
         const newSubfolder = resolveTaxonomySubfolderName(
           newDomain,
-          newSubLabel
+          newSubLabel,
+          cfg
+        )
+        const candidateOldSubfolders = resolveLegacySubfolderCandidates_(
+          oldDomain,
+          oldSubLabel,
+          oldDomain === newDomain ? newSubfolder : '',
+          cfg
         )
 
-        // Relocate existing attachments if folder path changed
-        if (
-          oldDomain &&
-          oldSubfolder &&
-          (oldDomain !== newDomain || oldSubfolder !== newSubfolder)
-        ) {
+        const relocServices = Object.assign({}, services || {}, {
+          DriveApp: drive,
+          Utilities:
+            services && services.Utilities
+              ? services.Utilities
+              : typeof Utilities !== 'undefined'
+                ? Utilities
+                : null,
+          Session:
+            services && services.Session
+              ? services.Session
+              : typeof Session !== 'undefined'
+                ? Session
+                : null,
+        })
+
+        // Relocate existing attachments if folder path changed (including legacy dynamic folders)
+        const relocatedAtts = new Set()
+        if (oldDomain && candidateOldSubfolders.length > 0) {
           try {
-            const oldFolder =
-              findDriveTaxonomyFolder_(
+            const oldFolderEntries = []
+            for (
+              let sfIdx = 0;
+              sfIdx < candidateOldSubfolders.length;
+              sfIdx++
+            ) {
+              const candSub = candidateOldSubfolders[sfIdx]
+              const foundOld = findDriveTaxonomyFolder_(
                 oldDomain,
-                oldSubfolder,
-                drive,
-                driveRootOptions_(cfg)
-              ) ||
-              ensureDriveTaxonomyFolder(
-                oldDomain,
-                oldSubfolder,
+                candSub,
                 drive,
                 driveRootOptions_(cfg)
               )
-            const newFolder = ensureDriveTaxonomyFolder(
-              newDomain,
-              newSubfolder,
-              drive,
-              driveRootOptions_(cfg)
-            )
-            const helperFns = {
-              getFileHash: services?.getFileHash || getFileHash,
+              if (foundOld) {
+                oldFolderEntries.push({ subfolder: candSub, folder: foundOld })
+              }
             }
+            if (oldFolderEntries.length > 0) {
+              const newFolder = ensureDriveTaxonomyFolder(
+                newDomain,
+                newSubfolder,
+                drive,
+                driveRootOptions_(cfg)
+              )
+              const helperFns = {
+                getFileHash: services?.getFileHash || getFileHash,
+              }
 
-            msgs.forEach(function (msg) {
-              const atts = getMessageAttachments_(msg)
-              atts.forEach(function (att) {
-                if (!isEligibleAttachment(att)) return
-                const attName =
-                  typeof att.getName === 'function' ? att.getName() : ''
-                if (!attName || !oldFolder) return
+              msgs.forEach(function (msg) {
+                const atts = getMessageAttachments_(msg)
+                atts.forEach(function (att) {
+                  if (!isEligibleAttachment(att)) return
+                  const attName =
+                    typeof att.getName === 'function' ? att.getName() : ''
+                  if (!attName) return
 
-                const existingFiles = collectCandidateDriveFiles_(
-                  oldFolder,
-                  attName
-                )
-                while (
-                  existingFiles &&
-                  typeof existingFiles.hasNext === 'function' &&
-                  existingFiles.hasNext()
-                ) {
-                  const fileToMove = existingFiles.next()
-                  if (
-                    typeof fileToMove.moveTo === 'function' &&
-                    doesDriveFileMatchThreadAttachment_(
-                      fileToMove,
-                      att,
-                      threadId,
-                      helperFns
-                    )
+                  const canonicalAttName = computeMessageAttachmentName_(
+                    attName,
+                    msg,
+                    classification?.title || '',
+                    relocServices
+                  )
+                  const altNames =
+                    canonicalAttName !== attName ? [attName] : undefined
+                  let relocated = false
+                  for (
+                    let ofIdx = 0;
+                    ofIdx < oldFolderEntries.length && !relocated;
+                    ofIdx++
                   ) {
-                    const oldFileName =
-                      typeof fileToMove.getName === 'function'
-                        ? fileToMove.getName()
-                        : attName
-                    const isShared =
-                      typeof fileToMove.makeCopy === 'function' &&
-                      isDriveFileSharedWithOtherThreads_(fileToMove, threadId)
-                    const destFileName = resolveAttachmentName(
-                      newFolder,
-                      oldFileName,
-                      !isShared ? fileToMove : null,
-                      services
+                    const oldEntry = oldFolderEntries[ofIdx]
+                    const oldFolder = oldEntry.folder
+                    const oldSubfolder = oldEntry.subfolder
+                    const existingFiles = collectCandidateDriveFiles_(
+                      oldFolder,
+                      canonicalAttName,
+                      altNames
                     )
-                    if (destFileName !== attName) {
-                      registerFolderFileNameAlias_(
-                        newFolder,
-                        attName,
-                        destFileName
-                      )
-                    }
-                    if (isShared) {
-                      // Shared via cross-thread dedup: keep the source for the
-                      // other thread(s) and place a copy in the new folder.
-                      fileToMove.makeCopy(destFileName, newFolder)
-                    } else {
-                      if (destFileName !== oldFileName) {
-                        renameDriveEntityForRelocation_(
+                    while (
+                      existingFiles &&
+                      typeof existingFiles.hasNext === 'function' &&
+                      existingFiles.hasNext()
+                    ) {
+                      const fileToMove = existingFiles.next()
+                      if (
+                        typeof fileToMove.moveTo === 'function' &&
+                        doesDriveFileMatchThreadAttachment_(
                           fileToMove,
-                          destFileName
+                          att,
+                          threadId,
+                          helperFns
                         )
+                      ) {
+                        const relocatedMeta = relocateMatchedAttachmentFile_(
+                          fileToMove,
+                          attName,
+                          newFolder,
+                          newDomain,
+                          newSubLabel,
+                          threadId,
+                          relocServices
+                        )
+                        const oldFileName = relocatedMeta.oldFileName
+                        const destFileName = relocatedMeta.destFileName
+                        const isShared = relocatedMeta.isShared
+                        if (attName.toLowerCase().endsWith('.zip')) {
+                          const oldZipStem = oldFileName.replace(/\.zip$/i, '')
+                          const destZipStem = destFileName.replace(
+                            /\.zip$/i,
+                            ''
+                          )
+                          relocateZipExtractedFolder_(
+                            oldFolder,
+                            newFolder,
+                            oldZipStem,
+                            destZipStem,
+                            isShared
+                          )
+                        }
+                        attachmentsMoved.push({
+                          name: destFileName,
+                          from: oldDomain + '/' + oldSubfolder,
+                          to: newDomain + '/' + newSubfolder,
+                        })
+                        console.log(
+                          '[reclassifyThreadsByQuery] Relocated attachment "' +
+                            destFileName +
+                            '" from ' +
+                            oldDomain +
+                            '/' +
+                            oldSubfolder +
+                            ' to ' +
+                            newDomain +
+                            '/' +
+                            newSubfolder
+                        )
+                        relocatedAtts.add(att)
+                        relocated = true
+                        break
                       }
-                      fileToMove.moveTo(newFolder)
                     }
-                    if (attName.toLowerCase().endsWith('.zip')) {
-                      const oldZipStem = oldFileName.replace(/\.zip$/i, '')
-                      const destZipStem = destFileName.replace(/\.zip$/i, '')
-                      relocateZipExtractedFolder_(
-                        oldFolder,
-                        newFolder,
-                        oldZipStem,
-                        destZipStem,
-                        isShared
-                      )
-                    }
-                    attachmentsMoved.push({
-                      name: destFileName,
-                      from: oldDomain + '/' + oldSubfolder,
-                      to: newDomain + '/' + newSubfolder,
-                    })
-                    console.log(
-                      '[reclassifyThreadsByQuery] Relocated attachment "' +
-                        destFileName +
-                        '" from ' +
-                        oldDomain +
-                        '/' +
-                        oldSubfolder +
-                        ' to ' +
-                        newDomain +
-                        '/' +
-                        newSubfolder
-                    )
-                    break
                   }
-                }
+                })
               })
-            })
+            }
           } catch (e) {
             console.warn(
               '[reclassifyThreadsByQuery] Drive relocation warning: ' +
                 e.message
+            )
+          }
+        }
+
+        if (
+          oldDomain &&
+          oldDomain === newDomain &&
+          String(oldSubLabel || '').toLowerCase() !==
+            String(newSubLabel || '').toLowerCase()
+        ) {
+          try {
+            refreshSameFolderAttachmentsClassification_(
+              msgs,
+              threadId,
+              newDomain,
+              newSubLabel,
+              newSubfolder,
+              classification?.title || '',
+              drive,
+              cfg,
+              relocServices,
+              relocatedAtts
+            )
+          } catch (sameErr) {
+            console.warn(
+              '[reclassifyThreadsByQuery] Same-folder refresh warning: ' +
+                sameErr.message
             )
           }
         }
@@ -6172,15 +7710,7 @@ function reclassifyThreadsByQuery(searchQuery, options, config, services) {
           thread,
           classification,
           cfg,
-          Object.assign({}, services || {}, {
-            DriveApp: drive,
-            Utilities:
-              services && services.Utilities
-                ? services.Utilities
-                : typeof Utilities !== 'undefined'
-                  ? Utilities
-                  : null,
-          })
+          relocServices
         )
         if (saved && saved.length > 0) {
           attachmentsSaved = saved
@@ -6310,7 +7840,7 @@ function revertAndQueueMissedCareerEmails(gmailApp, config) {
   const processedLabel = ensureGmailLabel(processedLabelName, gmail)
 
   const recoverySearch =
-    'newer_than:14d (subject:"Employment Agreement" OR subject:"Employment Contract" OR subject:"Offer Letter" OR subject:"Job Offer")'
+    'newer_than:14d -category:promotions -category:social -category:forums (subject:"Employment Agreement" OR subject:"Employment Contract" OR subject:"Offer Letter" OR subject:"Job Offer")'
 
   const modifiedThreadIds = []
   try {
@@ -6396,7 +7926,7 @@ function runMissedEmailsSweep(config, services) {
 
   // 1. Direct Priority Recovery: First sweep and reclassify career & employment contract emails
   const careerQuery =
-    'newer_than:14d (subject:"Employment Agreement" OR subject:"Employment Contract" OR subject:"Offer Letter" OR subject:"Job Offer")'
+    'newer_than:14d -category:promotions -category:social -category:forums (subject:"Employment Agreement" OR subject:"Employment Contract" OR subject:"Offer Letter" OR subject:"Job Offer")'
   console.log('[runMissedEmailsSweep] Priority career sweep: ' + careerQuery)
   reclassifyThreadsByQuery(
     careerQuery,
@@ -6614,34 +8144,12 @@ function purgeExpiredEmailsByRetentionPolicy(customConfig, customServices) {
   let totalFound = 0
   // Exempt threads stay searchable, so persist how many lead the result list;
   // otherwise every run rescans the same exempt prefix and never reaches the rest.
-  const cursorKey = 'RETENTION_PURGE_OFFSET'
-  const props =
-    services.PropertiesService &&
-    typeof services.PropertiesService.getScriptProperties === 'function'
-      ? services.PropertiesService.getScriptProperties()
-      : typeof PropertiesService !== 'undefined' &&
-          typeof PropertiesService.getScriptProperties === 'function'
-        ? PropertiesService.getScriptProperties()
-        : null
-  const saveCursor = function (value) {
-    try {
-      if (props && typeof props.setProperty === 'function') {
-        props.setProperty(cursorKey, String(value))
-      }
-    } catch {
-      // Cursor persistence is best-effort
-    }
-  }
-  let offset = 0
-  try {
-    const stored =
-      props && typeof props.getProperty === 'function'
-        ? Number.parseInt(props.getProperty(cursorKey), 10)
-        : 0
-    offset = Number.isFinite(stored) && stored > 0 ? stored : 0
-  } catch {
-    offset = 0
-  }
+  const cursorState = bindScriptOffsetCursor_(
+    services,
+    'RETENTION_PURGE_OFFSET'
+  )
+  let offset = cursorState.offset
+  const saveCursor = cursorState.saveCursor
 
   for (let page = 0; page < maxPages; page++) {
     let rawPage = gmail.search(retentionQuery, offset, pageSize) || []
@@ -6768,6 +8276,8 @@ function withEffectiveSubLabel_(classification, effectiveLabel) {
     !classification ||
     !effectiveLabel ||
     isRootDomainLabel(effectiveLabel) ||
+    classification.canonicalDomain === effectiveLabel ||
+    classification.canonical_label === effectiveLabel ||
     classification.subLabel === effectiveLabel
   ) {
     return classification
@@ -6825,6 +8335,7 @@ function processEmailsWithAiClassifier(customConfig, customServices) {
       )
       return
     }
+    scriptLockDepth_++
   }
 
   try {
@@ -6834,9 +8345,6 @@ function processEmailsWithAiClassifier(customConfig, customServices) {
     )
     console.log(
       '[processEmailsWithAiClassifier] Starting AI semantic email processing...'
-    )
-    const hasExplicitCustomConfig = Boolean(
-      customConfig && !isTriggerEventObject_(customConfig)
     )
     const config = resolveEffectiveConfig_(customConfig)
 
@@ -6856,9 +8364,10 @@ function processEmailsWithAiClassifier(customConfig, customServices) {
       return
     }
 
-    if (!hasExplicitCustomConfig) {
-      revertAndQueueMissedCareerEmails(gmail, config)
-    }
+    // revertAndQueueMissedCareerEmails is a recovery sweep, not part of the
+    // 5-minute path: run every trigger, it stripped Processed from correctly
+    // filed job-board promos titled "Job Offer" and re-queued them each cycle
+    // for 14 days. It now runs only from runMissedEmailsSweep.
 
     const rawPrimaryThreads = gmail.search(config.unprocessedQuery, 0, 10) || []
     let threads = sortThreadsByLastMessageDate_(rawPrimaryThreads)
@@ -6954,6 +8463,7 @@ function processEmailsWithAiClassifier(customConfig, customServices) {
     const startTime = Date.now()
     let consecutiveRemoteFailures = 0
     let remoteQuotaExhausted = false
+    let githubTokenMissingRecorded = false
 
     if (isCircuitBreakerOpen(props)) {
       const untilMs = Number.parseInt(
@@ -7143,21 +8653,35 @@ function processEmailsWithAiClassifier(customConfig, customServices) {
             continue
           }
 
-          if (config.githubToken) {
+          const excludedFromNotes = isSubLabelExcludedFromNotes_(
+            classification.subLabel,
+            config
+          )
+          if (config.githubToken && !excludedFromNotes) {
             try {
-              const notePath = getNotePathForDomain(
-                classification.canonicalDomain,
-                classification.subLabel
-              )
               const utils =
                 services.Utilities ||
                 (typeof Utilities !== 'undefined' ? Utilities : null)
+              const msgDate =
+                typeof firstMessage.getDate === 'function'
+                  ? firstMessage.getDate()
+                  : new Date()
+              const dateStr =
+                utils && typeof utils.formatDate === 'function'
+                  ? utils.formatDate(msgDate, 'GMT', 'yyyy-MM-dd')
+                  : ''
+              const notePath = getNotePathForDomain(
+                classification.canonicalDomain,
+                classification.subLabel,
+                dateStr || msgDate
+              )
               if (notePath && utils) {
-                const msgDate =
-                  typeof firstMessage.getDate === 'function'
-                    ? firstMessage.getDate()
-                    : new Date()
-                const dateStr = utils.formatDate(msgDate, 'GMT', 'yyyy-MM-dd')
+                const threadRef =
+                  typeof thread.getId === 'function' ? thread.getId() : ''
+                const msgRef =
+                  typeof firstMessage.getId === 'function'
+                    ? firstMessage.getId()
+                    : ''
                 const entryMd = formatProgressiveDisclosureEntry(
                   dateStr,
                   classification.title || subject,
@@ -7165,7 +8689,12 @@ function processEmailsWithAiClassifier(customConfig, customServices) {
                   subject,
                   classification.summary,
                   config.userAccountEmail,
-                  savedAttachments.concat(savedAttachments.existingFiles || [])
+                  savedAttachments.concat(savedAttachments.existingFiles || []),
+                  threadRef
+                    ? 'gmail thread=' +
+                        threadRef +
+                        (msgRef ? ' msg=' + msgRef : '')
+                    : ''
                 )
                 assertNoAsciiReplacement_(
                   (subject || '') + (classification.summary || ''),
@@ -7187,6 +8716,10 @@ function processEmailsWithAiClassifier(customConfig, customServices) {
                   ghErr.message
               )
             }
+          } else if (!config.githubToken && !githubTokenMissingRecorded) {
+            // Surface a silent ingestion outage once per run.
+            githubTokenMissingRecorded = true
+            recordGitHubSyncStatus_(services, 'NO_TOKEN', '')
           }
         } else {
           cleanConflictingLabels(
@@ -7364,6 +8897,7 @@ function processEmailsWithAiClassifier(customConfig, customServices) {
     console.log('[processEmailsWithAiClassifier] Batch processing complete.')
   } finally {
     if (lock) {
+      scriptLockDepth_ = Math.max(0, scriptLockDepth_ - 1)
       try {
         lock.releaseLock()
       } catch {
@@ -7416,6 +8950,16 @@ if (typeof module !== 'undefined' && module.exports) {
     stopAllTriggers,
     isCanonicalClassification,
     resolveTaxonomySubfolderName,
+    sanitizeDriveSegment,
+    extractSenderOrg_,
+    formatCanonicalAttachmentName,
+    formatMessageDocDate_,
+    computeMessageAttachmentName_,
+    formatAiDescriptionBlock_,
+    setDriveApiPropertiesSafe_,
+    refreshRelocatedFileClassification_,
+    withDriveAttachmentLock_,
+    repairIndexedFileProperties_,
     evaluateAttachmentEligibility,
     isEligibleAttachment,
     getMessageAttachments_,
@@ -7464,5 +9008,11 @@ if (typeof module !== 'undefined' && module.exports) {
     resolveEffectiveConfig_,
     sortThreadsByLastMessageDate_,
     extractSenderAddress_,
+    containsAnyWord_,
+    noteLogShardSuffix_,
+    signatureDocumentFiling_,
+    recordGitHubSyncStatus_,
+    isSubLabelExcludedFromNotes_,
+    bindScriptOffsetCursor_,
   }
 }

@@ -1,47 +1,321 @@
+const {
+  utf8ByteLength,
+  truncateUtf8ByBytes,
+  sanitizeDriveSegment,
+  setDriveApiPropertiesSafe,
+  matchCustomSublabelFolderMap,
+  nextVersionedDriveFilename,
+  resolveNoteLogShardSuffix,
+  sanitizeHtmlCommentPayload,
+} = require('../../gas-utils')
+
+const DRIVE_INGESTER_PENDING_KEY_ = 'DRIVE_INGESTER_PENDING_TAGGING'
+const DRIVE_INGESTER_PENDING_GEN_KEY_ = 'DRIVE_INGESTER_PENDING_TAGGING_GEN'
+const DRIVE_INGESTER_PENDING_CURSOR_KEY_ = 'DRIVE_INGESTER_PENDING_CURSOR'
+const DRIVE_INGESTER_LOOKUP_RESET_KEY_ = 'DRIVE_INGESTER_PENDING_LOOKUP_RESET'
+/**
+ * Per-shard and shard-count bounds for the double-buffered pending tagging
+ * queue: 25 shards * 8,000 UTF-8 bytes = 200 KB max per generation (400 KB max
+ * across generations A and B), staying strictly under Google Apps Script's
+ * 500 KB ScriptProperties total quota. `writePendingTaggingMap_` fails closed
+ * before filing so files stay safely in `00_Inbox` if capacity is reached.
+ */
+const DRIVE_INGESTER_PENDING_SHARD_LIMIT_BYTES_ = 8000
+const DRIVE_INGESTER_MAX_PENDING_SHARDS_ = 25
+const DRIVE_INGESTER_MAX_LOOKUP_FAILURES_ = 3
+
+function normalizeOrganizationList_(org) {
+  if (Array.isArray(org)) {
+    return org.map((x) => String(x || '').trim()).filter((x) => x.length > 0)
+  }
+  if (typeof org === 'string' && org.trim().length > 0) {
+    return [org.trim()]
+  }
+  return []
+}
+
+function resolveFrozenIngestionDocDate_(metadata, file, mimeType, services) {
+  const explicitDate =
+    metadata &&
+    metadata.docDate &&
+    /^\d{4}-\d{2}-\d{2}$/.test(String(metadata.docDate).trim())
+      ? String(metadata.docDate).trim()
+      : ''
+  if (explicitDate) return explicitDate
+
+  const isNativeWorkspace = String(mimeType || '').startsWith(
+    'application/vnd.google-apps.'
+  )
+  if (isNativeWorkspace || (metadata && metadata.docKind === 'evergreen')) {
+    return ''
+  }
+
+  const lastUpdated =
+    file && typeof file.getLastUpdated === 'function'
+      ? file.getLastUpdated()
+      : null
+  const dt =
+    lastUpdated instanceof Date && !Number.isNaN(lastUpdated.getTime())
+      ? lastUpdated
+      : new Date()
+  const utils = services && services.Utilities
+  return utils && typeof utils.formatDate === 'function'
+    ? utils.formatDate(dt, 'America/Chicago', 'yyyy-MM-dd')
+    : dt.toISOString().slice(0, 10)
+}
+
+function normalizeIngestionMetadata_(metadata, file, mimeType, services) {
+  return Object.assign({}, metadata || {}, {
+    organization: normalizeOrganizationList_(metadata && metadata.organization),
+    docDate: resolveFrozenIngestionDocDate_(metadata, file, mimeType, services),
+  })
+}
+
 /**
  * Drive AI Ingester - Extracted testable logic with service injection.
  * These functions accept GAS services as parameters to enable Jest unit testing.
  */
 
+const INGESTER_SUBLABEL_FOLDER_MAP = {
+  'household/general': 'Primary_House',
+  'household/property': 'Primary_House',
+  'household/primary-property': 'Primary_House',
+  'household/home-maintenance': 'Maintenance',
+  'household/maintenance': 'Maintenance',
+  'household/utilities': 'Bills',
+  'household/bills': 'Bills',
+  'household/shop': 'Shop_Build',
+  'household/travel': 'Primary_House',
+  'household/reference': 'Reference_Library',
+  'finance/banking': 'Banking',
+  'finance/bills': 'Bills',
+  'finance/taxes': 'Taxes',
+  'finance/insurance': 'Insurance',
+  'finance/eob': 'Insurance_EOBs',
+  'finance/purchases': 'Purchases',
+  'finance/legal': 'Legal_Court',
+  'finance/charitable-donations': 'Taxes',
+  'finance/estate-planning': 'Estate_Planning',
+  'vehicles/general': 'Maintenance',
+  'vehicles/maintenance': 'Maintenance',
+  'vehicles/insurance': 'Insurance',
+  'vehicles/fleet': 'Vehicle_Fleet',
+  'vehicles/car-hunt': 'Car_Hunt',
+  'family/general': 'Family_General',
+  'family/medical': 'Medical_Records',
+  'family/medical-student': 'Medical_Records',
+  'family/eob': 'Insurance_EOBs',
+  'family/school-student': 'Students',
+  'family/kids': 'Students',
+  'family/activities': 'Activities_Camps',
+  'tech/alerts': 'System_Archives',
+  'tech/cloud': 'System_Archives',
+  'tech/backups': 'Device_Backups',
+  'tech/hardware': 'Hardware_Licenses',
+  'work/general': 'Career_Search',
+  'work/career': 'Career_Search',
+  'work/interviews': 'Career_Interviews',
+  'work/employer': 'Employer',
+  'work/expenses': 'Expenses_Admin',
+  'community/nonprofit': 'Community_BOD',
+  'community/volunteering': 'Volunteering',
+  'projects/telemetry': 'Projects_Telemetry',
+  'projects/business': 'Projects_Telemetry',
+}
+
+const DEFAULT_EXCLUDED_FOLDERS = [
+  'Device_Backups',
+  'Device-Backups',
+  'NAS_Backups',
+  'System_Archives',
+  'Hardware_Licenses',
+  'Tasker',
+  'Historical_Archives',
+]
+
+function setDriveApiPropertiesSafe_(fileId, props, services) {
+  return setDriveApiPropertiesSafe(fileId, props, services)
+}
+
+/**
+ * Resolves up to 16 ancestor folder names from root down to the immediate parent.
+ *
+ * @param {object} file - Drive file object
+ * @returns {string[]} Folder path segments from root to immediate parent
+ */
+function getFolderPathForFile(file) {
+  const parts = []
+  let cursor = file
+  for (let depth = 0; depth < 16; depth++) {
+    if (!cursor || typeof cursor.getParents !== 'function') break
+    const parents = cursor.getParents()
+    if (!parents || !parents.hasNext || !parents.hasNext()) break
+    const parent = parents.next()
+    const name =
+      parent && typeof parent.getName === 'function' ? parent.getName() : ''
+    if (!name || name === 'My Drive') break
+    parts.unshift(name)
+    cursor = parent
+  }
+  return parts
+}
+
+function hasExcludedAncestor_(file, excludedSet, rootId) {
+  if (!file || typeof file.getParents !== 'function') return false
+  const queue = []
+  const visitedIds = new Set()
+  const visitedObjs = new Set()
+
+  const enqueueParents = (node) => {
+    if (!node || typeof node.getParents !== 'function') return
+    const parents = node.getParents()
+    if (!parents || typeof parents.hasNext !== 'function') return
+    while (parents.hasNext()) {
+      const parent = parents.next()
+      if (!parent) continue
+      const pid =
+        typeof parent.getId === 'function' ? String(parent.getId() || '') : ''
+      if (pid) {
+        if (visitedIds.has(pid)) continue
+        visitedIds.add(pid)
+      } else {
+        if (visitedObjs.has(parent)) continue
+        visitedObjs.add(parent)
+      }
+      queue.push(parent)
+    }
+  }
+
+  enqueueParents(file)
+  while (queue.length > 0) {
+    const folder = queue.shift()
+    const folderId =
+      typeof folder.getId === 'function' ? String(folder.getId() || '') : ''
+    const name = typeof folder.getName === 'function' ? folder.getName() : ''
+    if (
+      (!rootId || folderId !== rootId) &&
+      name &&
+      excludedSet.has(String(name).trim().toLowerCase())
+    ) {
+      return true
+    }
+    enqueueParents(folder)
+  }
+  return false
+}
+
+/**
+ * Returns true if the file resides inside an excluded technical/backup/archive folder.
+ *
+ * @param {object} file - Drive file object
+ * @param {object} [config] - Ingester configuration with excludedFolders
+ * @returns {boolean} True when file should be skipped
+ */
+function isExcludedDriveFile(file, config) {
+  const excludedList =
+    Array.isArray(config?.excludedFolders) && config.excludedFolders.length > 0
+      ? config.excludedFolders
+      : DEFAULT_EXCLUDED_FOLDERS
+  const excludedSet = new Set(
+    excludedList.map((f) => String(f).trim().toLowerCase())
+  )
+  return hasExcludedAncestor_(
+    file,
+    excludedSet,
+    config?.driveRootFolderId || ''
+  )
+}
+
 /**
  * Extracts plain text content from a Drive file up to 3000 characters.
  * @param {object} file - Drive file object (injected, can be mocked in tests)
  * @param {object} services - Object with DocumentApp and MimeType references
- * @returns {string} Extracted text or filename fallback
+ * @param {object} [options] - Optional `{ withStatus: true }` to distinguish extraction errors
+ * @returns {string|{text: string, extractionFailed: boolean}} Extracted text or status object
  */
-function extractFileContentText(file, services) {
-  const { DocumentApp, MimeType } = services
+function extractFileContentText(file, services, options) {
+  const { DocumentApp, MimeType } = services || {}
+  const withStatus = Boolean(options && options.withStatus)
+  const fallbackName =
+    file && typeof file.getName === 'function' ? file.getName() : ''
+  let text = fallbackName
+  let extractionFailed = false
   try {
     const mime = file.getMimeType()
     if (mime === MimeType.GOOGLE_DOCS) {
-      return DocumentApp.openById(file.getId())
+      text = DocumentApp.openById(file.getId())
         .getBody()
         .getText()
         .substring(0, 3000)
     } else if (mime === MimeType.PLAIN_TEXT) {
-      return file.getBlob().getDataAsString().substring(0, 3000)
+      text = file.getBlob().getDataAsString().substring(0, 3000)
     }
   } catch (e) {
+    extractionFailed = true
     console.warn(
       '[extractFileContentText] Could not extract text from file ' +
-        file.getName() +
+        fallbackName +
         ': ' +
         e.message
     )
   }
-  return file.getName()
+  return withStatus ? { text: text, extractionFailed: extractionFailed } : text
+}
+
+function isBinaryAiMime_(mimeType) {
+  const mime = String(mimeType || '').toLowerCase()
+  return mime === 'application/pdf' || mime.startsWith('image/')
 }
 
 /**
- * Analyzes document text with Gemini API and returns classification metadata.
+ * Builds a Gemini `inlineData` content part for PDFs and images <= 15 MB.
+ *
+ * @param {object} file - Drive file object
+ * @param {object} services - `{ MimeType, Utilities }`
+ * @returns {object|null} `{ inlineData: { mimeType, data } }` or null
+ */
+function buildGeminiInlinePart_(file, services) {
+  if (!file || typeof file.getMimeType !== 'function') return null
+  const utils = services?.Utilities
+  if (!utils || typeof utils.base64Encode !== 'function') return null
+  const mime = String(file.getMimeType() || '').toLowerCase()
+  if (!isBinaryAiMime_(mime)) return null
+  const maxBytes = 15 * 1024 * 1024
+  try {
+    const size = typeof file.getSize === 'function' ? Number(file.getSize()) : 0
+    if (size > maxBytes) return null
+    const blob = typeof file.getBlob === 'function' ? file.getBlob() : null
+    const bytes =
+      blob && typeof blob.getBytes === 'function' ? blob.getBytes() : null
+    if (!bytes || bytes.length === 0 || bytes.length > maxBytes) return null
+    return {
+      inlineData: {
+        mimeType: mime,
+        data: utils.base64Encode(bytes),
+      },
+    }
+  } catch (e) {
+    console.warn(
+      '[buildGeminiInlinePart_] Could not inline binary content for ' +
+        file.getName() +
+        ': ' +
+        e.message
+    )
+    return null
+  }
+}
+
+/**
+ * Analyzes document text (and optional PDF/image binary via inlineData) with Gemini API.
  * @param {string} fileName - Document file name
  * @param {string} fileText - Extracted document text
- * @param {object} config - Configuration object with canonicalDomains and geminiApiKey
- * @param {object} services - Object with UrlFetchApp and Utilities references
+ * @param {object} config - Configuration object with canonicalDomains, geminiModels, and geminiApiKey
+ * @param {object} services - Object with UrlFetchApp, Utilities, and optional file/folderPath
  * @returns {object|null} Classification metadata or null on failure
  */
 function analyzeDocumentWithAi(fileName, fileText, config, services) {
   const { UrlFetchApp, Utilities } = services
+  const folderPath = services?.folderPath || ''
   const prompt =
     'Analyze this document and determine its canonical domain out of: ' +
     JSON.stringify(config.canonicalDomains) +
@@ -49,11 +323,12 @@ function analyzeDocumentWithAi(fileName, fileText, config, services) {
     'MANDATORY HYBRID TAG DECOMPOSITION RULE:\n' +
     "For every compound/hyphenated tag (e.g. 'smart-home', 'service-receipt', 'credit-card', 'cloud-server'), you MUST also include each individual word component ('smart', 'home', 'service', 'receipt', 'credit', 'card', 'cloud', 'server') in the tags array.\n\n" +
     'RULE 15 - SMALL BUSINESS, ARTISANAL CRAFT & HOBBY SALES:\n' +
-    "Classify small business and artisanal craft vendor inventories, wholesale price lists, invoices, and sales receipts under '01_Household' (sub-label 'Projects/Business') or '02_Finance_Legal' (sub-label 'Finance/Purchases' if pure purchase receipt/invoice).\n\n" +
+    "Classify small business and artisanal craft vendor inventories, wholesale price lists, invoices, and sales receipts under '07_Community_NonProfit' (sub-label 'Projects/Business') or '02_Finance_Legal' (sub-label 'Finance/Purchases' if pure purchase receipt/invoice).\n\n" +
     'RULE 16 - TAX FORMS, CHARITABLE DONATIONS & COURT ORDERS:\n' +
     "Classify tax forms (1095-C, 1098, W2, tax returns), charitable donation receipts, court orders, and legal work orders under '02_Finance_Legal' (sub-labels 'Finance/Taxes', 'Finance/Charitable-Donations', or 'Finance/Legal').\n\n" +
     'RULE 18 - CAR RENTALS & TRAVEL RESERVATION CONFIRMATIONS:\n' +
-    "Classify car rental agreements, Hertz/Avis/Enterprise check-ins, airline tickets, hotel reservations, and travel itineraries under '01_Household' (sub-label 'Household/Travel') or '03_Vehicles' (sub-label 'Vehicles/Rental-Cars').\n\n" +
+    "Classify car rental agreements, Hertz/Avis/Enterprise check-ins, airline tickets, hotel reservations, and travel itineraries under '01_Household' (sub-label 'Household/Travel') or '03_Vehicles' (sub-label 'Vehicles/General').\n\n" +
+    (folderPath ? 'FOLDER PATH: ' + folderPath + '\n' : '') +
     'DOCUMENT FILE NAME: ' +
     fileName +
     '\n' +
@@ -64,28 +339,50 @@ function analyzeDocumentWithAi(fileName, fileText, config, services) {
     '{\n' +
     '  "canonicalDomain": "01_Household",\n' +
     '  "subLabel": "Household/Travel",\n' +
-    '  "title": "Short Document Title",\n' +
+    '  "title": "Short Concise Subject Title",\n' +
+    '  "docDate": "YYYY-MM-DD or empty string if undated evergreen",\n' +
+    '  "docKind": "record or evergreen",\n' +
     '  "people": ["Full Name 1", "Full Name 2"],\n' +
     '  "organization": ["Org / Institution Name"],\n' +
     '  "tags": ["compound-tag", "compound", "tag", "person-name", "person", "name"],\n' +
     '  "summary": "2 sentence executive summary of document contents."\n' +
     '}'
 
-  const payload = {
-    contents: [
-      {
-        parts: [{ text: prompt }],
-      },
-    ],
+  const parts = [{ text: prompt }]
+  const targetFile = services?.file || null
+  const inlinePart = targetFile
+    ? buildGeminiInlinePart_(targetFile, services)
+    : null
+  if (
+    targetFile &&
+    typeof targetFile.getMimeType === 'function' &&
+    isBinaryAiMime_(targetFile.getMimeType()) &&
+    !inlinePart
+  ) {
+    console.warn(
+      '[analyzeDocumentWithAi] Skipping binary file without readable content: ' +
+        fileName
+    )
+    return null
+  }
+  if (inlinePart) {
+    parts.push(inlinePart)
   }
 
-  const endpoints = [
-    'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
-    'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent',
-    'https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent',
-  ]
+  const payload = {
+    contents: [{ parts: parts }],
+  }
 
-  for (const endpoint of endpoints) {
+  const models =
+    Array.isArray(config.geminiModels) && config.geminiModels.length > 0
+      ? config.geminiModels
+      : ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemma-4-31b-it']
+
+  for (const modelName of models) {
+    const endpoint =
+      'https://generativelanguage.googleapis.com/v1beta/models/' +
+      modelName +
+      ':generateContent'
     const url = endpoint + '?key=' + config.geminiApiKey
     const options = {
       method: 'post',
@@ -136,50 +433,55 @@ function analyzeDocumentWithAi(fileName, fileText, config, services) {
 }
 
 /**
- * Applies dual-layer metadata tagging:
- * Layer 1: Native Drive File Description ([AI_INDEXED] tag block)
- * Layer 2: Embedded YAML front-matter header in Google Docs
+ * Applies native Drive `AI_INDEXED:v2` metadata without modifying document contents:
+ * Layer 1: Native Drive File Description (`[AI_INDEXED] [AI_INDEXED:v2] ...`)
+ * Layer 2: Structured Drive API v3 `properties` via `Drive.Files.update`
  *
  * @param {object} file - Drive file object
  * @param {object} metadata - Classification metadata from AI analysis
- * @param {object} services - Object with DocumentApp, MimeType, and Utilities references
- * @returns {boolean} True if Layer 1 ([AI_INDEXED]) persisted, false otherwise
+ * @param {object} services - Object with Utilities and optional Drive service
+ * @returns {boolean} True if description tag persisted or already present, false on write error
  */
 function applyDualLayerTagsToDriveFile(file, metadata, services) {
-  const { DocumentApp, MimeType, Utilities } = services
+  const utils = services?.Utilities
   const tagsList = Array.isArray(metadata?.tags) ? metadata.tags : []
   const peopleList = Array.isArray(metadata?.people) ? metadata.people : []
-  const orgList = Array.isArray(metadata?.organization)
-    ? metadata.organization
-    : []
+  const orgList = normalizeOrganizationList_(metadata?.organization)
   const tagsStr = tagsList.join(', ')
   const peopleStr = peopleList.join(', ')
+  const orgStr = orgList.join(', ')
   const domainStr = metadata?.canonicalDomain || ''
   const sublabelStr = metadata?.subLabel || ''
+  const docDateStr = metadata?.docDate || ''
+  const indexedAt =
+    utils && typeof utils.formatDate === 'function'
+      ? utils.formatDate(new Date(), 'GMT', "yyyy-MM-dd'T'HH:mm:ss'Z'")
+      : new Date().toISOString()
 
-  // Layer 1: Native Drive File Description Metadata Tagging
   try {
     const currDesc = file.getDescription() || ''
     if (!currDesc.includes('[AI_INDEXED]')) {
       const tagBlock =
-        '[AI_INDEXED] [AI_DOMAIN: ' +
+        '[AI_INDEXED] [AI_INDEXED:v2] ' +
+        indexedAt +
+        '\nDomain: ' +
         domainStr +
-        '] sublabel: ' +
+        '\nSub-label: ' +
         sublabelStr +
-        ' | people: ' +
-        peopleStr +
-        ' | tags: ' +
-        tagsStr
+        (orgStr ? '\nOrg: ' + orgStr : '') +
+        (docDateStr ? '\nDoc-Date: ' + docDateStr : '') +
+        (peopleStr ? '\nPeople: ' + peopleStr : '') +
+        (tagsStr ? '\nTags: ' + tagsStr : '')
       const newDesc = currDesc ? currDesc + '\n\n' + tagBlock : tagBlock
       file.setDescription(newDesc)
       console.log(
-        '[applyDualLayerTagsToDriveFile] Set File Description metadata tags on: ' +
+        '[applyDualLayerTagsToDriveFile] Set File Description AI_INDEXED:v2 tags on: ' +
           file.getName()
       )
     }
   } catch (e) {
     console.error(
-      '[applyDualLayerTagsToDriveFile] Layer 1 failed; [AI_INDEXED] NOT persisted for ' +
+      '[applyDualLayerTagsToDriveFile] [AI_INDEXED] NOT persisted for ' +
         file.getName() +
         ': ' +
         e.message
@@ -187,53 +489,263 @@ function applyDualLayerTagsToDriveFile(file, metadata, services) {
     return false
   }
 
-  // Layer 2: Embedded Document Front-Matter Header (Google Docs)
-  try {
-    if (file.getMimeType() === MimeType.GOOGLE_DOCS) {
-      const doc = DocumentApp.openById(file.getId())
-      const body = doc.getBody()
-
-      const yamlHeader =
-        '---\n' +
-        'domain: ' +
-        JSON.stringify(domainStr) +
-        '\n' +
-        'sublabel: ' +
-        JSON.stringify(sublabelStr) +
-        '\n' +
-        'people: ' +
-        JSON.stringify(peopleList) +
-        '\n' +
-        'organization: ' +
-        JSON.stringify(orgList) +
-        '\n' +
-        'tags: ' +
-        JSON.stringify(tagsList) +
-        '\n' +
-        'created: ' +
-        Utilities.formatDate(file.getLastUpdated(), 'GMT', 'yyyy-MM-dd') +
-        '\n' +
-        '---\n\n'
-
-      const text = body.getText()
-      if (text.trim().indexOf('---') !== 0) {
-        body.insertParagraph(0, yamlHeader)
-        console.log(
-          '[applyDualLayerTagsToDriveFile] Embedded YAML front-matter header into Google Doc: ' +
-            file.getName()
-        )
-      }
-    }
-  } catch (e) {
+  const fileId = typeof file.getId === 'function' ? file.getId() : ''
+  const apiProps = {
+    ai_indexed: 'v2',
+    ai_domain: domainStr,
+    ai_sublabel: sublabelStr,
+    ai_org: orgStr,
+    ai_doc_date: docDateStr,
+  }
+  if (metadata?.originalName) {
+    apiProps.ai_orig_name = String(metadata.originalName)
+  }
+  const propsSaved = setDriveApiPropertiesSafe_(fileId, apiProps, services)
+  if (metadata?.originalName && !propsSaved) {
     console.warn(
-      '[applyDualLayerTagsToDriveFile] Layer 2 (front-matter) failed for ' +
-        file.getName() +
-        ' (marker already persisted): ' +
-        e.message
+      '[applyDualLayerTagsToDriveFile] Layer 2 Drive API properties (ai_orig_name) NOT persisted for renamed file: ' +
+        (typeof file.getName === 'function' ? file.getName() : fileId)
     )
+    return false
   }
 
   return true
+}
+
+/**
+ * Resolves the canonical subfolder inside a domain using `customSublabelFolderMap`,
+ * built-in `INGESTER_SUBLABEL_FOLDER_MAP`, and domain defaults (never dynamically creating
+ * arbitrary folders).
+ *
+ * @param {string} canonicalDomain - e.g. '02_Finance_Legal'
+ * @param {string} [subLabel] - e.g. 'Finance/Taxes'
+ * @param {object} [config] - Optional config with `customSublabelFolderMap`
+ * @returns {string} Canonical subfolder name
+ */
+function resolveIngesterSubfolderName(canonicalDomain, subLabel, config) {
+  if (subLabel && typeof subLabel === 'string') {
+    const normalized = subLabel.trim().toLowerCase()
+    const customMatch = matchCustomSublabelFolderMap(
+      config?.customSublabelFolderMap,
+      normalized
+    )
+    if (customMatch) {
+      return customMatch
+    }
+    if (INGESTER_SUBLABEL_FOLDER_MAP[normalized]) {
+      return INGESTER_SUBLABEL_FOLDER_MAP[normalized]
+    }
+  }
+
+  const defaults = {
+    '01_Household': 'Primary_House',
+    '02_Finance_Legal': 'Banking',
+    '03_Vehicles': 'Maintenance',
+    '04_Family_Health': 'Medical_Records',
+    '05_Tech_Infrastructure': 'System_Archives',
+    '06_Work_Career': 'Career_Search',
+    '07_Community_NonProfit': 'Community_BOD',
+  }
+  return defaults[canonicalDomain] || 'Primary_House'
+}
+
+/**
+ * Formats a canonical filename for an ingested file in `00_Inbox`:
+ * - Point-in-time records: `YYYY-MM-DD - <Org> - <Title>.<ext>`
+ * - Evergreen Google Workspace docs without `docDate`: `<Org> — <Title>` (or `<Title>`)
+ *
+ * @param {string} originalName - Original file name
+ * @param {string} mimeType - Drive MIME type
+ * @param {object} metadata - AI classification metadata
+ * @param {Date} fallbackDate - File updated/created date fallback
+ * @param {object} [services] - `{ Utilities }`
+ * @returns {string} OneDrive-safe canonical filename
+ */
+function formatInboxCanonicalFilename(
+  originalName,
+  mimeType,
+  metadata,
+  fallbackDate,
+  services
+) {
+  const raw = String(originalName || 'Document').trim()
+  const isNativeWorkspace = String(mimeType || '').startsWith(
+    'application/vnd.google-apps.'
+  )
+  const dotIdx = !isNativeWorkspace ? raw.lastIndexOf('.') : -1
+  const rawStem = dotIdx > 0 ? raw.slice(0, dotIdx) : raw
+  const cleanExt =
+    dotIdx > 0
+      ? raw
+          .slice(dotIdx)
+          .toLowerCase()
+          .replace(/[^.a-z0-9_-]/gi, '')
+      : ''
+
+  const orgRaw = Array.isArray(metadata?.organization)
+    ? metadata.organization[0]
+    : metadata?.organization
+  const org = sanitizeDriveSegment(orgRaw || '', 36)
+  const title =
+    sanitizeDriveSegment(metadata?.title || rawStem, 75) ||
+    sanitizeDriveSegment(rawStem, 75) ||
+    'Document'
+
+  const docDate =
+    metadata?.docDate &&
+    /^\d{4}-\d{2}-\d{2}$/.test(String(metadata.docDate).trim())
+      ? String(metadata.docDate).trim()
+      : ''
+
+  if ((isNativeWorkspace && !docDate) || metadata?.docKind === 'evergreen') {
+    const evergreen =
+      org && !title.toLowerCase().startsWith(org.toLowerCase())
+        ? org + ' \u2014 ' + title
+        : title
+    return evergreen + cleanExt
+  }
+
+  let finalDate = docDate
+  if (!finalDate) {
+    const dt =
+      fallbackDate instanceof Date && !Number.isNaN(fallbackDate.getTime())
+        ? fallbackDate
+        : new Date()
+    const utils = services?.Utilities
+    finalDate =
+      utils && typeof utils.formatDate === 'function'
+        ? utils.formatDate(dt, 'America/Chicago', 'yyyy-MM-dd')
+        : dt.toISOString().slice(0, 10)
+  }
+
+  return finalDate + ' - ' + (org || 'Household') + ' - ' + title + cleanExt
+}
+
+function findChildFolder_(parent, name) {
+  if (!parent || typeof parent.getFoldersByName !== 'function') return null
+  const iter = parent.getFoldersByName(name)
+  if (iter && typeof iter.hasNext === 'function' && iter.hasNext()) {
+    return iter.next()
+  }
+  return null
+}
+
+function isFileDirectlyInConfiguredInbox_(file, config, driveApp) {
+  if (!file || typeof file.getParents !== 'function') return false
+  const inboxName = config?.inboxFolderName || '00_Inbox'
+  const parents = file.getParents()
+  const immediateParent =
+    parents && typeof parents.hasNext === 'function' && parents.hasNext()
+      ? parents.next()
+      : null
+  const parentName =
+    immediateParent && typeof immediateParent.getName === 'function'
+      ? immediateParent.getName()
+      : ''
+  if (parentName !== inboxName) return false
+
+  if (typeof immediateParent.getId !== 'function') {
+    return true
+  }
+  const parentId = immediateParent.getId()
+  if (!parentId || !driveApp) return false
+
+  let root = config?.driveRootFolderId
+    ? typeof driveApp.getFolderById === 'function'
+      ? driveApp.getFolderById(config.driveRootFolderId)
+      : null
+    : typeof driveApp.getRootFolder === 'function'
+      ? driveApp.getRootFolder()
+      : null
+  if (!config?.driveRootFolderId && config?.driveRootFolderName && root) {
+    root = findChildFolder_(root, config.driveRootFolderName)
+  }
+  const rootInbox = findChildFolder_(root, inboxName)
+  return Boolean(
+    rootInbox &&
+    typeof rootInbox.getId === 'function' &&
+    rootInbox.getId() === parentId
+  )
+}
+
+function getOrCreateFolder_(parent, name) {
+  const existing = findChildFolder_(parent, name)
+  if (existing) return existing
+  return parent.createFolder(name)
+}
+
+function resolveCollisionName_(destFolder, desiredName) {
+  return nextVersionedDriveFilename(destFolder, desiredName)
+}
+
+/**
+ * If a file sits directly inside `config.inboxFolderName` (`00_Inbox`), renames it to the
+ * canonical format (with `(v2)` collision safety) and moves it to `<canonicalDomain>/<subfolder>`.
+ * Files already inside `01`–`07` remain in place.
+ *
+ * @param {object} file - Drive file object
+ * @param {object} metadata - AI classification metadata
+ * @param {object} config - Ingester config
+ * @param {object} services - `{ DriveApp, Utilities }`
+ * @returns {object} `{ moved: boolean, reason?: string, domain?: string, subfolder?: string, fileName?: string }`
+ */
+function autoFileInboxItem(file, metadata, config, services) {
+  const driveApp = services?.DriveApp
+  if (!file || !driveApp) {
+    return { moved: false, reason: 'missing-drive-or-file' }
+  }
+  if (!isFileDirectlyInConfiguredInbox_(file, config, driveApp)) {
+    return { moved: false, reason: 'not-in-inbox' }
+  }
+
+  const allowedDomains = Array.isArray(config?.canonicalDomains)
+    ? config.canonicalDomains
+    : []
+  const rawDomain = metadata?.canonicalDomain || ''
+  const targetDomain =
+    allowedDomains.indexOf(rawDomain) !== -1
+      ? rawDomain
+      : allowedDomains[0] || '01_Household'
+  const targetSubfolder = resolveIngesterSubfolderName(
+    targetDomain,
+    metadata?.subLabel || '',
+    config
+  )
+
+  let root = config?.driveRootFolderId
+    ? driveApp.getFolderById(config.driveRootFolderId)
+    : driveApp.getRootFolder()
+  if (!config?.driveRootFolderId && config?.driveRootFolderName) {
+    root = getOrCreateFolder_(root, config.driveRootFolderName)
+  }
+  const domainFolder = getOrCreateFolder_(root, targetDomain)
+  const destFolder = getOrCreateFolder_(domainFolder, targetSubfolder)
+
+  const baseInputName = (metadata && metadata.originalName) || file.getName()
+  const desiredName = formatInboxCanonicalFilename(
+    baseInputName,
+    typeof file.getMimeType === 'function' ? file.getMimeType() : '',
+    metadata,
+    typeof file.getLastUpdated === 'function' ? file.getLastUpdated() : null,
+    services
+  )
+  const finalName = resolveCollisionName_(destFolder, desiredName)
+  if (!finalName) {
+    return { moved: false, reason: 'collision-cap-exhausted' }
+  }
+  if (finalName !== file.getName() && typeof file.setName === 'function') {
+    file.setName(finalName)
+  }
+  if (typeof file.moveTo === 'function') {
+    file.moveTo(destFolder)
+  }
+
+  return {
+    moved: true,
+    domain: targetDomain,
+    subfolder: targetSubfolder,
+    fileName: finalName,
+  }
 }
 
 /**
@@ -279,12 +791,28 @@ function parseRetryDelayMs(response) {
 }
 
 /**
- * Maps canonical domain to GitHub notes file path.
+ * Returns the log-shard suffix ("2026-Q4" or "2026-11") for an entry date, or ''.
+ *
+ * @param {string|Date} entryDate - "yyyy-MM-dd" string or Date
+ * @param {string} mode - "quarterly" or "monthly"
+ * @returns {string}
+ */
+function noteLogShardSuffix_(entryDate, mode) {
+  return resolveNoteLogShardSuffix(entryDate, mode)
+}
+
+/**
+ * Maps canonical domain to the GitHub note that receives its log entries.
+ * Supports explicit `shardingMode` ('quarterly'/'monthly') or the `NOTE_LOG_SHARDING`
+ * Script Property so entries route to `<domain>/activity/<shard>.md`.
+ *
  * @param {string} domain - Canonical domain identifier (e.g., '01_Household')
- * @param {string} _subLabel - Sub-label for additional context (unused in v1)
+ * @param {string} [_subLabel] - Sub-label for additional context (unused)
+ * @param {string|Date} [dateStr] - YYYY-MM-DD date string or Date for sharding
+ * @param {string} [shardingMode] - Explicit 'quarterly', 'monthly', or 'index'
  * @returns {string|null} Path to markdown file or null if domain not found
  */
-function getNotePathForDomain(domain, _subLabel) {
+function getNotePathForDomain(domain, _subLabel, dateStr, shardingMode) {
   const map = {
     '01_Household': '01_Household/index.md',
     '02_Finance_Legal': '02_Finance_Legal/index.md',
@@ -294,7 +822,85 @@ function getNotePathForDomain(domain, _subLabel) {
     '06_Work_Career': '06_Work_Career/index.md',
     '07_Community_NonProfit': '07_Community_NonProfit/index.md',
   }
-  return map[domain] || null
+  const base = map[domain] || null
+  if (!base) return null
+  let mode = shardingMode ? String(shardingMode).trim().toLowerCase() : ''
+  if (!mode) {
+    try {
+      if (typeof PropertiesService !== 'undefined') {
+        mode = String(
+          PropertiesService.getScriptProperties().getProperty(
+            'NOTE_LOG_SHARDING'
+          ) || ''
+        )
+          .trim()
+          .toLowerCase()
+      }
+    } catch {
+      mode = ''
+    }
+  }
+  if (mode === 'quarterly' || mode === 'monthly') {
+    const suffix = noteLogShardSuffix_(dateStr, mode)
+    if (suffix) return domain + '/activity/' + suffix + '.md'
+  }
+  return base
+}
+
+function escapeDetailsTag_(text) {
+  return String(text || '').replace(
+    /<\/details[\t\n\f\r ]*>/gi,
+    '&lt;/details&gt;'
+  )
+}
+
+function formatInlineCodeSpan_(raw) {
+  const safe = escapeDetailsTag_(raw).replace(/\r?\n/g, ' ')
+  let fence = '`'
+  while (safe.indexOf(fence) !== -1) {
+    fence += '`'
+  }
+  const pad = safe.startsWith('`') || safe.endsWith('`') ? ' ' : ''
+  return fence + pad + safe + pad + fence
+}
+
+/**
+ * True when the file sits (at any depth) under a folder named after a
+ * canonical domain (e.g. "02_Finance_Legal"), so only the household's filing
+ * tree is ingested, never arbitrary documents elsewhere in Drive.
+ * @param {object} file - Drive file
+ * @param {string[]} canonicalNames - Canonical domain folder names
+ * @param {object} [cache] - Per-run map of folderId -> boolean
+ * @returns {boolean}
+ */
+function isInCanonicalFolderTree_(file, canonicalNames, cache) {
+  const memo = cache || {}
+  const names = canonicalNames || []
+  function check(folder, depth) {
+    if (!folder || depth > 10) return false
+    const id = typeof folder.getId === 'function' ? folder.getId() : ''
+    if (id && Object.prototype.hasOwnProperty.call(memo, id)) return memo[id]
+    let result = names.indexOf(folder.getName()) !== -1
+    if (!result) {
+      const parents = folder.getParents()
+      while (!result && parents && parents.hasNext()) {
+        result = check(parents.next(), depth + 1)
+      }
+    }
+    if (id) memo[id] = result
+    return result
+  }
+  try {
+    const parents = file.getParents()
+    while (parents && parents.hasNext()) {
+      if (check(parents.next(), 0)) return true
+    }
+  } catch (e) {
+    console.warn(
+      '[isInCanonicalFolderTree_] Could not read parents: ' + e.message
+    )
+  }
+  return false
 }
 
 /**
@@ -306,6 +912,7 @@ function getNotePathForDomain(domain, _subLabel) {
  * @param {string[]} tagsList - Array of classification tags
  * @param {string[]} peopleList - Array of people mentioned in document
  * @param {string|null} accountEmail - Email account that processed the file
+ * @param {string} [fileId] - Drive file ID; adds an idempotency marker
  * @returns {string} Formatted markdown entry
  */
 function formatDriveIngestionEntry(
@@ -315,9 +922,10 @@ function formatDriveIngestionEntry(
   summaryText,
   tagsList,
   peopleList,
-  accountEmail
+  accountEmail,
+  fileId
 ) {
-  const escapedTitle = (title || '')
+  const escapedTitle = escapeDetailsTag_(title || '')
     .replaceAll('\\', '\\\\')
     .replaceAll('[', String.raw`\[`)
     .replaceAll(']', String.raw`\]`)
@@ -328,33 +936,726 @@ function formatDriveIngestionEntry(
   }
   const people = Array.isArray(peopleList) ? peopleList : []
   if (people.length > 0) {
-    entry += '- **People**: ' + people.join(', ') + '\n'
+    entry +=
+      '- **People**: ' +
+      people.map((p) => escapeDetailsTag_(p)).join(', ') +
+      '\n'
   }
   const tags = Array.isArray(tagsList) ? tagsList : []
   if (tags.length > 0) {
-    entry += '- **Tags**: `' + tags.join('`, `') + '`\n'
+    entry +=
+      '- **Tags**: ' +
+      tags.map((t) => formatInlineCodeSpan_(t)).join(', ') +
+      '\n'
   }
   if (summaryText) {
     entry +=
       '- **Summary**:\n' +
-      summaryText
+      escapeDetailsTag_(summaryText)
         .trim()
         .split(/\r?\n/)
         .map((l) => '  > ' + l)
         .join('\n') +
       '\n'
   }
+  if (fileId) {
+    entry +=
+      '<!-- source: drive file=' + sanitizeHtmlCommentPayload(fileId) + ' -->\n'
+  }
   return entry
+}
+
+function pendingShardKey_(idx, gen) {
+  const prefix =
+    gen === 'B'
+      ? DRIVE_INGESTER_PENDING_KEY_ + '_B'
+      : DRIVE_INGESTER_PENDING_KEY_
+  return idx === 0 ? prefix : prefix + '_' + idx
+}
+
+function readActivePendingGen_(props) {
+  if (!props || typeof props.getProperty !== 'function') return 'A'
+  return props.getProperty(DRIVE_INGESTER_PENDING_GEN_KEY_) === 'B' ? 'B' : 'A'
+}
+
+function clearGenShards_(props, gen, startIdx) {
+  if (!props || typeof props.deleteProperty !== 'function') return
+  for (let t = startIdx; t < DRIVE_INGESTER_MAX_PENDING_SHARDS_; t++) {
+    const staleKey = pendingShardKey_(t, gen)
+    const existing =
+      typeof props.getProperty === 'function'
+        ? props.getProperty(staleKey)
+        : null
+    if (!existing) {
+      if (t === 0 && startIdx === 0) props.deleteProperty(staleKey)
+      break
+    }
+    props.deleteProperty(staleKey)
+  }
+}
+
+function compactPendingEntry_(
+  originalName,
+  metadata,
+  lookupFailures,
+  quarantined
+) {
+  const src = metadata && typeof metadata === 'object' ? metadata : {}
+  const entry = {
+    originalName: String(originalName || ''),
+    metadata: {
+      canonicalDomain: src.canonicalDomain || '',
+      subLabel: src.subLabel || '',
+      title: src.title || '',
+      docDate: src.docDate || '',
+      docKind: src.docKind || '',
+      organization: normalizeOrganizationList_(src.organization),
+      people: Array.isArray(src.people) ? src.people : [],
+      tags: Array.isArray(src.tags) ? src.tags : [],
+    },
+  }
+  const failCount = Number(lookupFailures) || 0
+  if (failCount > 0) {
+    entry.lookupFailures = failCount
+  }
+  if (quarantined === true) {
+    entry.quarantined = true
+  }
+  return entry
+}
+
+function parsePendingShardJson_(raw, shardKey) {
+  let parsed = null
+  try {
+    parsed = JSON.parse(raw)
+  } catch (parseErr) {
+    throw new Error(
+      'Malformed pending tagging shard "' +
+        shardKey +
+        '" — repair required: ' +
+        parseErr.message
+    )
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(
+      'Malformed pending tagging shard "' +
+        shardKey +
+        '" — repair required: expected object'
+    )
+  }
+  return parsed
+}
+
+function readPendingTaggingMap_(props) {
+  if (!props || typeof props.getProperty !== 'function') return {}
+  const activeGen = readActivePendingGen_(props)
+  const combined = {}
+  for (let idx = 0; idx < DRIVE_INGESTER_MAX_PENDING_SHARDS_; idx++) {
+    const shardKey = pendingShardKey_(idx, activeGen)
+    const raw = props.getProperty(shardKey)
+    if (!raw) break
+    const parsed = parsePendingShardJson_(raw, shardKey)
+    Object.assign(combined, parsed)
+  }
+  return combined
+}
+
+function appendEntryToShards_(shards, current, id, entry) {
+  const testBatch = Object.assign({}, current)
+  testBatch[id] = entry
+  if (
+    utf8ByteLength(JSON.stringify(testBatch)) <=
+    DRIVE_INGESTER_PENDING_SHARD_LIMIT_BYTES_
+  ) {
+    return testBatch
+  }
+  if (Object.keys(current).length > 0) {
+    shards.push(current)
+  }
+  const singleShard = {}
+  singleShard[id] = entry
+  if (
+    utf8ByteLength(JSON.stringify(singleShard)) >
+    DRIVE_INGESTER_PENDING_SHARD_LIMIT_BYTES_
+  ) {
+    return null
+  }
+  return singleShard
+}
+
+function buildPendingShards_(map) {
+  const keys = Object.keys(map || {})
+  if (keys.length === 0) return []
+  const shards = []
+  let current = {}
+  for (let i = 0; i < keys.length; i++) {
+    const id = keys[i]
+    const nextCurrent = appendEntryToShards_(shards, current, id, map[id])
+    if (!nextCurrent) return null
+    current = nextCurrent
+  }
+  if (Object.keys(current).length > 0) {
+    shards.push(current)
+  }
+  return shards.length <= DRIVE_INGESTER_MAX_PENDING_SHARDS_ ? shards : null
+}
+
+function readLookupResetMarkers_(props) {
+  if (!props || typeof props.getProperty !== 'function') return {}
+  try {
+    const raw = props.getProperty(DRIVE_INGESTER_LOOKUP_RESET_KEY_)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed
+      : null
+  } catch {
+    return null
+  }
+}
+
+function markUncommittedLookupReset_(props, fileId, entry) {
+  if (entry && typeof entry === 'object') {
+    entry.lookupResetPending = true
+  }
+  if (!props || typeof props.setProperty !== 'function' || !fileId) return
+  try {
+    const markers = readLookupResetMarkers_(props) || {}
+    markers[fileId] = true
+    props.setProperty(DRIVE_INGESTER_LOOKUP_RESET_KEY_, JSON.stringify(markers))
+  } catch {
+    // Non-blocking fallback flag already set on entry
+  }
+}
+
+function clearUncommittedLookupReset_(props, fileId, entry) {
+  if (entry && typeof entry === 'object') {
+    delete entry.lookupResetPending
+  }
+  if (!props || !fileId) return
+  try {
+    const markers = readLookupResetMarkers_(props)
+    if (!markers || !markers[fileId]) return
+    delete markers[fileId]
+    if (Object.keys(markers).length > 0) {
+      if (typeof props.setProperty === 'function') {
+        props.setProperty(
+          DRIVE_INGESTER_LOOKUP_RESET_KEY_,
+          JSON.stringify(markers)
+        )
+      }
+      return
+    }
+    if (typeof props.deleteProperty === 'function') {
+      props.deleteProperty(DRIVE_INGESTER_LOOKUP_RESET_KEY_)
+    } else if (typeof props.setProperty === 'function') {
+      props.setProperty(DRIVE_INGESTER_LOOKUP_RESET_KEY_, '{}')
+    }
+  } catch {
+    // Best-effort cleanup
+  }
+}
+
+function clearEmptyPendingQueue_(props, curGen) {
+  const altGen = curGen === 'B' ? 'A' : 'B'
+  clearGenShards_(props, curGen, 0)
+  clearGenShards_(props, altGen, 0)
+  if (typeof props.deleteProperty === 'function') {
+    props.deleteProperty(DRIVE_INGESTER_PENDING_GEN_KEY_)
+    props.deleteProperty(DRIVE_INGESTER_PENDING_CURSOR_KEY_)
+    props.deleteProperty(DRIVE_INGESTER_LOOKUP_RESET_KEY_)
+    return true
+  }
+  if (typeof props.setProperty === 'function') {
+    props.setProperty(pendingShardKey_(0, curGen), '{}')
+    props.setProperty(DRIVE_INGESTER_LOOKUP_RESET_KEY_, '{}')
+  }
+  return true
+}
+
+function commitPendingGeneration_(props, shards, curGen, targetGen) {
+  for (let s = 0; s < shards.length; s++) {
+    props.setProperty(pendingShardKey_(s, targetGen), JSON.stringify(shards[s]))
+  }
+  clearGenShards_(props, targetGen, shards.length)
+  if (targetGen === 'B') {
+    props.setProperty(DRIVE_INGESTER_PENDING_GEN_KEY_, 'B')
+    return
+  }
+  if (curGen === 'B') {
+    if (typeof props.deleteProperty === 'function') {
+      props.deleteProperty(DRIVE_INGESTER_PENDING_GEN_KEY_)
+    } else {
+      props.setProperty(DRIVE_INGESTER_PENDING_GEN_KEY_, 'A')
+    }
+  }
+}
+
+function writePendingTaggingMap_(props, map) {
+  if (!props || typeof props.setProperty !== 'function') return false
+  const shards = buildPendingShards_(map)
+  if (!shards) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Pending tagging queue exceeds bounded ScriptProperties capacity.'
+    )
+    return false
+  }
+  let curGen = 'A'
+  let hasExistingQueue = false
+  let targetGen = 'A'
+  try {
+    curGen = readActivePendingGen_(props)
+    hasExistingQueue = Boolean(
+      typeof props.getProperty === 'function' &&
+      props.getProperty(pendingShardKey_(0, curGen))
+    )
+    targetGen = hasExistingQueue ? (curGen === 'B' ? 'A' : 'B') : 'A'
+    if (shards.length === 0) {
+      return clearEmptyPendingQueue_(props, curGen)
+    }
+    commitPendingGeneration_(props, shards, curGen, targetGen)
+  } catch (e) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Could not persist pending tagging state: ' +
+        e.message
+    )
+    return false
+  }
+  if (hasExistingQueue && targetGen !== curGen) {
+    try {
+      clearGenShards_(props, curGen, 0)
+    } catch (cleanupErr) {
+      console.warn(
+        '[processDriveFilesWithAiIngester] Could not clear retired pending generation "' +
+          curGen +
+          '": ' +
+          cleanupErr.message
+      )
+    }
+  }
+  return true
+}
+
+function recordPendingTagging_(props, fileId, originalName, metadata) {
+  if (!props || !fileId || typeof props.setProperty !== 'function') {
+    return false
+  }
+  try {
+    const map = readPendingTaggingMap_(props)
+    const existingOrig = map[fileId] && map[fileId].originalName
+    map[fileId] = compactPendingEntry_(existingOrig || originalName, metadata)
+    return writePendingTaggingMap_(props, map)
+  } catch (e) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Could not read pending tagging state before record: ' +
+        e.message
+    )
+    return false
+  }
+}
+
+function clearPendingTagging_(props, fileId) {
+  if (!props || !fileId) return false
+  try {
+    const map = readPendingTaggingMap_(props)
+    if (!Object.prototype.hasOwnProperty.call(map, fileId)) return true
+    delete map[fileId]
+    const saved = writePendingTaggingMap_(props, map)
+    if (saved) {
+      clearUncommittedLookupReset_(props, fileId, null)
+    }
+    return saved
+  } catch (e) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Could not read pending tagging state before clear: ' +
+        e.message
+    )
+    return false
+  }
+}
+
+function shouldCarryOriginalName_(file, filingResult, savedOriginalName) {
+  if (!savedOriginalName) return false
+  const currentName = typeof file.getName === 'function' ? file.getName() : ''
+  if (currentName && currentName !== savedOriginalName) return true
+  return Boolean(
+    filingResult &&
+    filingResult.moved &&
+    filingResult.fileName !== savedOriginalName
+  )
+}
+
+function completeFileFilingAndTagging_(
+  file,
+  metadata,
+  originalNameBeforeMove,
+  config,
+  services,
+  props
+) {
+  const fileId = typeof file.getId === 'function' ? file.getId() : ''
+  let pendingMap = {}
+  try {
+    pendingMap = readPendingTaggingMap_(props)
+  } catch (e) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Could not read pending tagging state: ' +
+        e.message
+    )
+    return false
+  }
+  const alreadyPending = Boolean(
+    fileId && Object.prototype.hasOwnProperty.call(pendingMap, fileId)
+  )
+  const mime = typeof file.getMimeType === 'function' ? file.getMimeType() : ''
+  const normalizedMeta = alreadyPending
+    ? metadata
+    : normalizeIngestionMetadata_(metadata, file, mime, services)
+  const savedOriginalName =
+    (alreadyPending && pendingMap[fileId].originalName) ||
+    originalNameBeforeMove ||
+    file.getName()
+
+  if (
+    !alreadyPending &&
+    !recordPendingTagging_(props, fileId, savedOriginalName, normalizedMeta)
+  ) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Skipping filing because pending retry state could not be persisted: ' +
+        savedOriginalName
+    )
+    return false
+  }
+
+  const filingMeta = savedOriginalName
+    ? Object.assign({}, normalizedMeta, { originalName: savedOriginalName })
+    : normalizedMeta
+  const filingResult = autoFileInboxItem(file, filingMeta, config, services)
+  if (filingResult && filingResult.reason === 'collision-cap-exhausted') {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Collision cap exhausted during filing; skipping tagging for retry: ' +
+        savedOriginalName
+    )
+    clearPendingTagging_(props, fileId)
+    return false
+  }
+
+  const metadataForTag = shouldCarryOriginalName_(
+    file,
+    filingResult,
+    savedOriginalName
+  )
+    ? Object.assign({}, normalizedMeta, { originalName: savedOriginalName })
+    : normalizedMeta
+
+  const tagged = applyDualLayerTagsToDriveFile(file, metadataForTag, services)
+  if (!tagged) {
+    const labelName =
+      (typeof file.getName === 'function' && file.getName()) ||
+      savedOriginalName
+    console.warn(
+      '[processDriveFilesWithAiIngester] Tagging failed; keeping pending retry entry for: ' +
+        labelName
+    )
+    return false
+  }
+
+  clearPendingTagging_(props, fileId)
+  return true
+}
+
+function updatePendingEntryState_(
+  props,
+  fileId,
+  entry,
+  failureCount,
+  quarantined
+) {
+  try {
+    const latestMap = readPendingTaggingMap_(props)
+    if (!Object.prototype.hasOwnProperty.call(latestMap, fileId)) {
+      clearUncommittedLookupReset_(props, fileId, entry)
+      return true
+    }
+    const cur = latestMap[fileId] || entry
+    latestMap[fileId] = compactPendingEntry_(
+      cur.originalName || entry.originalName,
+      cur.metadata || entry.metadata,
+      failureCount,
+      quarantined
+    )
+    const saved = writePendingTaggingMap_(props, latestMap)
+    if (!saved) {
+      console.warn(
+        '[processDriveFilesWithAiIngester] Could not persist pending state update for "' +
+          fileId +
+          '".'
+      )
+      if (failureCount === 0 && !quarantined) {
+        markUncommittedLookupReset_(props, fileId, entry)
+      }
+      return false
+    }
+    clearUncommittedLookupReset_(props, fileId, entry)
+    return true
+  } catch (updateErr) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Could not update lookup failure count for "' +
+        fileId +
+        '": ' +
+        updateErr.message
+    )
+    if (failureCount === 0 && !quarantined) {
+      markUncommittedLookupReset_(props, fileId, entry)
+    }
+    return false
+  }
+}
+
+function handlePendingLookupFailure_(props, fileId, entry, lookupErr) {
+  const markers = readLookupResetMarkers_(props)
+  const hasPendingReset = Boolean(
+    (entry && entry.lookupResetPending) ||
+    markers === null ||
+    (markers && markers[fileId])
+  )
+  const priorFailures = hasPendingReset ? 0 : Number(entry.lookupFailures) || 0
+  const nextFailures = priorFailures + 1
+  if (nextFailures >= DRIVE_INGESTER_MAX_LOOKUP_FAILURES_) {
+    updatePendingEntryState_(props, fileId, entry, nextFailures, true)
+    console.error(
+      '[processDriveFilesWithAiIngester] Quarantining pending tagging entry "' +
+        fileId +
+        '" after ' +
+        nextFailures +
+        ' failed getFileById lookups: ' +
+        lookupErr.message
+    )
+    return
+  }
+  updatePendingEntryState_(props, fileId, entry, nextFailures, false)
+  console.warn(
+    '[processDriveFilesWithAiIngester] Pending getFileById lookup failed (' +
+      nextFailures +
+      '/' +
+      DRIVE_INGESTER_MAX_LOOKUP_FAILURES_ +
+      ') for "' +
+      fileId +
+      '": ' +
+      lookupErr.message
+  )
+}
+
+function isPendingFileMissingOrTrashed_(props, fileId, file) {
+  if (!file) {
+    clearPendingTagging_(props, fileId)
+    return true
+  }
+  let trashed = false
+  try {
+    trashed = typeof file.isTrashed === 'function' && file.isTrashed()
+  } catch (trashErr) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Trash check failed for "' +
+        fileId +
+        '": ' +
+        trashErr.message
+    )
+    return true
+  }
+  if (trashed) {
+    clearPendingTagging_(props, fileId)
+    return true
+  }
+  return false
+}
+
+function retrySinglePendingEntry_(props, fileId, entry, config, services) {
+  if (!entry || !entry.metadata) {
+    clearPendingTagging_(props, fileId)
+    return false
+  }
+  let file = null
+  try {
+    file = services.DriveApp.getFileById(fileId)
+  } catch (lookupErr) {
+    handlePendingLookupFailure_(props, fileId, entry, lookupErr)
+    return false
+  }
+  if (isPendingFileMissingOrTrashed_(props, fileId, file)) {
+    return false
+  }
+  let completed = false
+  try {
+    completed = completeFileFilingAndTagging_(
+      file,
+      entry.metadata,
+      entry.originalName,
+      config,
+      services,
+      props
+    )
+  } catch (pendingErr) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Pending tagging retry failed for "' +
+        fileId +
+        '": ' +
+        pendingErr.message
+    )
+  }
+  if (!completed && (Number(entry.lookupFailures) > 0 || entry.quarantined)) {
+    updatePendingEntryState_(props, fileId, entry, 0, false)
+  }
+  return completed
+}
+
+function resolvePendingStartIndex_(props, pendingIds) {
+  if (!props || typeof props.getProperty !== 'function') return 0
+  try {
+    const savedCursor = props.getProperty(DRIVE_INGESTER_PENDING_CURSOR_KEY_)
+    const foundIdx = savedCursor ? pendingIds.indexOf(savedCursor) : -1
+    return foundIdx > 0 ? foundIdx : 0
+  } catch {
+    return 0
+  }
+}
+
+function updatePendingCursor_(props, pendingIds, startIdx, attempts) {
+  if (!props || typeof props.setProperty !== 'function') return
+  try {
+    const nextIdx = (startIdx + attempts) % pendingIds.length
+    if (nextIdx === 0 || attempts >= pendingIds.length) {
+      if (typeof props.deleteProperty === 'function') {
+        props.deleteProperty(DRIVE_INGESTER_PENDING_CURSOR_KEY_)
+      }
+      return
+    }
+    props.setProperty(DRIVE_INGESTER_PENDING_CURSOR_KEY_, pendingIds[nextIdx])
+  } catch {
+    // Non-blocking cursor persistence
+  }
+}
+
+function processPendingTagging_(props, config, services, maxFiles) {
+  let pendingMap = {}
+  try {
+    pendingMap = readPendingTaggingMap_(props)
+  } catch (e) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Could not read pending tagging state for retries: ' +
+        e.message
+    )
+    return 0
+  }
+  const pendingIds = Object.keys(pendingMap).filter(
+    (id) => !pendingMap[id] || !pendingMap[id].quarantined
+  )
+  if (pendingIds.length === 0) return 0
+  const driveApp = services && services.DriveApp
+  if (!driveApp || typeof driveApp.getFileById !== 'function') return 0
+
+  const rawLimit = Number(maxFiles)
+  const maxAttempts = rawLimit > 0 ? Math.floor(rawLimit) : pendingIds.length
+  const attemptBudget = Math.min(pendingIds.length, maxAttempts)
+  const startIdx = resolvePendingStartIndex_(props, pendingIds)
+
+  let completed = 0
+  let attempts = 0
+  for (; attempts < attemptBudget; attempts++) {
+    const fileId = pendingIds[(startIdx + attempts) % pendingIds.length]
+    if (
+      retrySinglePendingEntry_(
+        props,
+        fileId,
+        pendingMap[fileId],
+        config,
+        services
+      )
+    ) {
+      completed++
+    }
+  }
+  updatePendingCursor_(props, pendingIds, startIdx, attempts)
+  return completed
+}
+
+function resumeQuarantinedPendingTagging(props, config, services, options) {
+  let pendingMap = {}
+  try {
+    pendingMap = readPendingTaggingMap_(props)
+  } catch (e) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Could not read pending tagging state for quarantine resume: ' +
+        e.message
+    )
+    return 0
+  }
+  const driveApp = services && services.DriveApp
+  if (!driveApp || typeof driveApp.getFileById !== 'function') return 0
+
+  const targetFileId =
+    typeof options === 'string' ? options : (options && options.fileId) || ''
+  const rawLimit =
+    options && typeof options === 'object' ? Number(options.maxFiles) : 0
+  const maxLimit = rawLimit > 0 ? Math.floor(rawLimit) : 0
+
+  const quarantinedIds = Object.keys(pendingMap).filter(
+    (id) =>
+      pendingMap[id] &&
+      pendingMap[id].quarantined === true &&
+      (!targetFileId || id === targetFileId)
+  )
+  const limit =
+    maxLimit > 0
+      ? Math.min(quarantinedIds.length, maxLimit)
+      : quarantinedIds.length
+  let completed = 0
+  for (let i = 0; i < limit; i++) {
+    const fileId = quarantinedIds[i]
+    if (
+      retrySinglePendingEntry_(
+        props,
+        fileId,
+        pendingMap[fileId],
+        config,
+        services
+      )
+    ) {
+      completed++
+    }
+  }
+  return completed
 }
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
+    utf8ByteLength,
+    truncateUtf8ByBytes,
+    sanitizeDriveSegment,
+    setDriveApiPropertiesSafe_,
+    getFolderPathForFile,
+    isExcludedDriveFile,
+    isFileDirectlyInConfiguredInbox_,
     extractFileContentText,
+    buildGeminiInlinePart_,
     analyzeDocumentWithAi,
     applyDualLayerTagsToDriveFile,
+    resolveIngesterSubfolderName,
+    formatInboxCanonicalFilename,
+    autoFileInboxItem,
     extractJsonSubstring,
     parseRetryDelayMs,
     getNotePathForDomain,
     formatDriveIngestionEntry,
+    readPendingTaggingMap_,
+    writePendingTaggingMap_,
+    recordPendingTagging_,
+    clearPendingTagging_,
+    completeFileFilingAndTagging_,
+    processPendingTagging_,
+    resumeQuarantinedPendingTagging,
+    normalizeIngestionMetadata_,
+    noteLogShardSuffix_,
+    isInCanonicalFolderTree_,
   }
 }

@@ -3,42 +3,74 @@
  * Performs atomic GET -> PUT markdown updates with 404 auto-initialization.
  */
 
-var RULE6_PATTERNS = [[/\uFFFD/, 'U+FFFD replacement character']]
+// Import shared Rule 6 helpers when running under Jest
+var sharedHelpers_ = (() => {
+  if (typeof module !== 'undefined' && module.exports) {
+    return require('../gas-utils.js')
+  }
+  return {}
+})()
 
-/** Refuse to write an entry that already shows mojibake. */
-function assertClean_(text, what) {
-  if (!text) return
-  for (var i = 0; i < RULE6_PATTERNS.length; i++) {
-    if (RULE6_PATTERNS[i][0].test(text)) {
-      throw new Error(
-        'Rule 6: refusing to write ' + what + ' — ' + RULE6_PATTERNS[i][1]
-      )
+// Use shared helpers if available (Jest), otherwise use inline fallbacks
+var assertClean_ =
+  sharedHelpers_.assertClean_ ||
+  (function () {
+    var patterns = [
+      [/\S \? \S/, "' ? ' between words (was an em dash or a · separator)"],
+      [/\?\?/, "'??' (was a multi-codepoint emoji)"],
+      [/[A-Za-z]\?[A-Za-z]/, "'?' inside a word (was a curly apostrophe)"],
+      [/�/, 'U+FFFD replacement character'],
+    ]
+    return function (text, what) {
+      if (!text) return
+      var stripped = String(text).replace(/https?:\/\/\S+/g, '')
+      for (var i = 0; i < patterns.length; i++) {
+        if (patterns[i][0].test(stripped)) {
+          throw new Error(
+            'Rule 6: refusing to write ' + what + ' — ' + patterns[i][1]
+          )
+        }
+      }
     }
-  }
-}
+  })()
 
-/** Refuse to write when a non-ASCII char in the source text became '?' on the way out. */
-function assertNoAsciiReplacement_(source, rendered) {
-  if (!source || !rendered) return
-  if (rendered.indexOf('?') === -1) return
-  var lost = []
-  for (var i = 0; i < source.length; i++) {
-    var c = source.charAt(i)
-    if (
-      c.charCodeAt(0) > 127 &&
-      rendered.indexOf(c) === -1 &&
-      lost.indexOf(c) === -1
-    ) {
-      lost.push(c)
+var assertNoAsciiReplacement_ =
+  sharedHelpers_.assertNoAsciiReplacement_ ||
+  (function () {
+    return function (source, rendered) {
+      if (!source || !rendered) return
+      if (rendered.indexOf('?') === -1) return
+      var lost = []
+      for (var i = 0; i < source.length; i++) {
+        var c = source.charAt(i)
+        if (
+          c.charCodeAt(0) > 127 &&
+          rendered.indexOf(c) === -1 &&
+          lost.indexOf(c) === -1
+        ) {
+          lost.push(c)
+        }
+      }
+      if (lost.length) {
+        throw new Error(
+          'Rule 6: refusing to write text that flattened non-ASCII to "?": ' +
+            lost.join(' ') +
+            ' — encode as UTF-8, not ASCII.'
+        )
+      }
     }
-  }
-  if (lost.length) {
-    throw new Error(
-      'Rule 6: refusing to write text that flattened non-ASCII to "?": ' +
-        lost.join(' ') +
-        ' — encode as UTF-8, not ASCII.'
-    )
-  }
+  })()
+
+/** Returns the `<!-- source: ... -->` idempotency marker in an entry, or ''. */
+function extractEntrySourceMarker_(entryMd) {
+  var text = String(entryMd || '')
+  var start = text.indexOf('<!-- source: ')
+  if (start === -1) return ''
+  var end = text.indexOf(' -->', start + 13)
+  if (end === -1) return ''
+  var nl = text.indexOf('\n', start)
+  if (nl !== -1 && nl < end) return ''
+  return text.slice(start, end + 4)
 }
 
 /**
@@ -74,6 +106,9 @@ function appendMarkdownEntryToGitHubRepo(
     )
     if (result === true || result === 'IDEMPOTENT_SKIP') {
       return true
+    }
+    if (result === 'FILE_TOO_LARGE') {
+      break
     }
     if (attempt < maxRetries) {
       console.log(
@@ -143,7 +178,7 @@ function executeGitHubCommit(filePath, entryContent, commitMessage, config) {
           '[gitHubSync] File exceeds 1MB (encoding: none), skipping commit to prevent note truncation: ' +
             filePath
         )
-        return false
+        return 'FILE_TOO_LARGE'
       }
       sha = fileData.sha
       // GitHub returns Base64 wrapped in newlines every 60 chars; strip them
@@ -153,20 +188,40 @@ function executeGitHubCommit(filePath, entryContent, commitMessage, config) {
       )
       existingContent = Utilities.newBlob(decodedBytes).getDataAsString()
 
-      // Idempotency: skip when this exact entry is already present.
-      if (existingContent.indexOf(entryContent.trim()) !== -1) {
+      // Idempotency: entries with a source marker are keyed on the source file;
+      // otherwise skip when this exact entry is already present.
+      var marker = extractEntrySourceMarker_(entryContent)
+      var alreadyPresent = marker
+        ? existingContent.indexOf(marker) !== -1
+        : existingContent.indexOf(entryContent.trim()) !== -1
+      if (alreadyPresent) {
         console.log(
           '[gitHubSync] Idempotent Skip: Entry already exists in ' + filePath
         )
         return 'IDEMPOTENT_SKIP'
       }
     } else if (statusCode === 404) {
+      var parts = String(filePath || '')
+        .split('/')
+        .filter(Boolean)
+      var rawTopic = parts.length > 0 ? parts[0] : 'Ingested Records'
+      var shardName =
+        parts.length > 1
+          ? parts[parts.length - 1].replace(/\.[^.]+$/, '')
+          : 'index'
+      var title =
+        shardName && shardName !== 'index'
+          ? rawTopic + ' — ' + shardName
+          : rawTopic
       existingContent =
         '---\ntitle: ' +
-        filePath.split('/')[0] +
+        title +
         '\ncreated: ' +
         Utilities.formatDate(new Date(), 'GMT', 'yyyy-MM-dd') +
-        '\nnotebook: self-private\nsection: index\n---\n\n## Key References & Logs\n'
+        '\nnotebook: self-private\nsection: activity\n---\n\n' +
+        '# ' +
+        title +
+        '\n\n## 3. Ingested Activity Logs\n<details open><summary><b>Activity Logs</b></summary>\n</details>\n'
     } else {
       console.error(
         '[gitHubSync] GitHub GET HTTP ' +
@@ -177,7 +232,10 @@ function executeGitHubCommit(filePath, entryContent, commitMessage, config) {
       return false
     }
 
-    var updatedContent = existingContent + '\n' + entryContent
+    var updatedContent = insertEntryIntoLogSection(
+      existingContent,
+      entryContent
+    )
 
     // Rule 6 Guard: refuse to commit an entry that already shows U+FFFD mojibake.
     assertClean_(entryContent, 'new entry for ' + filePath)
@@ -235,12 +293,37 @@ function executeGitHubCommit(filePath, entryContent, commitMessage, config) {
   return false
 }
 
+function insertEntryIntoLogSection(fullContent, newEntry) {
+  if (!fullContent && !newEntry) return ''
+  if (!fullContent) return String(newEntry)
+  if (!newEntry) return String(fullContent)
+
+  var section3Marker = '## 3. Ingested Activity'
+  var section3Index = fullContent.indexOf(section3Marker)
+  var detailsMarker = '</details>'
+  var lastDetailsIndex =
+    section3Index !== -1 ? fullContent.lastIndexOf(detailsMarker) : -1
+  var detailsIndex = lastDetailsIndex >= section3Index ? lastDetailsIndex : -1
+
+  if (detailsIndex !== -1) {
+    return (
+      fullContent.substring(0, detailsIndex) +
+      newEntry +
+      '\n' +
+      fullContent.substring(detailsIndex)
+    )
+  }
+
+  return fullContent + '\n' + newEntry
+}
+
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     appendMarkdownEntryToGitHubRepo: appendMarkdownEntryToGitHubRepo,
     executeGitHubCommit: executeGitHubCommit,
+    insertEntryIntoLogSection: insertEntryIntoLogSection,
+    extractEntrySourceMarker_: extractEntrySourceMarker_,
     assertClean_: assertClean_,
     assertNoAsciiReplacement_: assertNoAsciiReplacement_,
-    RULE6_PATTERNS: RULE6_PATTERNS,
   }
 }
