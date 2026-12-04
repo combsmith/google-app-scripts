@@ -3352,12 +3352,6 @@ function auditClassifications(threads, config, services) {
                 ? att.getName()
                 : att.name || 'unnamed'
             try {
-              const targetFolder = findDriveTaxonomyFolder_(
-                domain,
-                subfolderName,
-                driveApp,
-                driveRootOptions_(config)
-              )
               const canonicalAttName = computeMessageAttachmentName_(
                 attName,
                 msg,
@@ -3366,39 +3360,28 @@ function auditClassifications(threads, config, services) {
               )
               const altNames =
                 canonicalAttName !== attName ? [attName] : undefined
-              // Reuse the backfill's content-matching lookup (including conflict-renamed
-              // and canonical ISO-named candidates) so a same-named unrelated file cannot
-              // hide a missing attachment.
-              const candidates = targetFolder
-                ? collectCandidateDriveFiles_(
-                    targetFolder,
-                    canonicalAttName,
-                    altNames
-                  )
-                : null
+              // Reuse the backfill's content-matching lookup across current and legacy
+              // subfolders so a legacy-folder match is not flagged as missing.
               const auditHelperFns = {
                 getFileHash: config?.getFileHash || getFileHash,
                 allowCrossThreadContentMatch: true,
               }
-              let driveFile = null
-              while (
-                candidates &&
-                typeof candidates.hasNext === 'function' &&
-                candidates.hasNext()
-              ) {
-                const candidate = candidates.next()
-                if (
-                  doesDriveFileMatchThreadAttachment_(
-                    candidate,
-                    att,
-                    id,
-                    auditHelperFns
-                  )
-                ) {
-                  driveFile = candidate
-                  break
+              const driveFile = findAuditAttachmentAcrossFolders_(
+                {
+                  domain: domain,
+                  subLabel: subLabel,
+                  subfolderName: subfolderName,
+                  driveApp: driveApp,
+                  config: config,
+                },
+                {
+                  canonicalAttName: canonicalAttName,
+                  altNames: altNames,
+                  att: att,
+                  threadId: id,
+                  auditHelperFns: auditHelperFns,
                 }
-              }
+              )
               if (!driveFile) {
                 flags.push(
                   'MISSING_DRIVE_ATTACHMENT: Eligible attachment "' +
@@ -5014,27 +4997,119 @@ function resolveBackfillLegacyFolders_(
   return result
 }
 
+function findMatchingAuditAttachmentInFolder_(folder, lookupOpts) {
+  if (!folder) return null
+  const candidates = collectCandidateDriveFiles_(
+    folder,
+    lookupOpts.canonicalAttName,
+    lookupOpts.altNames
+  )
+  while (
+    candidates &&
+    typeof candidates.hasNext === 'function' &&
+    candidates.hasNext()
+  ) {
+    const candidate = candidates.next()
+    if (
+      doesDriveFileMatchThreadAttachment_(
+        candidate,
+        lookupOpts.att,
+        lookupOpts.threadId,
+        lookupOpts.auditHelperFns
+      )
+    ) {
+      return candidate
+    }
+  }
+  return null
+}
+
+function findAuditAttachmentAcrossFolders_(auditCtx, lookupOpts) {
+  const rootOpts = driveRootOptions_(auditCtx.config)
+  const targetFolder = findDriveTaxonomyFolder_(
+    auditCtx.domain,
+    auditCtx.subfolderName,
+    auditCtx.driveApp,
+    rootOpts
+  )
+  const inTarget = findMatchingAuditAttachmentInFolder_(
+    targetFolder,
+    lookupOpts
+  )
+  if (inTarget) return inTarget
+  const legacySubs = resolveLegacySubfolderCandidates_(
+    auditCtx.domain,
+    auditCtx.subLabel,
+    auditCtx.subfolderName,
+    auditCtx.config
+  )
+  for (let i = 0; i < legacySubs.length; i++) {
+    const legacyFolder = findDriveTaxonomyFolder_(
+      auditCtx.domain,
+      legacySubs[i],
+      auditCtx.driveApp,
+      rootOpts
+    )
+    const inLegacy = findMatchingAuditAttachmentInFolder_(
+      legacyFolder,
+      lookupOpts
+    )
+    if (inLegacy) return inLegacy
+  }
+  return null
+}
+
 function relocateLegacyBackfillFileIfOwned_(
   legacyFile,
-  targetFolder,
-  threadId,
+  relocateOpts,
   services
 ) {
+  const targetFolder = relocateOpts.targetFolder
   if (!targetFolder || typeof legacyFile.moveTo !== 'function') return false
   return withDriveAttachmentLock_(services, function () {
     const isShared =
       typeof legacyFile.makeCopy === 'function' &&
-      isDriveFileSharedWithOtherThreads_(legacyFile, threadId)
+      isDriveFileSharedWithOtherThreads_(legacyFile, relocateOpts.threadId)
     if (isShared) return false
     const curName =
-      typeof legacyFile.getName === 'function' ? legacyFile.getName() : ''
+      typeof legacyFile.getName === 'function'
+        ? legacyFile.getName()
+        : relocateOpts.rawAttName || ''
     const destName = curName
       ? resolveAttachmentName(targetFolder, curName, legacyFile, services)
       : ''
+    if (
+      relocateOpts.rawAttName &&
+      destName &&
+      destName !== relocateOpts.rawAttName
+    ) {
+      registerFolderFileNameAlias_(
+        targetFolder,
+        relocateOpts.rawAttName,
+        destName
+      )
+    }
     if (destName && destName !== curName) {
       renameDriveEntityForRelocation_(legacyFile, destName)
     }
     legacyFile.moveTo(targetFolder)
+    const effectiveZipName = (
+      destName ||
+      curName ||
+      relocateOpts.rawAttName ||
+      ''
+    ).toLowerCase()
+    if (relocateOpts.sourceFolder && effectiveZipName.endsWith('.zip')) {
+      const oldZipStem = curName.replace(/\.zip$/i, '')
+      const destZipStem = (destName || curName).replace(/\.zip$/i, '')
+      relocateZipExtractedFolder_(
+        relocateOpts.sourceFolder,
+        targetFolder,
+        oldZipStem,
+        destZipStem,
+        false
+      )
+    }
     return true
   })
 }
@@ -5068,8 +5143,12 @@ function findBackfillAttachmentAcrossFolders_(
     if (!lookupSpec.isDryRun) {
       const moved = relocateLegacyBackfillFileIfOwned_(
         matched,
-        targetFolder,
-        lookupSpec.threadId,
+        {
+          sourceFolder: entry.folder,
+          targetFolder: targetFolder,
+          threadId: lookupSpec.threadId,
+          rawAttName: lookupSpec.fileName,
+        },
         services
       )
       return {
@@ -6496,6 +6575,7 @@ function auditAndBackfillCanonicalAttachments(options, config, services) {
           legacyFolders,
           {
             targetName: targetName,
+            fileName: fileName,
             altNames: altNames,
             newFileBlob: newFileBlob,
             helperFns: helperFns,

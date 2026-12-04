@@ -4064,6 +4064,245 @@ describe.each([
         })
         expect(filesUpdateCalls[0].media).toBeNull()
         expect(filesUpdateCalls[0].opts).toEqual({ supportsAllDrives: true })
+
+        // 7. Codex P2 (PRRT_kwDORFz9wc6_29vQ): auditClassifications checks legacy folders before flagging MISSING_DRIVE_ATTACHMENT
+        const legacyAuditIndexedFile = {
+          getId: () => 'audit-mort-1',
+          getName: () => 'audit-mort.pdf',
+          getSize: () => bytes.length,
+          getBytes: () => bytes,
+          getBlob: () => ({ getBytes: () => bytes }),
+          getDescription: () =>
+            '[AI_INDEXED] [AI_INDEXED:v2]\nDomain: 02_Finance_Legal\nSub-label: Finance/Mortgage\nThread-ID: th-audit-indexed',
+        }
+        const legacyAuditUntaggedFile = {
+          getId: () => 'audit-mort-2',
+          getName: () => 'audit-untagged.pdf',
+          getSize: () => bytes.length,
+          getBytes: () => bytes,
+          getBlob: () => ({ getBytes: () => bytes }),
+          getDescription: () => 'Thread-ID: th-audit-untagged',
+        }
+        const auditMortDir = {
+          getName: () => 'Mortgage',
+          getFilesByName: (n) =>
+            mkIter(
+              n === 'audit-mort.pdf'
+                ? [legacyAuditIndexedFile]
+                : n === 'audit-untagged.pdf'
+                  ? [legacyAuditUntaggedFile]
+                  : []
+            ),
+        }
+        const auditBankingDir = {
+          getName: () => 'Banking',
+          getFilesByName: () => mkIter([]),
+        }
+        const auditFinRoot = {
+          getFoldersByName: (n) =>
+            mkIter(
+              n === 'Mortgage'
+                ? [auditMortDir]
+                : n === 'Banking'
+                  ? [auditBankingDir]
+                  : []
+            ),
+        }
+        const auditLegacyDriveApp = {
+          getRootFolder: () => ({
+            getFoldersByName: (n) =>
+              mkIter(n === '02_Finance_Legal' ? [auditFinRoot] : []),
+          }),
+        }
+        const auditIndexedReport = mod.auditClassifications(
+          [
+            {
+              getId: () => 'th-audit-indexed',
+              getFirstMessageSubject: () => 'Mortgage Statement',
+              getLabels: () => [
+                label('02_Finance_Legal'),
+                label('Finance/Mortgage'),
+              ],
+              getMessages: () => [
+                {
+                  getPlainBody: () => 'statement',
+                  getAttachments: () => [
+                    {
+                      getName: () => 'audit-mort.pdf',
+                      getContentType: () => 'application/pdf',
+                      getSize: () => bytes.length,
+                      getBytes: () => bytes,
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+          {
+            canonicalDomains: ['02_Finance_Legal'],
+            allowDynamicSubfolders: false,
+            driveApp: auditLegacyDriveApp,
+          }
+        )
+        expect(auditIndexedReport.flaggedCount).toBe(0)
+
+        const auditUntaggedReport = mod.auditClassifications(
+          [
+            {
+              getId: () => 'th-audit-untagged',
+              getFirstMessageSubject: () => 'Untagged Mortgage Doc',
+              getLabels: () => [
+                label('02_Finance_Legal'),
+                label('Finance/Mortgage'),
+              ],
+              getMessages: () => [
+                {
+                  getPlainBody: () => 'statement',
+                  getAttachments: () => [
+                    {
+                      getName: () => 'audit-untagged.pdf',
+                      getContentType: () => 'application/pdf',
+                      getSize: () => bytes.length,
+                      getBytes: () => bytes,
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+          {
+            canonicalDomains: ['02_Finance_Legal'],
+            allowDynamicSubfolders: false,
+            driveApp: auditLegacyDriveApp,
+          }
+        )
+        expect(auditUntaggedReport.flaggedCount).toBe(1)
+        expect(auditUntaggedReport.findings[0].flags).toEqual([
+          expect.stringContaining('UNTAGGED_DRIVE_ATTACHMENT'),
+        ])
+
+        // 8. Codex P2 (PRRT_kwDORFz9wc6_29vV): relocating legacy ZIP also relocates companion extracted folder
+        const zipLegacyFiles = []
+        const zipBankFiles = []
+        let bundleName = 'bundle.zip'
+        const legacyZipFile = {
+          getId: () => 'f-zip-legacy',
+          getName: () => bundleName,
+          setName: jest.fn((n) => {
+            bundleName = n
+          }),
+          getSize: () => bytes.length,
+          getBytes: () => bytes,
+          getBlob: () => ({ getBytes: () => bytes }),
+          getDescription: () =>
+            '[AI_INDEXED] [AI_INDEXED:v2]\nDomain: 02_Finance_Legal\nSub-label: Finance/Mortgage\nThread-ID: th-zip-mort',
+          setDescription: jest.fn(),
+          moveTo: jest.fn(() => {
+            const idx = zipLegacyFiles.indexOf(legacyZipFile)
+            if (idx !== -1) zipLegacyFiles.splice(idx, 1)
+            zipBankFiles.push(legacyZipFile)
+          }),
+        }
+        const collidingBankZip = {
+          getId: () => 'f-zip-bank-clash',
+          getName: () => 'bundle.zip',
+          getSize: () => bytes.length + 5,
+          getBytes: () => Buffer.from('different-zip-bytes', 'utf8'),
+          getBlob: () => ({
+            getBytes: () => Buffer.from('different-zip-bytes', 'utf8'),
+          }),
+          getDescription: () => '',
+        }
+        zipLegacyFiles.push(legacyZipFile)
+        zipBankFiles.push(collidingBankZip)
+
+        let extractedFolderName = 'bundle'
+        const extractedSubfolder = {
+          getName: () => extractedFolderName,
+          setName: jest.fn((n) => {
+            extractedFolderName = n
+          }),
+          moveTo: jest.fn(),
+        }
+        const zipMortDir = {
+          getName: () => 'Mortgage',
+          getFilesByName: (n) =>
+            mkIter(zipLegacyFiles.filter((f) => f.getName() === n)),
+          getFoldersByName: (n) =>
+            mkIter(n === 'bundle' ? [extractedSubfolder] : []),
+        }
+        const zipBankDir = {
+          getName: () => 'Banking',
+          getFilesByName: (n) =>
+            mkIter(zipBankFiles.filter((f) => f.getName() === n)),
+          createFile: jest.fn(),
+        }
+        const zipFinRoot = {
+          getFoldersByName: (n) =>
+            mkIter(
+              n === 'Mortgage'
+                ? [zipMortDir]
+                : n === 'Banking'
+                  ? [zipBankDir]
+                  : []
+            ),
+          createFolder: () => zipBankDir,
+        }
+        const zipBackfillReport = mod.auditAndBackfillCanonicalAttachments(
+          { dryRun: false, maxThreads: 5 },
+          {
+            canonicalDomains: ['02_Finance_Legal'],
+            allowDynamicSubfolders: false,
+          },
+          {
+            GmailApp: {
+              search: () => [
+                {
+                  getId: () => 'th-zip-mort',
+                  getFirstMessageSubject: () => 'Bundle',
+                  labels: ['02_Finance_Legal', 'Finance/Mortgage'],
+                  getMessages: () => [
+                    {
+                      getAttachments: () => [
+                        {
+                          getName: () => 'bundle.zip',
+                          getContentType: () => 'application/zip',
+                          getSize: () => bytes.length,
+                          getBytes: () => bytes,
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+            DriveApp: {
+              getRootFolder: () => ({
+                getFoldersByName: () => mkIter([zipFinRoot]),
+                createFolder: () => zipFinRoot,
+              }),
+            },
+            Drive: {
+              Files: {
+                get: () => ({
+                  properties: {
+                    ai_indexed: 'v2',
+                    ai_domain: '02_Finance_Legal',
+                    ai_sublabel: 'Finance/Mortgage',
+                  },
+                }),
+                update: jest.fn(),
+              },
+            },
+          }
+        )
+        expect(zipBackfillReport.missingFromDrive).toBe(0)
+        expect(zipBackfillReport.alreadyStoredAndTagged).toBe(1)
+        expect(legacyZipFile.setName).toHaveBeenCalledWith('bundle (v2).zip')
+        expect(legacyZipFile.moveTo).toHaveBeenCalledWith(zipBankDir)
+        expect(extractedSubfolder.setName).toHaveBeenCalledWith('bundle (v2)')
+        expect(extractedSubfolder.moveTo).toHaveBeenCalledWith(zipBankDir)
+        expect(zipBankDir.createFile).not.toHaveBeenCalled()
       } finally {
         warnSpy.mockRestore()
         logSpy.mockRestore()
