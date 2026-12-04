@@ -74,6 +74,25 @@ function getAiClassifierConfig() {
   var manualReviewLabel = getProp('MANUAL_REVIEW_LABEL') || 'AI/Manual-Review'
   var manualReviewLabelQuery = manualReviewLabel.replace(/\s+/g, '-')
 
+  var customSublabelFolderMap = {}
+  var rawSublabelFolderMap = getProp('CUSTOM_SUBLABEL_FOLDER_MAP')
+  if (rawSublabelFolderMap) {
+    try {
+      var parsedSublabelFolderMap = JSON.parse(rawSublabelFolderMap)
+      if (
+        parsedSublabelFolderMap &&
+        typeof parsedSublabelFolderMap === 'object' &&
+        !Array.isArray(parsedSublabelFolderMap)
+      ) {
+        customSublabelFolderMap = parsedSublabelFolderMap
+      }
+    } catch {
+      console.warn(
+        '[getAiClassifierConfig] Invalid CUSTOM_SUBLABEL_FOLDER_MAP JSON; ignoring.'
+      )
+    }
+  }
+
   return {
     geminiApiKey: getProp('GEMINI_API_KEY') || '',
     geminiModel: modelName,
@@ -83,6 +102,8 @@ function getAiClassifierConfig() {
     githubRepoName: getProp('GITHUB_REPO_NAME') || '',
     driveRootFolderName: getProp('DRIVE_ROOT_FOLDER_NAME') || '',
     driveRootFolderId: getProp('DRIVE_ROOT_FOLDER_ID') || '',
+    customSublabelFolderMap: customSublabelFolderMap,
+    allowDynamicSubfolders: getProp('ALLOW_DYNAMIC_SUBFOLDERS') === 'true',
     userAccountEmail:
       userEmail ||
       getProp('USER_ACCOUNT_EMAIL') ||
@@ -95,6 +116,9 @@ function getAiClassifierConfig() {
     nonprofitSenderDomains: getProp('NONPROFIT_SENDER_DOMAINS') || '',
     nonprofitSubjectTerms: getProp('NONPROFIT_SUBJECT_TERMS') || '',
     promoSenderTerms: getProp('PROMO_SENDER_TERMS') || '',
+    // Comma-separated sub-labels whose emails are filed in Gmail/Drive but not
+    // written to the GitHub notes (e.g. machine notifications).
+    noteExcludedSubLabels: getProp('NOTE_EXCLUDED_SUBLABELS') || '',
     auditDigestEmail: getProp('AUDIT_DIGEST_EMAIL') || '',
     auditLookbackDays: auditLookbackDays,
     processedLabel: processedLabel,
