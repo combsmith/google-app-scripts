@@ -1635,19 +1635,82 @@ describe('v2 ingester helpers: sanitization, Drive properties, inline binary, fo
       Object.keys(readPendingTaggingMap_(corruptProps)).length
     ).toBeGreaterThan(0)
 
-    // Shrinking back to 1 entry deletes trailing stale shard 1
+    // Shrinking back to 1 entry atomically switches to alternate generation and cleans stale shards
     expect(
       writePendingTaggingMap_(quotaProps, {
         'file-00': manyEntries['file-00'],
       })
     ).toBe(true)
-    expect(quotaProps.store.DRIVE_INGESTER_PENDING_TAGGING).toBeDefined()
+    expect(Object.keys(readPendingTaggingMap_(quotaProps))).toEqual(['file-00'])
     expect(quotaProps.store.DRIVE_INGESTER_PENDING_TAGGING_1).toBeUndefined()
 
-    // Clearing map deletes shard 0 cleanly
+    // Clearing map deletes shards and generation key across both A and B slots cleanly
     expect(writePendingTaggingMap_(quotaProps, {})).toBe(true)
     expect(quotaProps.store.DRIVE_INGESTER_PENDING_TAGGING).toBeUndefined()
+    expect(quotaProps.store.DRIVE_INGESTER_PENDING_TAGGING_B).toBeUndefined()
+    expect(quotaProps.store.DRIVE_INGESTER_PENDING_TAGGING_GEN).toBeUndefined()
     expect(writePendingTaggingMap_(null, {})).toBe(false)
+
+    // Codex regression check: deleting 'a' shifts {b, c} + {d} across shards; mid-write throw preserves {a, b, c, d}
+    const shiftProps = makeQuotaProps(9216)
+    const entryBig = (label) => ({
+      originalName: label + '.pdf',
+      metadata: {
+        canonicalDomain: '01_Household',
+        title: label + '-' + 'x'.repeat(2800),
+        tags: [label],
+      },
+    })
+    const full4 = {
+      a: entryBig('a'),
+      b: entryBig('b'),
+      c: entryBig('c'),
+      d: entryBig('d'),
+    }
+    expect(writePendingTaggingMap_(shiftProps, full4)).toBe(true)
+    expect(shiftProps.store.DRIVE_INGESTER_PENDING_TAGGING).toBeDefined()
+    expect(shiftProps.store.DRIVE_INGESTER_PENDING_TAGGING_1).toBeDefined()
+    const origSetProp = shiftProps.setProperty
+    shiftProps.setProperty = jest.fn((k, v) => {
+      if (k === 'DRIVE_INGESTER_PENDING_TAGGING_B_1') {
+        throw new Error('mid-write failure on shard 1')
+      }
+      return origSetProp(k, v)
+    })
+    expect(
+      writePendingTaggingMap_(shiftProps, {
+        b: full4.b,
+        c: full4.c,
+        d: full4.d,
+      })
+    ).toBe(false)
+    // Entire previous queue {a, b, c, d} must remain intact — 'c' is never lost!
+    expect(Object.keys(readPendingTaggingMap_(shiftProps))).toEqual([
+      'a',
+      'b',
+      'c',
+      'd',
+    ])
+    // Retry succeeds into B, and subsequent update atomically switches back B -> A
+    shiftProps.setProperty = origSetProp
+    expect(
+      writePendingTaggingMap_(shiftProps, {
+        b: full4.b,
+        c: full4.c,
+        d: full4.d,
+      })
+    ).toBe(true)
+    expect(Object.keys(readPendingTaggingMap_(shiftProps))).toEqual([
+      'b',
+      'c',
+      'd',
+    ])
+    expect(
+      writePendingTaggingMap_(shiftProps, { c: full4.c, d: full4.d })
+    ).toBe(true)
+    expect(Object.keys(readPendingTaggingMap_(shiftProps))).toEqual(['c', 'd'])
+    expect(shiftProps.store.DRIVE_INGESTER_PENDING_TAGGING_GEN).toBeUndefined()
+    expect(shiftProps.store.DRIVE_INGESTER_PENDING_TAGGING_B).toBeUndefined()
 
     // 2. Single oversized entry > 8000B returns false and never calls setProperty
     const tinyEntryFail = writePendingTaggingMap_(quotaProps, {

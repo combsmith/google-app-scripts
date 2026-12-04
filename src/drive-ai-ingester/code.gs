@@ -7,14 +7,44 @@
 var DRIVE_AI_INGESTER_VERSION = 'v2.0.0-drive-continuous'
 
 var DRIVE_INGESTER_PENDING_KEY_ = 'DRIVE_INGESTER_PENDING_TAGGING'
+var DRIVE_INGESTER_PENDING_GEN_KEY_ = 'DRIVE_INGESTER_PENDING_TAGGING_GEN'
 var DRIVE_INGESTER_PENDING_SHARD_LIMIT_BYTES_ = 8000
 var DRIVE_INGESTER_MAX_PENDING_SHARDS_ = 25
 var DRIVE_INGESTER_MAX_LOOKUP_FAILURES_ = 3
 
-function pendingShardKey_(idx) {
-  return idx === 0
-    ? DRIVE_INGESTER_PENDING_KEY_
-    : DRIVE_INGESTER_PENDING_KEY_ + '_' + idx
+function pendingShardKey_(idx, gen) {
+  const prefix =
+    gen === 'B'
+      ? DRIVE_INGESTER_PENDING_KEY_ + '_B'
+      : DRIVE_INGESTER_PENDING_KEY_
+  return idx === 0 ? prefix : prefix + '_' + idx
+}
+
+function readActivePendingGen_(props) {
+  if (!props || typeof props.getProperty !== 'function') return 'A'
+  try {
+    return props.getProperty(DRIVE_INGESTER_PENDING_GEN_KEY_) === 'B'
+      ? 'B'
+      : 'A'
+  } catch {
+    return 'A'
+  }
+}
+
+function clearGenShards_(props, gen, startIdx) {
+  if (!props || typeof props.deleteProperty !== 'function') return
+  for (let t = startIdx; t < DRIVE_INGESTER_MAX_PENDING_SHARDS_; t++) {
+    const staleKey = pendingShardKey_(t, gen)
+    const existing =
+      typeof props.getProperty === 'function'
+        ? props.getProperty(staleKey)
+        : null
+    if (!existing) {
+      if (t === 0 && startIdx === 0) props.deleteProperty(staleKey)
+      break
+    }
+    props.deleteProperty(staleKey)
+  }
 }
 
 function compactPendingEntry_(originalName, metadata, lookupFailures) {
@@ -41,10 +71,11 @@ function compactPendingEntry_(originalName, metadata, lookupFailures) {
 
 function readPendingTaggingMap_(props) {
   if (!props || typeof props.getProperty !== 'function') return {}
+  const activeGen = readActivePendingGen_(props)
   const combined = {}
   for (let idx = 0; idx < DRIVE_INGESTER_MAX_PENDING_SHARDS_; idx++) {
     try {
-      const raw = props.getProperty(pendingShardKey_(idx))
+      const raw = props.getProperty(pendingShardKey_(idx, activeGen))
       if (!raw) break
       const parsed = JSON.parse(raw)
       if (parsed && typeof parsed === 'object') {
@@ -103,25 +134,37 @@ function writePendingTaggingMap_(props, map) {
     )
     return false
   }
+  const curGen = readActivePendingGen_(props)
+  const hasExistingQueue = Boolean(
+    typeof props.getProperty === 'function' &&
+    props.getProperty(pendingShardKey_(0, curGen))
+  )
+  const targetGen = hasExistingQueue ? (curGen === 'B' ? 'A' : 'B') : 'A'
   try {
-    for (let s = shards.length - 1; s >= 0; s--) {
-      props.setProperty(pendingShardKey_(s), JSON.stringify(shards[s]))
+    if (shards.length === 0) {
+      if (typeof props.deleteProperty === 'function') {
+        props.deleteProperty(DRIVE_INGESTER_PENDING_GEN_KEY_)
+        clearGenShards_(props, 'A', 0)
+        clearGenShards_(props, 'B', 0)
+      }
+      return true
     }
-    if (typeof props.deleteProperty === 'function') {
-      for (let t = shards.length; t < DRIVE_INGESTER_MAX_PENDING_SHARDS_; t++) {
-        const staleKey = pendingShardKey_(t)
-        const existing =
-          typeof props.getProperty === 'function'
-            ? props.getProperty(staleKey)
-            : null
-        if (!existing) {
-          if (t === 0) props.deleteProperty(staleKey)
-          break
-        }
-        props.deleteProperty(staleKey)
+    for (let s = 0; s < shards.length; s++) {
+      props.setProperty(
+        pendingShardKey_(s, targetGen),
+        JSON.stringify(shards[s])
+      )
+    }
+    clearGenShards_(props, targetGen, shards.length)
+    if (targetGen === 'B') {
+      props.setProperty(DRIVE_INGESTER_PENDING_GEN_KEY_, 'B')
+    } else if (curGen === 'B') {
+      if (typeof props.deleteProperty === 'function') {
+        props.deleteProperty(DRIVE_INGESTER_PENDING_GEN_KEY_)
+      } else {
+        props.setProperty(DRIVE_INGESTER_PENDING_GEN_KEY_, 'A')
       }
     }
-    return true
   } catch (e) {
     console.warn(
       '[processDriveFilesWithAiIngester] Could not persist pending tagging state: ' +
@@ -129,6 +172,19 @@ function writePendingTaggingMap_(props, map) {
     )
     return false
   }
+  if (hasExistingQueue && targetGen !== curGen) {
+    try {
+      clearGenShards_(props, curGen, 0)
+    } catch (cleanupErr) {
+      console.warn(
+        '[processDriveFilesWithAiIngester] Could not clear retired pending generation "' +
+          curGen +
+          '": ' +
+          cleanupErr.message
+      )
+    }
+  }
+  return true
 }
 
 function recordPendingTagging_(props, fileId, originalName, metadata) {
