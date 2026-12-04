@@ -2428,5 +2428,91 @@ describe('v2 ingester helpers: sanitization, Drive properties, inline binary, fo
         10
       )
     ).toBe(0)
+
+    // 5. Codex P2: processPendingTagging_ bounds total attempted entries by maxFiles and rotates cursor across runs
+    const boundedStore = {}
+    const boundedProps = {
+      getProperty: (k) =>
+        Object.prototype.hasOwnProperty.call(boundedStore, k)
+          ? boundedStore[k]
+          : null,
+      setProperty: (k, v) => {
+        boundedStore[k] = String(v)
+      },
+      deleteProperty: (k) => {
+        delete boundedStore[k]
+      },
+    }
+    const failingQueue = {}
+    for (let idx = 0; idx < 20; idx++) {
+      failingQueue['f-' + idx] = {
+        originalName: 'raw-' + idx + '.pdf',
+        metadata: { canonicalDomain: '01_Household', title: 'Doc ' + idx },
+      }
+    }
+    writePendingTaggingMap_(boundedProps, failingQueue)
+    const attemptedIds = []
+    const failingDriveApp = {
+      getFileById: jest.fn((id) => {
+        attemptedIds.push(id)
+        return {
+          getId: () => id,
+          getName: () => 'Doc.pdf',
+          getParents: () => mkIter([{ getName: () => 'Bills' }]),
+          isTrashed: () => false,
+          setDescription: () => {
+            throw new Error('retry failed')
+          },
+        }
+      }),
+    }
+    // Run 1 with maxFiles=2 attempts only f-0, f-1 (never all 20) and saves cursor f-2
+    expect(
+      processPendingTagging_(
+        boundedProps,
+        { canonicalDomains: ['01_Household'] },
+        { DriveApp: failingDriveApp },
+        2
+      )
+    ).toBe(0)
+    expect(attemptedIds).toEqual(['f-0', 'f-1'])
+    expect(boundedStore.DRIVE_INGESTER_PENDING_CURSOR).toBe('f-2')
+
+    // Run 2 starts at saved cursor f-2 and attempts only f-2, f-3
+    expect(
+      processPendingTagging_(
+        boundedProps,
+        { canonicalDomains: ['01_Household'] },
+        { DriveApp: failingDriveApp },
+        2
+      )
+    ).toBe(0)
+    expect(attemptedIds).toEqual(['f-0', 'f-1', 'f-2', 'f-3'])
+    expect(boundedStore.DRIVE_INGESTER_PENDING_CURSOR).toBe('f-4')
+
+    // Cursor helpers tolerate getProperty/setProperty errors without failing retries
+    const cursorErrProps = {
+      getProperty: (k) => {
+        if (k === 'DRIVE_INGESTER_PENDING_CURSOR') {
+          throw new Error('cursor read err')
+        }
+        return boundedProps.getProperty(k)
+      },
+      setProperty: (k, v) => {
+        if (k === 'DRIVE_INGESTER_PENDING_CURSOR') {
+          throw new Error('cursor write err')
+        }
+        return boundedProps.setProperty(k, v)
+      },
+      deleteProperty: boundedProps.deleteProperty,
+    }
+    expect(
+      processPendingTagging_(
+        cursorErrProps,
+        { canonicalDomains: ['01_Household'] },
+        { DriveApp: failingDriveApp },
+        1
+      )
+    ).toBe(0)
   })
 })

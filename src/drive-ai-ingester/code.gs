@@ -8,6 +8,7 @@ var DRIVE_AI_INGESTER_VERSION = 'v2.0.0-drive-continuous'
 
 var DRIVE_INGESTER_PENDING_KEY_ = 'DRIVE_INGESTER_PENDING_TAGGING'
 var DRIVE_INGESTER_PENDING_GEN_KEY_ = 'DRIVE_INGESTER_PENDING_TAGGING_GEN'
+var DRIVE_INGESTER_PENDING_CURSOR_KEY_ = 'DRIVE_INGESTER_PENDING_CURSOR'
 var DRIVE_INGESTER_PENDING_SHARD_LIMIT_BYTES_ = 8000
 var DRIVE_INGESTER_MAX_PENDING_SHARDS_ = 25
 var DRIVE_INGESTER_MAX_LOOKUP_FAILURES_ = 3
@@ -145,6 +146,7 @@ function clearEmptyPendingQueue_(props, curGen) {
   clearGenShards_(props, altGen, 0)
   if (typeof props.deleteProperty === 'function') {
     props.deleteProperty(DRIVE_INGESTER_PENDING_GEN_KEY_)
+    props.deleteProperty(DRIVE_INGESTER_PENDING_CURSOR_KEY_)
   }
   return true
 }
@@ -418,6 +420,33 @@ function retrySinglePendingEntry_(props, fileId, entry, config, services) {
   return completed
 }
 
+function resolvePendingStartIndex_(props, pendingIds) {
+  if (!props || typeof props.getProperty !== 'function') return 0
+  try {
+    const savedCursor = props.getProperty(DRIVE_INGESTER_PENDING_CURSOR_KEY_)
+    const foundIdx = savedCursor ? pendingIds.indexOf(savedCursor) : -1
+    return foundIdx > 0 ? foundIdx : 0
+  } catch {
+    return 0
+  }
+}
+
+function updatePendingCursor_(props, pendingIds, startIdx, attempts) {
+  if (!props || typeof props.setProperty !== 'function') return
+  try {
+    const nextIdx = (startIdx + attempts) % pendingIds.length
+    if (nextIdx === 0 || attempts >= pendingIds.length) {
+      if (typeof props.deleteProperty === 'function') {
+        props.deleteProperty(DRIVE_INGESTER_PENDING_CURSOR_KEY_)
+      }
+      return
+    }
+    props.setProperty(DRIVE_INGESTER_PENDING_CURSOR_KEY_, pendingIds[nextIdx])
+  } catch {
+    // Non-blocking cursor persistence
+  }
+}
+
 function processPendingTagging_(props, config, services, maxFiles) {
   let pendingMap = {}
   try {
@@ -434,9 +463,15 @@ function processPendingTagging_(props, config, services, maxFiles) {
   const driveApp = services && services.DriveApp
   if (!driveApp || typeof driveApp.getFileById !== 'function') return 0
 
+  const rawLimit = Number(maxFiles)
+  const maxAttempts = rawLimit > 0 ? Math.floor(rawLimit) : pendingIds.length
+  const attemptBudget = Math.min(pendingIds.length, maxAttempts)
+  const startIdx = resolvePendingStartIndex_(props, pendingIds)
+
   let completed = 0
-  for (let i = 0; i < pendingIds.length && completed < maxFiles; i++) {
-    const fileId = pendingIds[i]
+  let attempts = 0
+  for (; attempts < attemptBudget; attempts++) {
+    const fileId = pendingIds[(startIdx + attempts) % pendingIds.length]
     if (
       retrySinglePendingEntry_(
         props,
@@ -449,6 +484,7 @@ function processPendingTagging_(props, config, services, maxFiles) {
       completed++
     }
   }
+  updatePendingCursor_(props, pendingIds, startIdx, attempts)
   return completed
 }
 
