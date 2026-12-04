@@ -4177,7 +4177,10 @@ function repairIndexedFileProperties_(
   let readErr = null
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      fileMeta = driveApi.Files.get(foundId, { fields: 'properties' })
+      fileMeta = driveApi.Files.get(foundId, {
+        fields: 'properties',
+        supportsAllDrives: true,
+      })
       readErr = null
       break
     } catch (err) {
@@ -5397,6 +5400,139 @@ function findExistingBackfillAttachment_(
   return findMatchingDuplicateFile_(existingFiles, newFileBlob, helperFns)
 }
 
+function resolveLegacySubfolderCandidates_(
+  domain,
+  subLabel,
+  excludeSubfolder,
+  cfg
+) {
+  if (!domain) return []
+  const variants = [
+    cfg,
+    Object.assign({}, cfg, { customSublabelFolderMap: null }),
+    Object.assign({}, cfg, { allowDynamicSubfolders: true }),
+    Object.assign({}, cfg, {
+      customSublabelFolderMap: null,
+      allowDynamicSubfolders: true,
+    }),
+  ]
+  const candidates = []
+  for (let i = 0; i < variants.length; i++) {
+    const sf = resolveTaxonomySubfolderName(domain, subLabel, variants[i])
+    if (
+      sf &&
+      candidates.indexOf(sf) === -1 &&
+      (!excludeSubfolder || sf !== excludeSubfolder)
+    ) {
+      candidates.push(sf)
+    }
+  }
+  return candidates
+}
+
+function resolveBackfillLegacyFolders_(
+  canonicalDomain,
+  subLabel,
+  subfolderName,
+  drive,
+  cfg,
+  folderCache
+) {
+  const legacyNames = resolveLegacySubfolderCandidates_(
+    canonicalDomain,
+    subLabel,
+    subfolderName,
+    cfg
+  )
+  const result = []
+  for (let i = 0; i < legacyNames.length; i++) {
+    const legacySub = legacyNames[i]
+    const cacheKey = `${canonicalDomain}::legacy::${legacySub}`
+    let legacyFolder = folderCache[cacheKey]
+    if (legacyFolder === undefined) {
+      legacyFolder = findDriveTaxonomyFolder_(
+        canonicalDomain,
+        legacySub,
+        drive,
+        driveRootOptions_(cfg)
+      )
+      folderCache[cacheKey] = legacyFolder
+    }
+    if (legacyFolder) {
+      result.push({ subfolder: legacySub, folder: legacyFolder })
+    }
+  }
+  return result
+}
+
+function relocateLegacyBackfillFileIfOwned_(
+  legacyFile,
+  targetFolder,
+  threadId,
+  services
+) {
+  if (!targetFolder || typeof legacyFile.moveTo !== 'function') return false
+  return withDriveAttachmentLock_(services, function () {
+    const isShared =
+      typeof legacyFile.makeCopy === 'function' &&
+      isDriveFileSharedWithOtherThreads_(legacyFile, threadId)
+    if (isShared) return false
+    const curName =
+      typeof legacyFile.getName === 'function' ? legacyFile.getName() : ''
+    const destName = curName
+      ? resolveAttachmentName(targetFolder, curName, legacyFile, services)
+      : ''
+    if (destName && destName !== curName) {
+      renameDriveEntityForRelocation_(legacyFile, destName)
+    }
+    legacyFile.moveTo(targetFolder)
+    return true
+  })
+}
+
+function findBackfillAttachmentAcrossFolders_(
+  targetFolder,
+  legacyFolders,
+  lookupSpec,
+  services
+) {
+  const foundInTarget = findExistingBackfillAttachment_(
+    targetFolder,
+    lookupSpec.targetName,
+    lookupSpec.altNames,
+    lookupSpec.newFileBlob,
+    lookupSpec.helperFns
+  )
+  if (foundInTarget) {
+    return { file: foundInTarget, effectiveSubfolder: null }
+  }
+  for (let i = 0; i < legacyFolders.length; i++) {
+    const entry = legacyFolders[i]
+    const matched = findExistingBackfillAttachment_(
+      entry.folder,
+      lookupSpec.targetName,
+      lookupSpec.altNames,
+      lookupSpec.newFileBlob,
+      lookupSpec.helperFns
+    )
+    if (!matched) continue
+    if (!lookupSpec.isDryRun) {
+      const moved = relocateLegacyBackfillFileIfOwned_(
+        matched,
+        targetFolder,
+        lookupSpec.threadId,
+        services
+      )
+      return {
+        file: matched,
+        effectiveSubfolder: moved ? null : entry.subfolder,
+      }
+    }
+    return { file: matched, effectiveSubfolder: entry.subfolder }
+  }
+  return { file: null, effectiveSubfolder: null }
+}
+
 function backfillRepairExistingFile_(
   foundFile,
   desc,
@@ -6099,6 +6235,15 @@ function auditAndBackfillCanonicalAttachments(options, config, services) {
       }
     }
 
+    const legacyFolders = resolveBackfillLegacyFolders_(
+      canonicalDomain,
+      subLabel,
+      subfolderName,
+      drive,
+      cfg,
+      folderCache
+    )
+
     report.threadsWithEligibleAttachments++
 
     eligibleAtts.forEach((item) => {
@@ -6141,14 +6286,25 @@ function auditAndBackfillCanonicalAttachments(options, config, services) {
       }
 
       let foundFile = null
+      let itemSubfolder = subfolderName
       try {
-        foundFile = findExistingBackfillAttachment_(
+        const lookupMatch = findBackfillAttachmentAcrossFolders_(
           targetFolder,
-          targetName,
-          altNames,
-          newFileBlob,
-          helperFns
+          legacyFolders,
+          {
+            targetName: targetName,
+            altNames: altNames,
+            newFileBlob: newFileBlob,
+            helperFns: helperFns,
+            threadId: threadId,
+            isDryRun: isDryRun,
+          },
+          services
         )
+        foundFile = lookupMatch.file
+        if (lookupMatch.effectiveSubfolder) {
+          itemSubfolder = lookupMatch.effectiveSubfolder
+        }
       } catch (lookupErr) {
         report.items.push({
           threadId: threadId,
@@ -6234,7 +6390,7 @@ function auditAndBackfillCanonicalAttachments(options, config, services) {
             mimeType: mimeType,
             extension: ext,
             domain: canonicalDomain,
-            subfolder: subfolderName,
+            subfolder: itemSubfolder,
             status: 'ALREADY_STORED_AND_TAGGED',
           })
         } else {
@@ -6262,7 +6418,7 @@ function auditAndBackfillCanonicalAttachments(options, config, services) {
             mimeType: mimeType,
             extension: ext,
             domain: canonicalDomain,
-            subfolder: subfolderName,
+            subfolder: itemSubfolder,
             status: isDryRun ? 'STORED_BUT_UNTAGGED' : 'TAGGED_EXISTING',
           })
         }
@@ -7011,46 +7167,12 @@ function reclassifyThreadsByQuery(searchQuery, options, config, services) {
           newSubLabel,
           cfg
         )
-        const candidateOldSubfolders = []
-        if (oldDomain) {
-          const currentOldSub = resolveTaxonomySubfolderName(
-            oldDomain,
-            oldSubLabel,
-            cfg
-          )
-          const preOverrideOldSub = resolveTaxonomySubfolderName(
-            oldDomain,
-            oldSubLabel,
-            Object.assign({}, cfg, { customSublabelFolderMap: null })
-          )
-          const mappedDynamicOldSub = resolveTaxonomySubfolderName(
-            oldDomain,
-            oldSubLabel,
-            Object.assign({}, cfg, { allowDynamicSubfolders: true })
-          )
-          const legacyOldSub = resolveTaxonomySubfolderName(
-            oldDomain,
-            oldSubLabel,
-            Object.assign({}, cfg, {
-              customSublabelFolderMap: null,
-              allowDynamicSubfolders: true,
-            })
-          )
-          ;[
-            currentOldSub,
-            preOverrideOldSub,
-            mappedDynamicOldSub,
-            legacyOldSub,
-          ].forEach(function (sf) {
-            if (
-              sf &&
-              candidateOldSubfolders.indexOf(sf) === -1 &&
-              (oldDomain !== newDomain || sf !== newSubfolder)
-            ) {
-              candidateOldSubfolders.push(sf)
-            }
-          })
-        }
+        const candidateOldSubfolders = resolveLegacySubfolderCandidates_(
+          oldDomain,
+          oldSubLabel,
+          oldDomain === newDomain ? newSubfolder : '',
+          cfg
+        )
 
         const relocServices = Object.assign({}, services || {}, {
           DriveApp: drive,

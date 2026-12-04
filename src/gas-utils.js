@@ -200,7 +200,9 @@ function setDriveApiPropertiesSafe(fileId, props, services) {
       if (v) cleanProps[k] = v
     }
     if (Object.keys(cleanProps).length === 0) return false
-    driveApi.Files.update({ properties: cleanProps }, fileId)
+    driveApi.Files.update({ properties: cleanProps }, fileId, null, {
+      supportsAllDrives: true,
+    })
     return true
   } catch (err) {
     console.warn(

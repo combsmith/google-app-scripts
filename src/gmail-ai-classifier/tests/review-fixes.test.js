@@ -2861,7 +2861,9 @@ describe.each([
         expect.objectContaining({
           properties: expect.objectContaining({ ai_indexed: 'v2' }),
         }),
-        'f-no-props'
+        'f-no-props',
+        null,
+        { supportsAllDrives: true }
       )
     })
 
@@ -3892,6 +3894,176 @@ describe.each([
             (i) => i.status === 'ALREADY_STORED_AND_TAGGED'
           )
         ).toBeDefined()
+
+        // 6. Codex P2: Drive API requests pass supportsAllDrives=true & audit/backfill checks legacy folders before uploading
+        const filesGetCalls = []
+        const filesUpdateCalls = []
+        const legacyMortgageFiles = []
+        const bankingBackfillFiles = []
+        const mkMortFile = (id, name, desc, withMakeCopy) => {
+          let curName = name
+          const f = {
+            getId: () => id,
+            getName: () => curName,
+            setName: jest.fn((n) => {
+              curName = n
+            }),
+            getSize: () => bytes.length,
+            getBytes: () => bytes,
+            getBlob: () => ({ getBytes: () => bytes }),
+            getDescription: () => desc,
+            setDescription: jest.fn(),
+            moveTo: jest.fn((dest) => {
+              const idx = legacyMortgageFiles.indexOf(f)
+              if (idx !== -1) legacyMortgageFiles.splice(idx, 1)
+              if (dest === bankingTargetDir) bankingBackfillFiles.push(f)
+            }),
+          }
+          if (withMakeCopy) {
+            f.makeCopy = jest.fn()
+          }
+          return f
+        }
+        const ownedMortFile = mkMortFile(
+          'f-mort-owned',
+          'mort-owned.pdf',
+          '[AI_INDEXED] 2026-10-01\nDomain: 02_Finance_Legal\nSub-label: Finance/Mortgage\nThread-ID: th-mort-owned',
+          false
+        )
+        const collidingBankFile = {
+          getId: () => 'f-bank-clash',
+          getName: () => 'mort-owned.pdf',
+          getSize: () => bytes.length + 5,
+          getBytes: () => Buffer.from('different-content-bytes', 'utf8'),
+          getBlob: () => ({
+            getBytes: () => Buffer.from('different-content-bytes', 'utf8'),
+          }),
+          getDescription: () => '',
+        }
+        const sharedMortFile = mkMortFile(
+          'f-mort-shared',
+          'mort-shared.pdf',
+          '[AI_INDEXED] [AI_INDEXED:v2]\nDomain: 02_Finance_Legal\nSub-label: Finance/Mortgage\nThread-ID: th-mort-shared\nThread-ID: th-co',
+          true
+        )
+        legacyMortgageFiles.push(ownedMortFile, sharedMortFile)
+        bankingBackfillFiles.push(collidingBankFile)
+
+        const mortLegacyDir = {
+          getName: () => 'Mortgage',
+          getFilesByName: (n) =>
+            mkIter(legacyMortgageFiles.filter((f) => f.getName() === n)),
+        }
+        const bankingTargetDir = {
+          getName: () => 'Banking',
+          getFilesByName: (n) =>
+            mkIter(bankingBackfillFiles.filter((f) => f.getName() === n)),
+          createFile: jest.fn(),
+        }
+        const finLegacyRoot = {
+          getFoldersByName: (n) =>
+            mkIter(
+              n === 'Mortgage'
+                ? [mortLegacyDir]
+                : n === 'Banking'
+                  ? [bankingTargetDir]
+                  : []
+            ),
+          createFolder: () => bankingTargetDir,
+        }
+        const mortThreadOwned = {
+          getId: () => 'th-mort-owned',
+          getFirstMessageSubject: () => 'Mortgage',
+          labels: ['02_Finance_Legal', 'Finance/Mortgage'],
+          getMessages: () => [
+            {
+              getAttachments: () => [
+                {
+                  getName: () => 'mort-owned.pdf',
+                  getContentType: () => 'application/pdf',
+                  getSize: () => bytes.length,
+                  getBytes: () => bytes,
+                },
+              ],
+            },
+          ],
+        }
+        const mortThreadShared = {
+          getId: () => 'th-mort-shared',
+          getFirstMessageSubject: () => 'Shared Mortgage',
+          labels: ['02_Finance_Legal', 'Finance/Mortgage'],
+          getMessages: () => [
+            {
+              getAttachments: () => [
+                {
+                  getName: () => 'mort-shared.pdf',
+                  getContentType: () => 'application/pdf',
+                  getSize: () => bytes.length,
+                  getBytes: () => bytes,
+                },
+              ],
+            },
+          ],
+        }
+        const legacyServices = {
+          GmailApp: {
+            search: () => [mortThreadOwned, mortThreadShared],
+          },
+          DriveApp: {
+            getRootFolder: () => ({
+              getFoldersByName: () => mkIter([finLegacyRoot]),
+              createFolder: () => finLegacyRoot,
+            }),
+          },
+          Drive: {
+            Files: {
+              get: (id, opts) => {
+                filesGetCalls.push({ id, opts })
+                return { properties: { ai_indexed: 'v1' } }
+              },
+              update: (body, id, media, opts) => {
+                filesUpdateCalls.push({ id, body, media, opts })
+              },
+            },
+          },
+        }
+        const dryLegacyReport = mod.auditAndBackfillCanonicalAttachments(
+          { dryRun: true, maxThreads: 5 },
+          {
+            canonicalDomains: ['02_Finance_Legal'],
+            allowDynamicSubfolders: false,
+          },
+          legacyServices
+        )
+        expect(dryLegacyReport.missingFromDrive).toBe(0)
+        expect(dryLegacyReport.alreadyStoredAndTagged).toBe(2)
+        expect(dryLegacyReport.items[0].subfolder).toBe('Mortgage')
+        expect(bankingTargetDir.createFile).not.toHaveBeenCalled()
+
+        const liveLegacyReport = mod.auditAndBackfillCanonicalAttachments(
+          { dryRun: false, maxThreads: 5 },
+          {
+            canonicalDomains: ['02_Finance_Legal'],
+            allowDynamicSubfolders: false,
+          },
+          legacyServices
+        )
+        expect(liveLegacyReport.missingFromDrive).toBe(0)
+        expect(liveLegacyReport.alreadyStoredAndTagged).toBe(2)
+        expect(bankingTargetDir.createFile).not.toHaveBeenCalled()
+        expect(ownedMortFile.setName).toHaveBeenCalledWith(
+          'mort-owned (v2).pdf'
+        )
+        expect(ownedMortFile.moveTo).toHaveBeenCalledWith(bankingTargetDir)
+        expect(liveLegacyReport.items[0].subfolder).toBe('Banking')
+        expect(sharedMortFile.moveTo).not.toHaveBeenCalled()
+        expect(liveLegacyReport.items[1].subfolder).toBe('Mortgage')
+        expect(filesGetCalls[0].opts).toEqual({
+          fields: 'properties',
+          supportsAllDrives: true,
+        })
+        expect(filesUpdateCalls[0].media).toBeNull()
+        expect(filesUpdateCalls[0].opts).toEqual({ supportsAllDrives: true })
       } finally {
         warnSpy.mockRestore()
         logSpy.mockRestore()

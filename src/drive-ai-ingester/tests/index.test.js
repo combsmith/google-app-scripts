@@ -276,7 +276,9 @@ describe('applyDualLayerTagsToDriveFile', () => {
           ai_orig_name: 'raw.pdf',
         },
       },
-      'id'
+      'id',
+      null,
+      { supportsAllDrives: true }
     )
     expect(body.insertParagraph).not.toHaveBeenCalled()
   })
