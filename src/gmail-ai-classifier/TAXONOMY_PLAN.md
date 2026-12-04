@@ -55,35 +55,35 @@ To guarantee both **high search precision** (zero false positives) and **high se
 
 ---
 
-## 5. Dual-Layer Metadata & Hybrid Tagging Mechanism
+## 5. `AI_INDEXED:v2` Dual-Channel Native Drive Metadata
 
-Google Drive files (Google Docs, PDFs, Word Docs, images) are tagged using **Dual-Layer Metadata Tagging** containing generic hybrid decomposed tags:
+Google Drive files (Google Docs, PDFs, Word Docs, spreadsheets, images) are tagged natively without mutating document contents using **Drive-native `AI_INDEXED:v2` metadata**:
 
-### 1. Drive Native API Properties (Key-Value Metadata)
+### 1. Drive Native API Properties (Key-Value Metadata, <=120 UTF-8 bytes/pair)
 
 ```json
 {
   "properties": {
-    "people": "John Doe, Jane Doe",
-    "organization": "Sample Academy, Sample Clinic",
-    "tags": "john-doe, sample-academy, john, doe, sample, academy, school, medical",
-    "domain": "04_Family_Health",
-    "sublabel": "Family/School-Student",
-    "indexed": "true"
+    "ai_indexed": "v2",
+    "ai_domain": "04_Family_Health",
+    "ai_sublabel": "Family/School-Student",
+    "ai_org": "Sample Academy",
+    "ai_doc_date": "2026-07-31"
   }
 }
 ```
 
-### 2. Embedded Document Front-Matter Header
+### 2. Native Drive File Description (`file.getDescription()`)
 
-```yaml
----
-domain: 04_Family_Health
-sublabel: Family/School-Student
-people: [John Doe, Jane Doe]
-organization: [Sample Academy, Sample Clinic]
-location: [Sample City, State]
-tags: [john-doe, sample-academy, john, doe, sample, academy, school, medical]
-created: 2026-07-31
----
+```text
+[AI_INDEXED] [AI_INDEXED:v2] 2026-07-31T12:00:00Z
+Domain: 04_Family_Health
+Sub-label: Family/School-Student
+Source: Gmail Attachment
+Org: Sample Academy
+Doc-Date: 2026-07-31
+Thread-ID: 18f000example
+Email-Subject: Fall Registration Packet
 ```
+
+Point-in-time records use OneDrive/HBS3-safe ISO filenames (`YYYY-MM-DD - <Org> - <Subject>.<ext>`) with ` (v2)` / ` (v3)` collision suffixes rather than opaque millisecond timestamps, while living Google Docs/Sheets omit leading dates and store zero injected YAML inside the document body.

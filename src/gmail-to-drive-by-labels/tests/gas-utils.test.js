@@ -1,4 +1,18 @@
-const { getCleanBody, getFileHash } = require('../../gas-utils')
+const {
+  getCleanBody,
+  getFileHash,
+  stripLoneSurrogates,
+  utf8ByteLength,
+  sanitizeDriveSegment,
+  truncateUtf8ByBytes,
+  setDriveApiPropertiesSafe,
+  nextVersionedDriveFilename,
+  resolveNoteLogShardSuffix,
+  sanitizeHtmlCommentPayload,
+  RULE6_PATTERNS,
+  assertClean_,
+  assertNoAsciiReplacement_,
+} = require('../../gas-utils')
 
 describe('getCleanBody', () => {
   test('returns empty string for falsy input', () => {
@@ -147,5 +161,118 @@ describe('getFileHash', () => {
     expect(() => getFileHash('not a blob')).toThrow('Unsupported blob type')
     expect(() => getFileHash({})).toThrow('Unsupported blob type')
     expect(() => getFileHash(null)).toThrow('Unsupported blob type')
+  })
+})
+
+describe('Unicode-safe Drive segment & property helpers', () => {
+  test('stripLoneSurrogates removes unpaired surrogates and keeps valid emoji', () => {
+    expect(stripLoneSurrogates('hi\uD83Dworld\uDE00!')).toBe('hiworld!')
+    expect(stripLoneSurrogates('ok\uD83D\uDE00\uD83D')).toBe('ok\uD83D\uDE00')
+  })
+
+  test('utf8ByteLength & truncateUtf8ByBytes count 1/2/3/4-byte code points safely', () => {
+    expect(utf8ByteLength('aé中\u{1F600}')).toBe(1 + 2 + 3 + 4)
+    expect(truncateUtf8ByBytes('a\uD83Db\u{1F600}c', 5)).toBe('ab')
+    expect(truncateUtf8ByBytes('a\u{1F600}c', 5)).toBe('a\u{1F600}')
+  })
+
+  test('sanitizeDriveSegment preserves complete code points at maxLen boundary', () => {
+    const emojiAtBoundary = 'A'.repeat(35) + '\u{1F600}rest'
+    expect(sanitizeDriveSegment(emojiAtBoundary, 36)).toBe(
+      'A'.repeat(35) + '\u{1F600}'
+    )
+    expect(sanitizeDriveSegment('A'.repeat(35) + '\u{1F600}rest', 35)).toBe(
+      'A'.repeat(35)
+    )
+    expect(sanitizeDriveSegment('Bad\uD83DName', 20)).toBe('BadName')
+  })
+
+  test('setDriveApiPropertiesSafe handles lone surrogates and sanitation exceptions safely', () => {
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const update = jest.fn()
+      expect(
+        setDriveApiPropertiesSafe(
+          'f1',
+          { ai_org: 'Org\uD83DName\u{1F600}' },
+          { Drive: { Files: { update } } }
+        )
+      ).toBe(true)
+      expect(update.mock.calls[0][0].properties.ai_org).toBe('OrgName\u{1F600}')
+
+      const badProps = {
+        get bad() {
+          throw new Error('getter failed')
+        },
+      }
+      expect(
+        setDriveApiPropertiesSafe('f2', badProps, {
+          Drive: { Files: { update } },
+        })
+      ).toBe(false)
+      expect(warnSpy).toHaveBeenCalled()
+    } finally {
+      warnSpy.mockRestore()
+    }
+  })
+
+  test('nextVersionedDriveFilename returns null when version cap is exhausted', () => {
+    const busyFolder = {
+      getFilesByName: () => ({ hasNext: () => true }),
+    }
+    expect(nextVersionedDriveFilename(busyFolder, 'dup.pdf', 3)).toBeNull()
+  })
+
+  test('sanitizeDriveSegment counts code points rather than UTF-16 length at word boundary', () => {
+    const tenEmoji = '\u{1F600}'.repeat(10)
+    const thirtyLetters = 'a'.repeat(30)
+    // 10 emoji before space is <= 18 (36 * 0.5), even though UTF-16 offset is 20 -> do not crop down to 10 emoji
+    expect(sanitizeDriveSegment(tenEmoji + ' ' + thirtyLetters, 36)).toBe(
+      tenEmoji + ' ' + 'a'.repeat(25)
+    )
+
+    const twentyEmoji = '\u{1F600}'.repeat(20)
+    // 20 emoji before space is > 18 -> crop cleanly at word boundary
+    expect(sanitizeDriveSegment(twentyEmoji + ' ' + 'b'.repeat(20), 36)).toBe(
+      twentyEmoji
+    )
+  })
+})
+
+describe('shared note shard, HTML comment sanitization, and Rule 6 helpers', () => {
+  test('resolveNoteLogShardSuffix handles Date objects, ISO strings, monthly/quarterly, and invalid inputs', () => {
+    expect(resolveNoteLogShardSuffix('2026-11-12', 'quarterly')).toBe('2026-Q4')
+    expect(
+      resolveNoteLogShardSuffix(new Date(Date.UTC(2026, 0, 15)), 'quarterly')
+    ).toBe('2026-Q1')
+    expect(resolveNoteLogShardSuffix('2026-03-02', 'monthly')).toBe('2026-03')
+    expect(resolveNoteLogShardSuffix('2026-13-01', 'quarterly')).toBe('')
+    expect(resolveNoteLogShardSuffix(new Date('bad'), 'monthly')).toBe('')
+    expect(resolveNoteLogShardSuffix('', 'quarterly')).toBe('')
+  })
+
+  test('sanitizeHtmlCommentPayload strips flat and nested HTML comment delimiters without regexes', () => {
+    expect(sanitizeHtmlCommentPayload(null)).toBe('')
+    expect(sanitizeHtmlCommentPayload('gmail thread=a msg=b')).toBe(
+      'gmail thread=a msg=b'
+    )
+    expect(sanitizeHtmlCommentPayload('a<!--b-->c--!>d--<!--!>e')).toBe('abcde')
+    expect(sanitizeHtmlCommentPayload('x<!--<!---->-->y')).toBe('xy')
+  })
+
+  test('RULE6_PATTERNS, assertClean_, and assertNoAsciiReplacement_ guard UTF-8 notes', () => {
+    expect(RULE6_PATTERNS.length).toBeGreaterThan(0)
+    expect(() => assertClean_('', 'empty')).not.toThrow()
+    expect(() =>
+      assertClean_('https://example.com/?a=1&b=2', 'url')
+    ).not.toThrow()
+    expect(() => assertClean_('bad ? entry', 'test')).toThrow(/Rule 6/)
+    expect(() =>
+      assertNoAsciiReplacement_('caf\u00e9', 'caf\u00e9')
+    ).not.toThrow()
+    expect(() => assertNoAsciiReplacement_('', 'x')).not.toThrow()
+    expect(() => assertNoAsciiReplacement_('caf\u00e9', 'caf?')).toThrow(
+      /Rule 6/
+    )
   })
 })
