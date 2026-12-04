@@ -24,7 +24,9 @@ const REQUIRED_SETTINGS = [
 // (`<name>:` followed by an indented `status: <value>`).
 function parseSecurityAndAnalysis(yaml) {
   const lines = yaml.split(/\r?\n/)
-  const start = lines.findIndex((l) => /^\s*security_and_analysis:\s*$/.test(l))
+  const start = lines.findIndex((l) =>
+    /^\s*security_and_analysis:\s*(?:#.*)?$/.test(l)
+  )
   if (start === -1) {
     throw new Error('security_and_analysis block not found in settings.yml')
   }
@@ -36,12 +38,12 @@ function parseSecurityAndAnalysis(yaml) {
     if (/^\s*(#.*)?$/.test(line)) continue
     const indent = line.match(/^\s*/)[0].length
     if (indent <= blockIndent) break
-    const status = /^\s*status:\s*([A-Za-z_]+)\s*(?:#.*)?$/.exec(line)
+    const status = /^\s*status:\s*['"]?([A-Za-z_]+)['"]?\s*(?:#.*)?$/.exec(line)
     if (status && current) {
       result[current] = status[1]
       continue
     }
-    const key = /^\s*([A-Za-z0-9_]+):\s*(?:#.*)?$/.exec(line)
+    const key = /^\s*['"]?([A-Za-z0-9_]+)['"]?:\s*(?:#.*)?$/.exec(line)
     if (key) current = key[1]
   }
   return result
