@@ -602,4 +602,35 @@ describe('check-no-pii.js', () => {
       expect(isIgnoredPath('README.md')).toBe(false)
     })
   })
+
+  describe('Scanner branding metadata', () => {
+    it('uses OrganizerBot branding and keeps legacy petry-projects whitelist entries', () => {
+      const scannerSource = fs.readFileSync(
+        path.resolve(__dirname, '..', 'check-no-pii.js'),
+        'utf8'
+      )
+      expect(scannerSource).toContain(
+        'Strict No-PII Scanner for OrganizerBot (combsmith/google-app-scripts)'
+      )
+      expect(scannerSource).toContain(
+        'The OrganizerBot (combsmith/google-app-scripts) repository is a generic open-source'
+      )
+      expect(scannerSource).not.toContain(
+        'Strict No-PII Scanner for petry-projects/google-app-scripts'
+      )
+      expect(scannerSource).not.toContain(
+        'The petry-projects/google-app-scripts repository'
+      )
+
+      const surnameRule = BASE_PROHIBITED_RULES.find(
+        (r) => r.name === 'Household Surnames'
+      )
+      expect(surnameRule.whitelist.some((w) => w.test('petry-projects'))).toBe(
+        true
+      )
+      expect(
+        surnameRule.whitelist.some((w) => w.test('Petry-Projects \u2013'))
+      ).toBe(true)
+    })
+  })
 })
