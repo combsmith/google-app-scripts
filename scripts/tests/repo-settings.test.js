@@ -19,21 +19,43 @@ const REQUIRED_SETTINGS = [
   'dependabot_security_updates',
 ]
 
-// Parses the `security_and_analysis:` block of settings.yml into a
-// { settingName: status } map. The block is a simple two-level mapping
-// (`<name>:` followed by an indented `status: <value>`).
+// Parses the `repository.security_and_analysis:` block of settings.yml into a
+// { settingName: status } map. Validates that security_and_analysis exists
+// under the repository mapping at root level, not just any matching block.
 function parseSecurityAndAnalysis(yaml) {
   const lines = yaml.split(/\r?\n/)
-  const start = lines.findIndex((l) =>
-    /^\s*security_and_analysis:\s*(?:#.*)?$/.test(l)
-  )
-  if (start === -1) {
-    throw new Error('security_and_analysis block not found in settings.yml')
+
+  // Find repository: block at root level (no leading whitespace)
+  const repoStart = lines.findIndex((l) => /^repository:\s*(?:#.*)?$/.test(l))
+  if (repoStart === -1) {
+    throw new Error('repository block not found in settings.yml')
   }
-  const blockIndent = lines[start].match(/^\s*/)[0].length
+
+  // Find security_and_analysis: within repository block (should be indented)
+  let securityStart = -1
+  for (let i = repoStart + 1; i < lines.length; i++) {
+    const line = lines[i]
+    // If we hit a non-indented non-empty/comment line, we've left the repository block
+    if (!/^\s*(#.*)?$/.test(line) && !/^\s+/.test(line)) {
+      break
+    }
+    // Look for security_and_analysis: at indent level 2+ (under repository:)
+    if (/^\s{2,}security_and_analysis:\s*(?:#.*)?$/.test(line)) {
+      securityStart = i
+      break
+    }
+  }
+
+  if (securityStart === -1) {
+    throw new Error(
+      'security_and_analysis block not found under repository in settings.yml'
+    )
+  }
+
+  const blockIndent = lines[securityStart].match(/^\s*/)[0].length
   const result = {}
   let current = null
-  for (let i = start + 1; i < lines.length; i++) {
+  for (let i = securityStart + 1; i < lines.length; i++) {
     const line = lines[i]
     if (/^\s*(#.*)?$/.test(line)) continue
     const indent = line.match(/^\s*/)[0].length
