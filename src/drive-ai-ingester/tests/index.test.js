@@ -3567,7 +3567,9 @@ describe('canonical scope, shards and markers', () => {
     global.DriveApp.searchFiles = jest.fn(() => iter([retryInboxFile]))
     let fetchCalls = 0
     global.UrlFetchApp.fetch = jest.fn((url) => {
-      if (String(url).indexOf('generativelanguage.googleapis.com') !== -1) {
+      if (
+        String(url).startsWith('https://generativelanguage.googleapis.com/')
+      ) {
         fetchCalls++
         return makeResponse(
           200,
