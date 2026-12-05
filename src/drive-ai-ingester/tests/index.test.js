@@ -3318,4 +3318,460 @@ describe('canonical scope, shards and markers', () => {
     // Only processPendingTagging_ (readActivePendingGen_ + shard 0) and hoisted runPendingMap (readActivePendingGen_ + shard 0)
     expect(pendingReads.length).toBe(4)
   })
+
+  test('a throwing file.getId does not stall the sweep and the next file is visited', () => {
+    const { processDriveFilesWithAiIngester } = require('../code.gs')
+    global.getDriveIngesterConfig = () => ({
+      githubToken: 'tok',
+      githubRepoOwner: 'owner',
+      githubRepoName: 'repo',
+      geminiApiKey: 'k',
+      canonicalDomains: ['01_Household'],
+    })
+    const setProperty = jest.fn()
+    global.PropertiesService = {
+      getScriptProperties: () => ({
+        getProperty: () => null,
+        setProperty,
+        deleteProperty: jest.fn(),
+      }),
+    }
+    global.LockService = {
+      getScriptLock: () => ({ tryLock: () => true, releaseLock: jest.fn() }),
+    }
+    global.MimeType = { GOOGLE_DOCS: 'gdoc', PLAIN_TEXT: 'text/plain' }
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {})
+    const second = {
+      getId: jest.fn(() => 'ok-1'),
+      getName: () => 'Second',
+      getDescription: () => '[AI_INDEXED]',
+      getMimeType: () => 'text/plain',
+      getParents: () => iter([]),
+    }
+    const files = [
+      {
+        getId: () => {
+          throw new Error('drive boom')
+        },
+      },
+      second,
+    ]
+    let idx = 0
+    global.DriveApp = {
+      searchFiles: () => ({
+        hasNext: () => idx < files.length,
+        next: () => files[idx++],
+        getContinuationToken: () => 'tok',
+      }),
+    }
+    processDriveFilesWithAiIngester()
+    expect(second.getId).toHaveBeenCalled()
+    expect(
+      warnSpy.mock.calls.some(([m]) => /Failed to retrieve file id/.test(m))
+    ).toBe(true)
+    warnSpy.mockRestore()
+  })
+
+  test('a file whose getName throws is skipped without being analyzed', () => {
+    const { processDriveFilesWithAiIngester } = require('../code.gs')
+    global.getDriveIngesterConfig = () => ({
+      githubToken: 'tok',
+      githubRepoOwner: 'owner',
+      githubRepoName: 'repo',
+      geminiApiKey: 'k',
+      canonicalDomains: ['01_Household'],
+    })
+    global.PropertiesService = {
+      getScriptProperties: () => ({
+        getProperty: () => null,
+        setProperty: jest.fn(),
+        deleteProperty: jest.fn(),
+      }),
+    }
+    global.LockService = {
+      getScriptLock: () => ({ tryLock: () => true, releaseLock: jest.fn() }),
+    }
+    global.MimeType = { GOOGLE_DOCS: 'gdoc', PLAIN_TEXT: 'text/plain' }
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {})
+    const getDescription = jest.fn(() => '')
+    const files = [
+      {
+        getId: () => 'name-boom',
+        getName: () => {
+          throw new Error('name boom')
+        },
+        getDescription,
+      },
+    ]
+    let idx = 0
+    global.DriveApp = {
+      searchFiles: () => ({
+        hasNext: () => idx < files.length,
+        next: () => files[idx++],
+        getContinuationToken: () => 'tok',
+      }),
+    }
+    processDriveFilesWithAiIngester()
+    expect(getDescription).not.toHaveBeenCalled()
+    expect(
+      warnSpy.mock.calls.some(([m]) => /Failed to retrieve file name/.test(m))
+    ).toBe(true)
+    warnSpy.mockRestore()
+  })
+
+  test('inbox lookup failure propagates from direct-parent check and rethrow option', () => {
+    const {
+      resolveConfiguredInboxFolder_,
+      isFileDirectlyInConfiguredInbox_,
+    } = require('../src/index.js')
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {})
+    const throwingDrive = {
+      getRootFolder: () => {
+        throw new Error('transient')
+      },
+    }
+    expect(resolveConfiguredInboxFolder_({}, throwingDrive)).toBeNull()
+    expect(() =>
+      resolveConfiguredInboxFolder_({}, throwingDrive, { rethrow: true })
+    ).toThrow('transient')
+    const parent = { getName: () => '00_Inbox', getId: () => 'p1' }
+    const file = {
+      getParents: () => ({ hasNext: () => true, next: () => parent }),
+    }
+    expect(() =>
+      isFileDirectlyInConfiguredInbox_(file, {}, throwingDrive)
+    ).toThrow('transient')
+    warnSpy.mockRestore()
+  })
+
+  test('resolveConfiguredInboxFolder_ handles root, driveRootFolderId, driveRootFolderName, missing methods, and errors', () => {
+    const { resolveConfiguredInboxFolder_ } = require('../src/index.js')
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {})
+    const inboxFolder = { getId: () => 'inb-id', getName: () => '00_Inbox' }
+
+    expect(resolveConfiguredInboxFolder_({}, null)).toBeNull()
+    expect(resolveConfiguredInboxFolder_({}, {})).toBeNull()
+    expect(
+      resolveConfiguredInboxFolder_(
+        { driveRootFolderId: 'root-id' },
+        {
+          getFolderById: (id) => ({
+            getFoldersByName: (n) =>
+              iter(id === 'root-id' && n === '00_Inbox' ? [inboxFolder] : []),
+          }),
+        }
+      )
+    ).toBe(inboxFolder)
+    expect(
+      resolveConfiguredInboxFolder_({ driveRootFolderId: 'root-id' }, {})
+    ).toBeNull()
+    expect(
+      resolveConfiguredInboxFolder_(
+        { driveRootFolderName: 'MyRoot' },
+        {
+          getRootFolder: () => ({
+            getFoldersByName: (n) =>
+              iter(
+                n === 'MyRoot'
+                  ? [
+                      {
+                        getFoldersByName: (c) =>
+                          iter(c === '00_Inbox' ? [inboxFolder] : []),
+                      },
+                    ]
+                  : []
+              ),
+          }),
+        }
+      )
+    ).toBe(inboxFolder)
+    expect(
+      resolveConfiguredInboxFolder_(
+        {},
+        {
+          getRootFolder: () => {
+            throw new Error('Drive root unavailable')
+          },
+        }
+      )
+    ).toBeNull()
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('Failed resolving inbox folder')
+    )
+    warnSpy.mockRestore()
+  })
+
+  test('prioritizes 00_Inbox ahead of continuation cursor, deduplicates failed inbox files in Pass 2, and preserves cursor when inbox fills MAX_FILES_PER_RUN', () => {
+    const { processDriveFilesWithAiIngester } = require('../code.gs')
+    jest.spyOn(console, 'log').mockImplementation(() => {})
+    jest.spyOn(console, 'warn').mockImplementation(() => {})
+    global.LockService = {
+      getScriptLock: () => ({ tryLock: () => true, releaseLock: jest.fn() }),
+    }
+    global.Utilities = {
+      sleep: jest.fn(),
+      formatDate: () => '2026-12-04',
+      base64Encode: (bytes) => Buffer.from(bytes).toString('base64'),
+    }
+    global.MimeType = {
+      GOOGLE_DOCS: 'application/vnd.google-apps.document',
+      PLAIN_TEXT: 'text/plain',
+    }
+
+    const propStore = { DRIVE_INGESTER_CONTINUATION_TOKEN: 'cursor_bak_1' }
+    global.PropertiesService = {
+      getScriptProperties: () => ({
+        getProperty: (k) =>
+          Object.prototype.hasOwnProperty.call(propStore, k)
+            ? propStore[k]
+            : null,
+        setProperty: jest.fn((k, v) => {
+          propStore[k] = v
+        }),
+        deleteProperty: jest.fn((k) => {
+          delete propStore[k]
+        }),
+      }),
+    }
+
+    global.getDriveIngesterConfig = () => ({
+      geminiApiKey: 'key-123',
+      geminiModels: ['gemini-3.1-flash-lite'],
+      githubToken: '',
+      canonicalDomains: ['01_Household', '02_Finance_Legal'],
+      inboxFolderName: '00_Inbox',
+      excludedFolders: ['Device_Backups'],
+    })
+
+    const billsDir = {
+      getId: () => 'bills-dir',
+      getName: () => 'Bills',
+      getFilesByName: () => iter([]),
+    }
+    const financeDir = {
+      getId: () => 'fin-dir',
+      getName: () => '02_Finance_Legal',
+      getFoldersByName: (n) => iter(n === 'Bills' ? [billsDir] : []),
+      createFolder: () => billsDir,
+    }
+    const backupDir = {
+      getId: () => 'bak-dir',
+      getName: () => 'Device_Backups',
+      getParents: () => iter([]),
+    }
+
+    let currentParent = null
+    let currentName = 'scan0001.pdf'
+    let currentDesc = ''
+    const inboxFile = {
+      getId: () => 'inbox-pdf-1',
+      getName: () => currentName,
+      setName: jest.fn((n) => {
+        currentName = n
+      }),
+      moveTo: jest.fn((dest) => {
+        currentParent = dest
+      }),
+      getParents: () => iter([currentParent]),
+      getMimeType: () => 'application/pdf',
+      getSize: () => 512,
+      getBlob: () => ({ getBytes: () => [1, 2, 3] }),
+      getLastUpdated: () => new Date('2026-12-04T12:00:00Z'),
+      getUrl: () => 'https://drive.google.com/file/d/inbox-pdf-1',
+      isTrashed: () => false,
+      getDescription: () => currentDesc,
+      setDescription: jest.fn((d) => {
+        currentDesc = d
+      }),
+    }
+    const inboxFolder = {
+      getId: () => 'inbox-id',
+      getName: () => '00_Inbox',
+      searchFiles: jest.fn(() => iter([inboxFile])),
+    }
+    currentParent = inboxFolder
+
+    const rootDir = {
+      getFoldersByName: (n) =>
+        iter(
+          n === '00_Inbox'
+            ? [inboxFolder]
+            : n === '02_Finance_Legal'
+              ? [financeDir]
+              : []
+        ),
+      createFolder: () => financeDir,
+    }
+
+    const driveUpdates = []
+    global.Drive = {
+      Files: {
+        update: jest.fn((body, id) => {
+          driveUpdates.push({ body, id })
+        }),
+      },
+    }
+
+    const indexedBackupFile = {
+      getId: () => 'bak-1',
+      getName: () => 'cam.png',
+      getDescription: () => '[AI_INDEXED]',
+      getMimeType: () => 'image/png',
+      getParents: () => iter([backupDir]),
+    }
+    const treeIterator = {
+      idx: 0,
+      hasNext() {
+        return true
+      },
+      next() {
+        this.idx++
+        return indexedBackupFile
+      },
+      getContinuationToken: () => 'cursor_bak_2',
+    }
+    global.DriveApp = {
+      getRootFolder: () => rootDir,
+      getFileById: (id) => (id === 'inbox-pdf-1' ? inboxFile : null),
+      continueFileIterator: jest.fn(() => treeIterator),
+      searchFiles: jest.fn(),
+    }
+    global.UrlFetchApp = {
+      fetch: jest.fn(() =>
+        makeResponse(
+          200,
+          geminiBody(
+            JSON.stringify({
+              canonicalDomain: '02_Finance_Legal',
+              subLabel: 'Finance/Bills',
+              organization: ['Spire Energy'],
+              title: 'Natural Gas Bill',
+              docDate: '2026-12-04',
+              docKind: 'record',
+              people: [],
+              tags: ['utility-bill', 'utility', 'bill'],
+              summary: 'Monthly gas bill.',
+            })
+          )
+        )
+      ),
+    }
+
+    // Scenario A: Pass 1 drains 00_Inbox ahead of blocked cursor, while Pass 2 still advances token
+    processDriveFilesWithAiIngester()
+    expect(currentName).toBe('2026-12-04 - Spire Energy - Natural Gas Bill.pdf')
+    expect(currentParent).toBe(billsDir)
+    expect(currentDesc).toContain('[AI_INDEXED:v2]')
+    expect(driveUpdates[0].body.properties.ai_indexed).toBe('v2')
+    expect(propStore.DRIVE_INGESTER_CONTINUATION_TOKEN).toBe('cursor_bak_2')
+
+    // Scenario B: Same-run deduplication via seenFileIds when GitHub sync fails on an inbox file
+    global.getDriveIngesterConfig = () => ({
+      geminiApiKey: 'key-123',
+      geminiModels: ['gemini-3.1-flash-lite'],
+      githubToken: 'gh-tok',
+      githubRepoOwner: 'owner',
+      githubRepoName: 'repo',
+      canonicalDomains: ['02_Finance_Legal'],
+      inboxFolderName: '00_Inbox',
+    })
+    delete propStore.DRIVE_INGESTER_CONTINUATION_TOKEN
+    let retryDesc = ''
+    const retryInboxFile = {
+      getId: () => 'inbox-dup-1',
+      getName: () => 'retry.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 128,
+      getBlob: () => ({ getBytes: () => [9, 8] }),
+      getLastUpdated: () => new Date('2026-12-04T12:00:00Z'),
+      getUrl: () => 'https://drive.google.com/file/d/inbox-dup-1',
+      getParents: () => iter([inboxFolder]),
+      getDescription: () => retryDesc,
+    }
+    inboxFolder.searchFiles = jest.fn(() => iter([retryInboxFile]))
+    global.DriveApp.searchFiles = jest.fn(() => iter([retryInboxFile]))
+    let fetchCalls = 0
+    global.UrlFetchApp.fetch = jest.fn((url) => {
+      if (
+        String(url).startsWith('https://generativelanguage.googleapis.com/')
+      ) {
+        fetchCalls++
+        return makeResponse(
+          200,
+          geminiBody(
+            JSON.stringify({
+              canonicalDomain: '02_Finance_Legal',
+              subLabel: 'Finance/Bills',
+              organization: ['Spire'],
+              title: 'Retry Bill',
+              docDate: '2026-12-04',
+            })
+          )
+        )
+      }
+      // GitHub API fails -> forces retry without tagging
+      return makeResponse(500, 'github down')
+    })
+
+    processDriveFilesWithAiIngester()
+    expect(fetchCalls).toBe(1)
+
+    // Scenario C: Pass 1 handles search error gracefully, and Pass 1 filling MAX_FILES_PER_RUN preserves continuation token
+    propStore.DRIVE_INGESTER_CONTINUATION_TOKEN = 'cursor_keep_1'
+    inboxFolder.searchFiles = jest.fn(() => {
+      throw new Error('inbox search transient failure')
+    })
+    global.DriveApp.continueFileIterator = jest.fn(() =>
+      iter([indexedBackupFile])
+    )
+    processDriveFilesWithAiIngester()
+    expect(console.warn).toHaveBeenCalledWith(
+      expect.stringContaining('Could not search configured inbox folder')
+    )
+    expect(propStore.DRIVE_INGESTER_CONTINUATION_TOKEN).toBeUndefined()
+
+    propStore.DRIVE_INGESTER_CONTINUATION_TOKEN = 'cursor_keep_2'
+    global.getDriveIngesterConfig = () => ({
+      geminiApiKey: 'key-123',
+      geminiModels: ['gemini-3.1-flash-lite'],
+      githubToken: '',
+      canonicalDomains: ['02_Finance_Legal'],
+      inboxFolderName: '00_Inbox',
+    })
+    global.DriveApp.continueFileIterator = jest.fn()
+    const batchFiles = Array.from({ length: 10 }, (_, k) => ({
+      getId: () => 'batch-' + k,
+      getName: () => 'doc-' + k + '.pdf',
+      setName: jest.fn(),
+      moveTo: jest.fn(),
+      getParents: () => iter([inboxFolder]),
+      getMimeType: () => 'application/pdf',
+      getSize: () => 64,
+      getBlob: () => ({ getBytes: () => [1] }),
+      getLastUpdated: () => new Date('2026-12-04T12:00:00Z'),
+      getUrl: () => 'https://drive.google.com/file/d/batch-' + k,
+      isTrashed: () => false,
+      getDescription: () => '',
+      setDescription: jest.fn(),
+    }))
+    inboxFolder.searchFiles = jest.fn(() => iter(batchFiles))
+    global.UrlFetchApp.fetch = jest.fn(() =>
+      makeResponse(
+        200,
+        geminiBody(
+          JSON.stringify({
+            canonicalDomain: '02_Finance_Legal',
+            subLabel: 'Finance/Bills',
+            organization: ['Org'],
+            title: 'Item',
+            docDate: '2026-12-04',
+          })
+        )
+      )
+    )
+    processDriveFilesWithAiIngester()
+    expect(global.DriveApp.continueFileIterator).not.toHaveBeenCalled()
+    expect(propStore.DRIVE_INGESTER_CONTINUATION_TOKEN).toBe('cursor_keep_2')
+    jest.restoreAllMocks()
+  })
 })
