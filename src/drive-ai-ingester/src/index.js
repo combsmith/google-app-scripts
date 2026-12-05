@@ -630,6 +630,35 @@ function findChildFolder_(parent, name) {
   return null
 }
 
+function resolveConfiguredInboxFolder_(config, driveApp, options) {
+  if (!driveApp) return null
+  const inboxName = config?.inboxFolderName || '00_Inbox'
+  try {
+    let root = null
+    if (config?.driveRootFolderId) {
+      root =
+        typeof driveApp.getFolderById === 'function'
+          ? driveApp.getFolderById(config.driveRootFolderId)
+          : null
+    } else if (typeof driveApp.getRootFolder === 'function') {
+      root = driveApp.getRootFolder()
+    }
+    if (!config?.driveRootFolderId && config?.driveRootFolderName && root) {
+      root = findChildFolder_(root, config.driveRootFolderName)
+    }
+    return findChildFolder_(root, inboxName)
+  } catch (e) {
+    if (options && options.rethrow) throw e
+    console.warn(
+      '[resolveConfiguredInboxFolder_] Failed resolving inbox folder "' +
+        inboxName +
+        '": ' +
+        e.message
+    )
+    return null
+  }
+}
+
 function isFileDirectlyInConfiguredInbox_(file, config, driveApp) {
   if (!file || typeof file.getParents !== 'function') return false
   const inboxName = config?.inboxFolderName || '00_Inbox'
@@ -650,17 +679,11 @@ function isFileDirectlyInConfiguredInbox_(file, config, driveApp) {
   const parentId = immediateParent.getId()
   if (!parentId || !driveApp) return false
 
-  let root = config?.driveRootFolderId
-    ? typeof driveApp.getFolderById === 'function'
-      ? driveApp.getFolderById(config.driveRootFolderId)
-      : null
-    : typeof driveApp.getRootFolder === 'function'
-      ? driveApp.getRootFolder()
-      : null
-  if (!config?.driveRootFolderId && config?.driveRootFolderName && root) {
-    root = findChildFolder_(root, config.driveRootFolderName)
-  }
-  const rootInbox = findChildFolder_(root, inboxName)
+  // Propagate lookup failures so a transient error is never mistaken for
+  // "not in inbox" (which would let tagging complete without filing).
+  const rootInbox = resolveConfiguredInboxFolder_(config, driveApp, {
+    rethrow: true,
+  })
   return Boolean(
     rootInbox &&
     typeof rootInbox.getId === 'function' &&
@@ -1330,7 +1353,18 @@ function completeFileFilingAndTagging_(
   const filingMeta = savedOriginalName
     ? Object.assign({}, normalizedMeta, { originalName: savedOriginalName })
     : normalizedMeta
-  const filingResult = autoFileInboxItem(file, filingMeta, config, services)
+  let filingResult = null
+  try {
+    filingResult = autoFileInboxItem(file, filingMeta, config, services)
+  } catch (filingErr) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Filing lookup failed; keeping pending retry entry for: ' +
+        savedOriginalName +
+        ': ' +
+        filingErr.message
+    )
+    return false
+  }
   if (filingResult && filingResult.reason === 'collision-cap-exhausted') {
     console.warn(
       '[processDriveFilesWithAiIngester] Collision cap exhausted during filing; skipping tagging for retry: ' +
@@ -1635,6 +1669,7 @@ if (typeof module !== 'undefined' && module.exports) {
     setDriveApiPropertiesSafe_,
     getFolderPathForFile,
     isExcludedDriveFile,
+    resolveConfiguredInboxFolder_,
     isFileDirectlyInConfiguredInbox_,
     extractFileContentText,
     buildGeminiInlinePart_,
