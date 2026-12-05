@@ -3319,6 +3319,59 @@ describe('canonical scope, shards and markers', () => {
     expect(pendingReads.length).toBe(4)
   })
 
+  test('a throwing file.getId does not stall the sweep and the next file is visited', () => {
+    const { processDriveFilesWithAiIngester } = require('../code.gs')
+    global.getDriveIngesterConfig = () => ({
+      githubToken: 'tok',
+      githubRepoOwner: 'owner',
+      githubRepoName: 'repo',
+      geminiApiKey: 'k',
+      canonicalDomains: ['01_Household'],
+    })
+    const setProperty = jest.fn()
+    global.PropertiesService = {
+      getScriptProperties: () => ({
+        getProperty: () => null,
+        setProperty,
+        deleteProperty: jest.fn(),
+      }),
+    }
+    global.LockService = {
+      getScriptLock: () => ({ tryLock: () => true, releaseLock: jest.fn() }),
+    }
+    global.MimeType = { GOOGLE_DOCS: 'gdoc', PLAIN_TEXT: 'text/plain' }
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {})
+    const second = {
+      getId: jest.fn(() => 'ok-1'),
+      getName: () => 'Second',
+      getDescription: () => '[AI_INDEXED]',
+      getMimeType: () => 'text/plain',
+      getParents: () => iter([]),
+    }
+    const files = [
+      {
+        getId: () => {
+          throw new Error('drive boom')
+        },
+      },
+      second,
+    ]
+    let idx = 0
+    global.DriveApp = {
+      searchFiles: () => ({
+        hasNext: () => idx < files.length,
+        next: () => files[idx++],
+        getContinuationToken: () => 'tok',
+      }),
+    }
+    processDriveFilesWithAiIngester()
+    expect(second.getId).toHaveBeenCalled()
+    expect(
+      warnSpy.mock.calls.some(([m]) => /Failed to retrieve file id/.test(m))
+    ).toBe(true)
+    warnSpy.mockRestore()
+  })
+
   test('inbox lookup failure propagates from direct-parent check and rethrow option', () => {
     const {
       resolveConfiguredInboxFolder_,

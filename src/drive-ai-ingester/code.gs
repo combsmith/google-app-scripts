@@ -775,7 +775,17 @@ function processSingleDriveCandidate_(file, ctx) {
   if (!file || ctx.processedCount >= maxFilesPerRun) {
     return 'skipped'
   }
-  const currentFileId = typeof file.getId === 'function' ? file.getId() : ''
+  // A throwing getId must not escape the per-file boundary and stall the sweep.
+  var currentFileId = ''
+  try {
+    currentFileId = typeof file.getId === 'function' ? file.getId() : ''
+  } catch (idErr) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Failed to retrieve file id: ' +
+        idErr.message
+    )
+    return 'skipped'
+  }
   if (
     currentFileId &&
     seenFileIds &&
