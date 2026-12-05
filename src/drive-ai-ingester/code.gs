@@ -787,6 +787,17 @@ function processSingleDriveCandidate_(file, ctx) {
     seenFileIds[currentFileId] = true
   }
 
+  // Cache the name once; a throwing getName must not crash the catch handler.
+  var fileName = 'Unknown'
+  try {
+    fileName = file.getName()
+  } catch (nameErr) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Failed to retrieve file name: ' +
+        nameErr.message
+    )
+  }
+
   try {
     var description = ''
     try {
@@ -850,7 +861,7 @@ function processSingleDriveCandidate_(file, ctx) {
         '/' +
         maxFilesPerRun +
         '): "' +
-        file.getName() +
+        fileName +
         '" (' +
         mime +
         ') [' +
@@ -864,7 +875,7 @@ function processSingleDriveCandidate_(file, ctx) {
     if (extractedContent && extractedContent.extractionFailed) {
       console.warn(
         '[processDriveFilesWithAiIngester] Skipping file due to unreadable text content (retaining for retry): ' +
-          file.getName()
+          fileName
       )
       return 'skipped'
     }
@@ -876,16 +887,11 @@ function processSingleDriveCandidate_(file, ctx) {
       file: file,
       folderPath: folderPath,
     })
-    var metadata = analyzeDocumentWithAi(
-      file.getName(),
-      fileText,
-      config,
-      aiServices
-    )
+    var metadata = analyzeDocumentWithAi(fileName, fileText, config, aiServices)
 
     if (metadata) {
       metadata = normalizeIngestionMetadata_(metadata, file, mime, services)
-      var originalNameBeforeMove = file.getName()
+      var originalNameBeforeMove = fileName
       var allowedDomains = Array.isArray(config.canonicalDomains)
         ? config.canonicalDomains
         : []
@@ -987,14 +993,14 @@ function processSingleDriveCandidate_(file, ctx) {
 
       console.log(
         '[processDriveFilesWithAiIngester] Successfully tagged & indexed file: ' +
-          file.getName()
+          fileName
       )
       ctx.processedCount++
     }
   } catch (fileErr) {
     console.warn(
       '[processDriveFilesWithAiIngester] Failed processing file "' +
-        file.getName() +
+        fileName +
         '": ' +
         fileErr.message
     )
@@ -1976,7 +1982,7 @@ function findChildFolder_(parent, name) {
   return null
 }
 
-function resolveConfiguredInboxFolder_(config, driveApp) {
+function resolveConfiguredInboxFolder_(config, driveApp, options) {
   if (!driveApp) return null
   const inboxName = config?.inboxFolderName || '00_Inbox'
   try {
@@ -1994,6 +2000,7 @@ function resolveConfiguredInboxFolder_(config, driveApp) {
     }
     return findChildFolder_(root, inboxName)
   } catch (e) {
+    if (options && options.rethrow) throw e
     console.warn(
       '[resolveConfiguredInboxFolder_] Failed resolving inbox folder "' +
         inboxName +
@@ -2024,7 +2031,11 @@ function isFileDirectlyInConfiguredInbox_(file, config, driveApp) {
   const parentId = immediateParent.getId()
   if (!parentId || !driveApp) return false
 
-  const rootInbox = resolveConfiguredInboxFolder_(config, driveApp)
+  // Propagate lookup failures so a transient error is never mistaken for
+  // "not in inbox" (which would let tagging complete without filing).
+  const rootInbox = resolveConfiguredInboxFolder_(config, driveApp, {
+    rethrow: true,
+  })
   return Boolean(
     rootInbox &&
     typeof rootInbox.getId === 'function' &&

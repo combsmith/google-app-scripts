@@ -3319,6 +3319,31 @@ describe('canonical scope, shards and markers', () => {
     expect(pendingReads.length).toBe(4)
   })
 
+  test('inbox lookup failure propagates from direct-parent check and rethrow option', () => {
+    const {
+      resolveConfiguredInboxFolder_,
+      isFileDirectlyInConfiguredInbox_,
+    } = require('../src/index.js')
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {})
+    const throwingDrive = {
+      getRootFolder: () => {
+        throw new Error('transient')
+      },
+    }
+    expect(resolveConfiguredInboxFolder_({}, throwingDrive)).toBeNull()
+    expect(() =>
+      resolveConfiguredInboxFolder_({}, throwingDrive, { rethrow: true })
+    ).toThrow('transient')
+    const parent = { getName: () => '00_Inbox', getId: () => 'p1' }
+    const file = {
+      getParents: () => ({ hasNext: () => true, next: () => parent }),
+    }
+    expect(() =>
+      isFileDirectlyInConfiguredInbox_(file, {}, throwingDrive)
+    ).toThrow('transient')
+    warnSpy.mockRestore()
+  })
+
   test('resolveConfiguredInboxFolder_ handles root, driveRootFolderId, driveRootFolderName, missing methods, and errors', () => {
     const { resolveConfiguredInboxFolder_ } = require('../src/index.js')
     const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {})

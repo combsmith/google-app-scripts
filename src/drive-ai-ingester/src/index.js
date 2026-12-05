@@ -630,7 +630,7 @@ function findChildFolder_(parent, name) {
   return null
 }
 
-function resolveConfiguredInboxFolder_(config, driveApp) {
+function resolveConfiguredInboxFolder_(config, driveApp, options) {
   if (!driveApp) return null
   const inboxName = config?.inboxFolderName || '00_Inbox'
   try {
@@ -648,6 +648,7 @@ function resolveConfiguredInboxFolder_(config, driveApp) {
     }
     return findChildFolder_(root, inboxName)
   } catch (e) {
+    if (options && options.rethrow) throw e
     console.warn(
       '[resolveConfiguredInboxFolder_] Failed resolving inbox folder "' +
         inboxName +
@@ -678,7 +679,11 @@ function isFileDirectlyInConfiguredInbox_(file, config, driveApp) {
   const parentId = immediateParent.getId()
   if (!parentId || !driveApp) return false
 
-  const rootInbox = resolveConfiguredInboxFolder_(config, driveApp)
+  // Propagate lookup failures so a transient error is never mistaken for
+  // "not in inbox" (which would let tagging complete without filing).
+  const rootInbox = resolveConfiguredInboxFolder_(config, driveApp, {
+    rethrow: true,
+  })
   return Boolean(
     rootInbox &&
     typeof rootInbox.getId === 'function' &&
