@@ -1353,7 +1353,18 @@ function completeFileFilingAndTagging_(
   const filingMeta = savedOriginalName
     ? Object.assign({}, normalizedMeta, { originalName: savedOriginalName })
     : normalizedMeta
-  const filingResult = autoFileInboxItem(file, filingMeta, config, services)
+  let filingResult = null
+  try {
+    filingResult = autoFileInboxItem(file, filingMeta, config, services)
+  } catch (filingErr) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Filing lookup failed; keeping pending retry entry for: ' +
+        savedOriginalName +
+        ': ' +
+        filingErr.message
+    )
+    return false
+  }
   if (filingResult && filingResult.reason === 'collision-cap-exhausted') {
     console.warn(
       '[processDriveFilesWithAiIngester] Collision cap exhausted during filing; skipping tagging for retry: ' +
