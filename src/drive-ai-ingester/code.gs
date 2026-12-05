@@ -762,6 +762,248 @@ function resumeQuarantinedDriveTagging(fileId) {
   }
 }
 
+function processSingleDriveCandidate_(file, ctx) {
+  const {
+    config,
+    services,
+    props,
+    runPendingMap,
+    canonicalFolderCache,
+    seenFileIds,
+    maxFilesPerRun,
+  } = ctx
+  if (!file || ctx.processedCount >= maxFilesPerRun) {
+    return 'skipped'
+  }
+  const currentFileId = typeof file.getId === 'function' ? file.getId() : ''
+  if (
+    currentFileId &&
+    seenFileIds &&
+    Object.prototype.hasOwnProperty.call(seenFileIds, currentFileId)
+  ) {
+    return 'duplicate'
+  }
+  if (currentFileId && seenFileIds) {
+    seenFileIds[currentFileId] = true
+  }
+
+  try {
+    var description = ''
+    try {
+      description = file.getDescription() || ''
+    } catch (e) {}
+
+    var isIndexed = description.indexOf('[AI_INDEXED]') !== -1
+    var mime = file.getMimeType()
+
+    // 1. Skip if already tagged & indexed or queued in pending retry state
+    if (isIndexed) {
+      return 'skipped'
+    }
+    if (
+      currentFileId &&
+      Object.prototype.hasOwnProperty.call(runPendingMap, currentFileId)
+    ) {
+      return 'skipped'
+    }
+
+    // 2. Skip files residing in excluded backup/archive/system folders
+    if (isExcludedDriveFile(file, config)) {
+      return 'skipped'
+    }
+
+    // 3. Filter to eligible document & image MIME types
+    var isDocument =
+      mime === MimeType.GOOGLE_DOCS ||
+      mime === MimeType.PLAIN_TEXT ||
+      mime === 'application/pdf' ||
+      mime === 'image/jpeg' ||
+      mime === 'image/png'
+
+    if (!isDocument) {
+      return 'skipped'
+    }
+
+    // 4. Only ingest files inside 00_Inbox or the canonical household tree.
+    var isInboxFile = isFileDirectlyInConfiguredInbox_(
+      file,
+      config,
+      services.DriveApp
+    )
+    if (
+      !isInboxFile &&
+      !isInCanonicalFolderTree_(
+        file,
+        config.canonicalDomains,
+        canonicalFolderCache
+      )
+    ) {
+      return 'skipped'
+    }
+
+    var folderPathParts = getFolderPathForFile(file)
+    var folderPath = folderPathParts.join('/')
+
+    console.log(
+      '[processDriveFilesWithAiIngester] Tagging document (' +
+        (ctx.processedCount + 1) +
+        '/' +
+        maxFilesPerRun +
+        '): "' +
+        file.getName() +
+        '" (' +
+        mime +
+        ') [' +
+        (folderPath || 'root') +
+        ']'
+    )
+
+    var extractedContent = extractFileContentText(file, services, {
+      withStatus: true,
+    })
+    if (extractedContent && extractedContent.extractionFailed) {
+      console.warn(
+        '[processDriveFilesWithAiIngester] Skipping file due to unreadable text content (retaining for retry): ' +
+          file.getName()
+      )
+      return 'skipped'
+    }
+    var fileText =
+      extractedContent && typeof extractedContent.text === 'string'
+        ? extractedContent.text
+        : ''
+    var aiServices = Object.assign({}, services, {
+      file: file,
+      folderPath: folderPath,
+    })
+    var metadata = analyzeDocumentWithAi(
+      file.getName(),
+      fileText,
+      config,
+      aiServices
+    )
+
+    if (metadata) {
+      metadata = normalizeIngestionMetadata_(metadata, file, mime, services)
+      var originalNameBeforeMove = file.getName()
+      var allowedDomains = Array.isArray(config.canonicalDomains)
+        ? config.canonicalDomains
+        : []
+      var rawDomain = metadata.canonicalDomain || ''
+      var targetDomain =
+        allowedDomains.indexOf(rawDomain) !== -1
+          ? rawDomain
+          : allowedDomains[0] || '01_Household'
+
+      var predictedSubfolder = isInboxFile
+        ? resolveIngesterSubfolderName(targetDomain, metadata.subLabel, config)
+        : ''
+      var predictedTitle = isInboxFile
+        ? formatInboxCanonicalFilename(
+            originalNameBeforeMove,
+            mime,
+            metadata,
+            file.getLastUpdated(),
+            services
+          )
+        : metadata.title || originalNameBeforeMove
+
+      // 5. Sync Executive Summary & Drive Link to GitHub self-private FIRST.
+      // If GitHub sync fails, leave file untouched in 00_Inbox for subsequent retries.
+      var githubSuccess = true
+      if (config.githubToken) {
+        var docDateStr =
+          metadata.docDate &&
+          /^\d{4}-\d{2}-\d{2}$/.test(String(metadata.docDate).trim())
+            ? String(metadata.docDate).trim()
+            : Utilities.formatDate(
+                file.getLastUpdated(),
+                'America/Chicago',
+                'yyyy-MM-dd'
+              )
+        var notePath = getNotePathForDomain(
+          targetDomain,
+          predictedSubfolder || metadata.subLabel,
+          docDateStr,
+          config.noteLogSharding || 'quarterly'
+        )
+        if (notePath) {
+          var entryMd = formatDriveIngestionEntry(
+            docDateStr,
+            predictedTitle,
+            file.getUrl(),
+            metadata.summary,
+            metadata.tags,
+            metadata.people,
+            config.userAccountEmail,
+            currentFileId ||
+              (typeof file.getId === 'function' ? file.getId() : '')
+          )
+          githubSuccess = appendMarkdownEntryToGitHubRepo(
+            notePath,
+            entryMd,
+            'feat(drive-ingest): ' + originalNameBeforeMove
+          )
+        } else {
+          console.warn(
+            '[processDriveFilesWithAiIngester] No GitHub note path for canonicalDomain "' +
+              targetDomain +
+              '" (file: ' +
+              originalNameBeforeMove +
+              '); skipping indexing so it can be retried.'
+          )
+          githubSuccess = false
+        }
+      }
+
+      if (!githubSuccess) {
+        console.warn(
+          '[processDriveFilesWithAiIngester] GitHub sync failed; skipping auto-filing and tagging for retry: ' +
+            originalNameBeforeMove
+        )
+        Utilities.sleep(2000)
+        return 'retry'
+      }
+
+      // 6. Auto-file if inside 00_Inbox & apply AI_INDEXED:v2 metadata tags (retry-safe)
+      var completed = completeFileFilingAndTagging_(
+        file,
+        metadata,
+        originalNameBeforeMove,
+        config,
+        services,
+        props
+      )
+      if (!completed) {
+        if (currentFileId) {
+          runPendingMap[currentFileId] = true
+        }
+        Utilities.sleep(2000)
+        return 'retry'
+      }
+      if (currentFileId) {
+        delete runPendingMap[currentFileId]
+      }
+
+      console.log(
+        '[processDriveFilesWithAiIngester] Successfully tagged & indexed file: ' +
+          file.getName()
+      )
+      ctx.processedCount++
+    }
+  } catch (fileErr) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Failed processing file "' +
+        file.getName() +
+        '": ' +
+        fileErr.message
+    )
+  }
+
+  Utilities.sleep(2000)
+  return 'processed'
+}
+
 function processDriveFilesWithAiIngester() {
   console.log(
     '[processDriveFilesWithAiIngester] Engine Version: ' +
@@ -826,270 +1068,99 @@ function processDriveFilesWithAiIngester() {
     )
     var query =
       "trashed = false and 'me' in owners and (mimeType = 'application/vnd.google-apps.document' or mimeType = 'application/pdf' or mimeType = 'text/plain' or mimeType = 'image/jpeg' or mimeType = 'image/png')"
-    var continuationToken = props.getProperty(
-      'DRIVE_INGESTER_CONTINUATION_TOKEN'
-    )
+    var seenFileIds = {}
+    var ctx = {
+      config: config,
+      services: services,
+      props: props,
+      runPendingMap: runPendingMap,
+      canonicalFolderCache: canonicalFolderCache,
+      seenFileIds: seenFileIds,
+      maxFilesPerRun: MAX_FILES_PER_RUN,
+      processedCount: processedCount,
+    }
+    var inboxInspectedCount = 0
+    var treeInspectedCount = 0
+
+    // Pass 1: Priority drain of configured inbox (00_Inbox) so new uploads are
+    // never starved behind DRIVE_INGESTER_CONTINUATION_TOKEN across large drives.
+    if (ctx.processedCount < MAX_FILES_PER_RUN) {
+      var inboxFolder = resolveConfiguredInboxFolder_(config, services.DriveApp)
+      if (inboxFolder && typeof inboxFolder.searchFiles === 'function') {
+        try {
+          var inboxFiles = inboxFolder.searchFiles(query)
+          while (
+            inboxFiles &&
+            inboxFiles.hasNext() &&
+            ctx.processedCount < MAX_FILES_PER_RUN &&
+            inboxInspectedCount < MAX_INSPECTED_PER_RUN
+          ) {
+            inboxInspectedCount++
+            processSingleDriveCandidate_(inboxFiles.next(), ctx)
+          }
+        } catch (inboxErr) {
+          console.warn(
+            '[processDriveFilesWithAiIngester] Could not search configured inbox folder: ' +
+              inboxErr.message
+          )
+        }
+      }
+    }
+
+    // Pass 2: Background sweep across canonical tree using continuation cursor.
+    var didOpenTreeIterator = false
     var files = null
-    if (continuationToken) {
-      try {
-        files = DriveApp.continueFileIterator(continuationToken)
-      } catch (tokenErr) {
-        console.warn(
-          '[processDriveFilesWithAiIngester] Could not resume file iteration with token, restarting search: ' +
-            tokenErr.message
-        )
+    if (ctx.processedCount < MAX_FILES_PER_RUN) {
+      didOpenTreeIterator = true
+      var continuationToken = props.getProperty(
+        'DRIVE_INGESTER_CONTINUATION_TOKEN'
+      )
+      if (continuationToken) {
+        try {
+          files = DriveApp.continueFileIterator(continuationToken)
+        } catch (tokenErr) {
+          console.warn(
+            '[processDriveFilesWithAiIngester] Could not resume file iteration with token, restarting search: ' +
+              tokenErr.message
+          )
+          files = DriveApp.searchFiles(query)
+        }
+      } else {
         files = DriveApp.searchFiles(query)
       }
-    } else {
-      files = DriveApp.searchFiles(query)
+
+      while (
+        files &&
+        files.hasNext() &&
+        ctx.processedCount < MAX_FILES_PER_RUN &&
+        treeInspectedCount < MAX_INSPECTED_PER_RUN
+      ) {
+        treeInspectedCount++
+        processSingleDriveCandidate_(files.next(), ctx)
+      }
     }
 
-    while (
-      files &&
-      files.hasNext() &&
-      processedCount < MAX_FILES_PER_RUN &&
-      inspectedCount < MAX_INSPECTED_PER_RUN
-    ) {
-      var file = files.next()
-      inspectedCount++
+    processedCount = ctx.processedCount
+    inspectedCount = inboxInspectedCount + treeInspectedCount
 
-      try {
-        var description = ''
+    if (didOpenTreeIterator) {
+      if (files && files.hasNext()) {
         try {
-          description = file.getDescription() || ''
-        } catch (e) {}
-
-        var isIndexed = description.indexOf('[AI_INDEXED]') !== -1
-        var mime = file.getMimeType()
-
-        // 1. Skip if already tagged & indexed or queued in pending retry state
-        if (isIndexed) {
-          continue
-        }
-        var currentFileId = typeof file.getId === 'function' ? file.getId() : ''
-        if (
-          currentFileId &&
-          Object.prototype.hasOwnProperty.call(runPendingMap, currentFileId)
-        ) {
-          continue
-        }
-
-        // 2. Skip files residing in excluded backup/archive/system folders
-        if (isExcludedDriveFile(file, config)) {
-          continue
-        }
-
-        // 3. Filter to eligible document & image MIME types
-        var isDocument =
-          mime === MimeType.GOOGLE_DOCS ||
-          mime === MimeType.PLAIN_TEXT ||
-          mime === 'application/pdf' ||
-          mime === 'image/jpeg' ||
-          mime === 'image/png'
-
-        if (!isDocument) {
-          continue
-        }
-
-        // 4. Only ingest files inside 00_Inbox or the canonical household tree.
-        var isInboxFile = isFileDirectlyInConfiguredInbox_(
-          file,
-          config,
-          services.DriveApp
-        )
-        if (
-          !isInboxFile &&
-          !isInCanonicalFolderTree_(
-            file,
-            config.canonicalDomains,
-            canonicalFolderCache
+          props.setProperty(
+            'DRIVE_INGESTER_CONTINUATION_TOKEN',
+            files.getContinuationToken()
           )
-        ) {
-          continue
-        }
-
-        var folderPathParts = getFolderPathForFile(file)
-        var folderPath = folderPathParts.join('/')
-
-        console.log(
-          '[processDriveFilesWithAiIngester] Tagging document (' +
-            (processedCount + 1) +
-            '/' +
-            MAX_FILES_PER_RUN +
-            '): "' +
-            file.getName() +
-            '" (' +
-            mime +
-            ') [' +
-            (folderPath || 'root') +
-            ']'
-        )
-
-        var extractedContent = extractFileContentText(file, services, {
-          withStatus: true,
-        })
-        if (extractedContent && extractedContent.extractionFailed) {
+        } catch (tokenSaveErr) {
           console.warn(
-            '[processDriveFilesWithAiIngester] Skipping file due to unreadable text content (retaining for retry): ' +
-              file.getName()
+            '[processDriveFilesWithAiIngester] Failed to save continuation token: ' +
+              tokenSaveErr.message
           )
-          continue
         }
-        var fileText =
-          extractedContent && typeof extractedContent.text === 'string'
-            ? extractedContent.text
-            : ''
-        var aiServices = Object.assign({}, services, {
-          file: file,
-          folderPath: folderPath,
-        })
-        var metadata = analyzeDocumentWithAi(
-          file.getName(),
-          fileText,
-          config,
-          aiServices
-        )
-
-        if (metadata) {
-          metadata = normalizeIngestionMetadata_(metadata, file, mime, services)
-          var originalNameBeforeMove = file.getName()
-          var allowedDomains = Array.isArray(config.canonicalDomains)
-            ? config.canonicalDomains
-            : []
-          var rawDomain = metadata.canonicalDomain || ''
-          var targetDomain =
-            allowedDomains.indexOf(rawDomain) !== -1
-              ? rawDomain
-              : allowedDomains[0] || '01_Household'
-
-          var predictedSubfolder = isInboxFile
-            ? resolveIngesterSubfolderName(
-                targetDomain,
-                metadata.subLabel,
-                config
-              )
-            : ''
-          var predictedTitle = isInboxFile
-            ? formatInboxCanonicalFilename(
-                originalNameBeforeMove,
-                mime,
-                metadata,
-                file.getLastUpdated(),
-                services
-              )
-            : metadata.title || originalNameBeforeMove
-
-          // 5. Sync Executive Summary & Drive Link to GitHub self-private FIRST.
-          // If GitHub sync fails, leave file untouched in 00_Inbox for subsequent retries.
-          var githubSuccess = true
-          if (config.githubToken) {
-            var docDateStr =
-              metadata.docDate &&
-              /^\d{4}-\d{2}-\d{2}$/.test(String(metadata.docDate).trim())
-                ? String(metadata.docDate).trim()
-                : Utilities.formatDate(
-                    file.getLastUpdated(),
-                    'America/Chicago',
-                    'yyyy-MM-dd'
-                  )
-            var notePath = getNotePathForDomain(
-              targetDomain,
-              predictedSubfolder || metadata.subLabel,
-              docDateStr,
-              config.noteLogSharding || 'quarterly'
-            )
-            if (notePath) {
-              var entryMd = formatDriveIngestionEntry(
-                docDateStr,
-                predictedTitle,
-                file.getUrl(),
-                metadata.summary,
-                metadata.tags,
-                metadata.people,
-                config.userAccountEmail,
-                currentFileId ||
-                  (typeof file.getId === 'function' ? file.getId() : '')
-              )
-              githubSuccess = appendMarkdownEntryToGitHubRepo(
-                notePath,
-                entryMd,
-                'feat(drive-ingest): ' + originalNameBeforeMove
-              )
-            } else {
-              console.warn(
-                '[processDriveFilesWithAiIngester] No GitHub note path for canonicalDomain "' +
-                  targetDomain +
-                  '" (file: ' +
-                  originalNameBeforeMove +
-                  '); skipping indexing so it can be retried.'
-              )
-              githubSuccess = false
-            }
-          }
-
-          if (!githubSuccess) {
-            console.warn(
-              '[processDriveFilesWithAiIngester] GitHub sync failed; skipping auto-filing and tagging for retry: ' +
-                originalNameBeforeMove
-            )
-            Utilities.sleep(2000)
-            continue
-          }
-
-          // 6. Auto-file if inside 00_Inbox & apply AI_INDEXED:v2 metadata tags (retry-safe)
-          var completed = completeFileFilingAndTagging_(
-            file,
-            metadata,
-            originalNameBeforeMove,
-            config,
-            services,
-            props
-          )
-          if (!completed) {
-            if (currentFileId) {
-              runPendingMap[currentFileId] = true
-            }
-            Utilities.sleep(2000)
-            continue
-          }
-          if (currentFileId) {
-            delete runPendingMap[currentFileId]
-          }
-
-          console.log(
-            '[processDriveFilesWithAiIngester] Successfully tagged & indexed file: ' +
-              file.getName()
-          )
-          processedCount++
-        }
-      } catch (fileErr) {
-        console.warn(
-          '[processDriveFilesWithAiIngester] Failed processing file "' +
-            file.getName() +
-            '": ' +
-            fileErr.message
-        )
+      } else {
+        try {
+          props.deleteProperty('DRIVE_INGESTER_CONTINUATION_TOKEN')
+        } catch (e) {}
       }
-
-      Utilities.sleep(2000)
-    }
-
-    if (files && files.hasNext()) {
-      try {
-        props.setProperty(
-          'DRIVE_INGESTER_CONTINUATION_TOKEN',
-          files.getContinuationToken()
-        )
-      } catch (tokenSaveErr) {
-        console.warn(
-          '[processDriveFilesWithAiIngester] Failed to save continuation token: ' +
-            tokenSaveErr.message
-        )
-      }
-    } else {
-      try {
-        props.deleteProperty('DRIVE_INGESTER_CONTINUATION_TOKEN')
-      } catch (e) {}
     }
   } catch (err) {
     console.error(
@@ -1905,6 +1976,34 @@ function findChildFolder_(parent, name) {
   return null
 }
 
+function resolveConfiguredInboxFolder_(config, driveApp) {
+  if (!driveApp) return null
+  const inboxName = config?.inboxFolderName || '00_Inbox'
+  try {
+    let root = null
+    if (config?.driveRootFolderId) {
+      root =
+        typeof driveApp.getFolderById === 'function'
+          ? driveApp.getFolderById(config.driveRootFolderId)
+          : null
+    } else if (typeof driveApp.getRootFolder === 'function') {
+      root = driveApp.getRootFolder()
+    }
+    if (!config?.driveRootFolderId && config?.driveRootFolderName && root) {
+      root = findChildFolder_(root, config.driveRootFolderName)
+    }
+    return findChildFolder_(root, inboxName)
+  } catch (e) {
+    console.warn(
+      '[resolveConfiguredInboxFolder_] Failed resolving inbox folder "' +
+        inboxName +
+        '": ' +
+        e.message
+    )
+    return null
+  }
+}
+
 function isFileDirectlyInConfiguredInbox_(file, config, driveApp) {
   if (!file || typeof file.getParents !== 'function') return false
   const inboxName = config?.inboxFolderName || '00_Inbox'
@@ -1925,17 +2024,7 @@ function isFileDirectlyInConfiguredInbox_(file, config, driveApp) {
   const parentId = immediateParent.getId()
   if (!parentId || !driveApp) return false
 
-  let root = config?.driveRootFolderId
-    ? typeof driveApp.getFolderById === 'function'
-      ? driveApp.getFolderById(config.driveRootFolderId)
-      : null
-    : typeof driveApp.getRootFolder === 'function'
-      ? driveApp.getRootFolder()
-      : null
-  if (!config?.driveRootFolderId && config?.driveRootFolderName && root) {
-    root = findChildFolder_(root, config.driveRootFolderName)
-  }
-  const rootInbox = findChildFolder_(root, inboxName)
+  const rootInbox = resolveConfiguredInboxFolder_(config, driveApp)
   return Boolean(
     rootInbox &&
     typeof rootInbox.getId === 'function' &&
@@ -2286,6 +2375,7 @@ if (typeof module !== 'undefined' && module.exports) {
     setDriveApiPropertiesSafe_: setDriveApiPropertiesSafe_,
     getFolderPathForFile: getFolderPathForFile,
     isExcludedDriveFile: isExcludedDriveFile,
+    resolveConfiguredInboxFolder_: resolveConfiguredInboxFolder_,
     isFileDirectlyInConfiguredInbox_: isFileDirectlyInConfiguredInbox_,
     extractFileContentText: extractFileContentText,
     buildGeminiInlinePart_: buildGeminiInlinePart_,

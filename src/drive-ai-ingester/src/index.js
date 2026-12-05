@@ -630,6 +630,34 @@ function findChildFolder_(parent, name) {
   return null
 }
 
+function resolveConfiguredInboxFolder_(config, driveApp) {
+  if (!driveApp) return null
+  const inboxName = config?.inboxFolderName || '00_Inbox'
+  try {
+    let root = null
+    if (config?.driveRootFolderId) {
+      root =
+        typeof driveApp.getFolderById === 'function'
+          ? driveApp.getFolderById(config.driveRootFolderId)
+          : null
+    } else if (typeof driveApp.getRootFolder === 'function') {
+      root = driveApp.getRootFolder()
+    }
+    if (!config?.driveRootFolderId && config?.driveRootFolderName && root) {
+      root = findChildFolder_(root, config.driveRootFolderName)
+    }
+    return findChildFolder_(root, inboxName)
+  } catch (e) {
+    console.warn(
+      '[resolveConfiguredInboxFolder_] Failed resolving inbox folder "' +
+        inboxName +
+        '": ' +
+        e.message
+    )
+    return null
+  }
+}
+
 function isFileDirectlyInConfiguredInbox_(file, config, driveApp) {
   if (!file || typeof file.getParents !== 'function') return false
   const inboxName = config?.inboxFolderName || '00_Inbox'
@@ -650,17 +678,7 @@ function isFileDirectlyInConfiguredInbox_(file, config, driveApp) {
   const parentId = immediateParent.getId()
   if (!parentId || !driveApp) return false
 
-  let root = config?.driveRootFolderId
-    ? typeof driveApp.getFolderById === 'function'
-      ? driveApp.getFolderById(config.driveRootFolderId)
-      : null
-    : typeof driveApp.getRootFolder === 'function'
-      ? driveApp.getRootFolder()
-      : null
-  if (!config?.driveRootFolderId && config?.driveRootFolderName && root) {
-    root = findChildFolder_(root, config.driveRootFolderName)
-  }
-  const rootInbox = findChildFolder_(root, inboxName)
+  const rootInbox = resolveConfiguredInboxFolder_(config, driveApp)
   return Boolean(
     rootInbox &&
     typeof rootInbox.getId === 'function' &&
@@ -1635,6 +1653,7 @@ if (typeof module !== 'undefined' && module.exports) {
     setDriveApiPropertiesSafe_,
     getFolderPathForFile,
     isExcludedDriveFile,
+    resolveConfiguredInboxFolder_,
     isFileDirectlyInConfiguredInbox_,
     extractFileContentText,
     buildGeminiInlinePart_,
