@@ -3372,6 +3372,53 @@ describe('canonical scope, shards and markers', () => {
     warnSpy.mockRestore()
   })
 
+  test('a file whose getName throws is skipped without being analyzed', () => {
+    const { processDriveFilesWithAiIngester } = require('../code.gs')
+    global.getDriveIngesterConfig = () => ({
+      githubToken: 'tok',
+      githubRepoOwner: 'owner',
+      githubRepoName: 'repo',
+      geminiApiKey: 'k',
+      canonicalDomains: ['01_Household'],
+    })
+    global.PropertiesService = {
+      getScriptProperties: () => ({
+        getProperty: () => null,
+        setProperty: jest.fn(),
+        deleteProperty: jest.fn(),
+      }),
+    }
+    global.LockService = {
+      getScriptLock: () => ({ tryLock: () => true, releaseLock: jest.fn() }),
+    }
+    global.MimeType = { GOOGLE_DOCS: 'gdoc', PLAIN_TEXT: 'text/plain' }
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {})
+    const getDescription = jest.fn(() => '')
+    const files = [
+      {
+        getId: () => 'name-boom',
+        getName: () => {
+          throw new Error('name boom')
+        },
+        getDescription,
+      },
+    ]
+    let idx = 0
+    global.DriveApp = {
+      searchFiles: () => ({
+        hasNext: () => idx < files.length,
+        next: () => files[idx++],
+        getContinuationToken: () => 'tok',
+      }),
+    }
+    processDriveFilesWithAiIngester()
+    expect(getDescription).not.toHaveBeenCalled()
+    expect(
+      warnSpy.mock.calls.some(([m]) => /Failed to retrieve file name/.test(m))
+    ).toBe(true)
+    warnSpy.mockRestore()
+  })
+
   test('inbox lookup failure propagates from direct-parent check and rethrow option', () => {
     const {
       resolveConfiguredInboxFolder_,

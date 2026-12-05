@@ -797,8 +797,9 @@ function processSingleDriveCandidate_(file, ctx) {
     seenFileIds[currentFileId] = true
   }
 
-  // Cache the name once; a throwing getName must not crash the catch handler.
-  var fileName = 'Unknown'
+  // Cache the name once. If it cannot be read, skip the candidate: a placeholder
+  // name would be persisted as the original filename and drop the extension.
+  var fileName
   try {
     fileName = file.getName()
   } catch (nameErr) {
@@ -806,6 +807,7 @@ function processSingleDriveCandidate_(file, ctx) {
       '[processDriveFilesWithAiIngester] Failed to retrieve file name: ' +
         nameErr.message
     )
+    return 'skipped'
   }
 
   try {
