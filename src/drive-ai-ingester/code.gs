@@ -385,9 +385,26 @@ function shouldCarryOriginalName_(file, filingResult, savedOriginalName) {
   if (currentName && currentName !== savedOriginalName) return true
   return Boolean(
     filingResult &&
-    filingResult.moved &&
+    (filingResult.moved || filingResult.renamed) &&
     filingResult.fileName !== savedOriginalName
   )
+}
+
+function executeDriveFilingOrInPlaceRename_(
+  file,
+  filingMeta,
+  config,
+  services
+) {
+  const result = autoFileInboxItem(file, filingMeta, config, services)
+  if (result && result.reason === 'not-in-inbox') {
+    return normalizeManualCanonicalFileInPlace_(file, filingMeta, services)
+  }
+  return result
+}
+
+function resolveFileLabelForLog_(file, fallbackName) {
+  return (typeof file.getName === 'function' && file.getName()) || fallbackName
 }
 
 function completeFileFilingAndTagging_(
@@ -435,7 +452,23 @@ function completeFileFilingAndTagging_(
   const filingMeta = savedOriginalName
     ? Object.assign({}, normalizedMeta, { originalName: savedOriginalName })
     : normalizedMeta
-  const filingResult = autoFileInboxItem(file, filingMeta, config, services)
+  let filingResult = null
+  try {
+    filingResult = executeDriveFilingOrInPlaceRename_(
+      file,
+      filingMeta,
+      config,
+      services
+    )
+  } catch (filingErr) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Filing lookup failed; keeping pending retry entry for: ' +
+        savedOriginalName +
+        ': ' +
+        filingErr.message
+    )
+    return false
+  }
   if (filingResult && filingResult.reason === 'collision-cap-exhausted') {
     console.warn(
       '[processDriveFilesWithAiIngester] Collision cap exhausted during filing; skipping tagging for retry: ' +
@@ -455,9 +488,7 @@ function completeFileFilingAndTagging_(
 
   const tagged = applyDualLayerTagsToDriveFile(file, metadataForTag, services)
   if (!tagged) {
-    const labelName =
-      (typeof file.getName === 'function' && file.getName()) ||
-      savedOriginalName
+    const labelName = resolveFileLabelForLog_(file, savedOriginalName)
     console.warn(
       '[processDriveFilesWithAiIngester] Tagging failed; keeping pending retry entry for: ' +
         labelName
@@ -835,26 +866,22 @@ function processSingleDriveCandidate_(file, ctx) {
       return 'skipped'
     }
 
-    // 3. Filter to eligible document & image MIME types
-    var isDocument =
-      mime === MimeType.GOOGLE_DOCS ||
-      mime === MimeType.PLAIN_TEXT ||
-      mime === 'application/pdf' ||
-      mime === 'image/jpeg' ||
-      mime === 'image/png'
-
-    if (!isDocument) {
-      return 'skipped'
-    }
-
-    // 4. Only ingest files inside 00_Inbox or the canonical household tree.
+    // 3. Handle broken shortcuts & filter to eligible document/image MIME types
     var isInboxFile = isFileDirectlyInConfiguredInbox_(
       file,
       config,
       services.DriveApp
     )
+    var isRootFile =
+      !isInboxFile &&
+      isFileDirectlyInConfiguredRoot_(file, config, services.DriveApp)
+    var directDomainParent =
+      !isInboxFile && !isRootFile
+        ? getDirectCanonicalDomainParent_(file, config, services.DriveApp)
+        : ''
     if (
       !isInboxFile &&
+      !isRootFile &&
       !isInCanonicalFolderTree_(
         file,
         config.canonicalDomains,
@@ -862,6 +889,33 @@ function processSingleDriveCandidate_(file, ctx) {
       )
     ) {
       return 'skipped'
+    }
+
+    if (mime === SHORTCUT_MIME_) {
+      return trashIfBrokenShortcut_(file, services)
+    }
+
+    if (!isEligibleDocumentMime_(mime, services.MimeType)) {
+      return 'skipped'
+    }
+
+    if (trashZeroByteCorruptBinary_(file, mime)) {
+      return 'trashed'
+    }
+
+    var needsAutoFile = isInboxFile || isRootFile || Boolean(directDomainParent)
+    if (!needsAutoFile) {
+      var immediateParent = getImmediateParentFolder_(file)
+      var immediateParentId =
+        immediateParent && typeof immediateParent.getId === 'function'
+          ? immediateParent.getId()
+          : ''
+      if (
+        immediateParentId &&
+        trashIfExactMd5DuplicateInFolder_(file, immediateParentId, services)
+      ) {
+        return 'trashed'
+      }
     }
 
     var folderPathParts = getFolderPathForFile(file)
@@ -904,27 +958,48 @@ function processSingleDriveCandidate_(file, ctx) {
     if (metadata) {
       metadata = normalizeIngestionMetadata_(metadata, file, mime, services)
       var originalNameBeforeMove = fileName
-      var allowedDomains = Array.isArray(config.canonicalDomains)
-        ? config.canonicalDomains
-        : []
-      var rawDomain = metadata.canonicalDomain || ''
-      var targetDomain =
-        allowedDomains.indexOf(rawDomain) !== -1
-          ? rawDomain
-          : allowedDomains[0] || '01_Household'
+      var targetDomain = resolveTargetDomainForFiling_(
+        metadata,
+        config,
+        directDomainParent
+      )
+      if (directDomainParent && metadata.canonicalDomain !== targetDomain) {
+        metadata = Object.assign({}, metadata, {
+          canonicalDomain: targetDomain,
+        })
+      }
 
-      var predictedSubfolder = isInboxFile
+      if (needsAutoFile) {
+        var destFolderId = findAutoFileDestinationId_(
+          metadata,
+          directDomainParent,
+          config,
+          services.DriveApp
+        )
+        if (
+          destFolderId &&
+          trashIfExactMd5DuplicateInFolder_(file, destFolderId, services)
+        ) {
+          return 'trashed'
+        }
+      }
+
+      var predictedSubfolder = needsAutoFile
         ? resolveIngesterSubfolderName(targetDomain, metadata.subLabel, config)
         : ''
-      var predictedTitle = isInboxFile
-        ? formatInboxCanonicalFilename(
-            originalNameBeforeMove,
-            mime,
-            metadata,
-            file.getLastUpdated(),
-            services
-          )
-        : metadata.title || originalNameBeforeMove
+      var willRenameInPlace =
+        !needsAutoFile &&
+        !isAlreadyCanonicalDriveFilename_(originalNameBeforeMove, mime) &&
+        typeof file.setName === 'function'
+      var predictedTitle =
+        needsAutoFile || willRenameInPlace
+          ? computeTargetDriveFilename_(
+              file,
+              originalNameBeforeMove,
+              metadata,
+              services
+            )
+          : metadata.title || originalNameBeforeMove
 
       // 5. Sync Executive Summary & Drive Link to GitHub self-private FIRST.
       // If GitHub sync fails, leave file untouched in 00_Inbox for subsequent retries.
@@ -1022,6 +1097,65 @@ function processSingleDriveCandidate_(file, ctx) {
   return 'processed'
 }
 
+function scanLooseRootAndDomainRootUploads_(
+  query,
+  config,
+  services,
+  ctx,
+  maxInspected
+) {
+  const driveApp = services && services.DriveApp
+  if (
+    !driveApp ||
+    typeof driveApp.getRootFolder !== 'function' ||
+    typeof driveApp.searchFiles !== 'function'
+  ) {
+    return 0
+  }
+  const root = resolveConfiguredRootFolder_(config, driveApp)
+  if (!root) return 0
+  const parentIds = []
+  if (typeof root.getId === 'function') {
+    const rootId = root.getId()
+    if (rootId) parentIds.push(rootId)
+  }
+  const domains = Array.isArray(config?.canonicalDomains)
+    ? config.canonicalDomains
+    : []
+  for (const d of domains) {
+    const domainDir = findChildFolder_(root, d)
+    if (domainDir && typeof domainDir.getId === 'function') {
+      const did = domainDir.getId()
+      if (did) parentIds.push(did)
+    }
+  }
+  if (parentIds.length === 0) return 0
+  const parentFilter = parentIds
+    .map((id) => "'" + id + "' in parents")
+    .join(' or ')
+  let inspected = 0
+  try {
+    const looseIter = driveApp.searchFiles(
+      query + ' and (' + parentFilter + ')'
+    )
+    while (
+      looseIter &&
+      looseIter.hasNext() &&
+      ctx.processedCount < ctx.maxFilesPerRun &&
+      inspected < maxInspected
+    ) {
+      inspected++
+      processSingleDriveCandidate_(looseIter.next(), ctx)
+    }
+  } catch (looseErr) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Could not search loose root/domain uploads: ' +
+        looseErr.message
+    )
+  }
+  return inspected
+}
+
 function processDriveFilesWithAiIngester() {
   console.log(
     '[processDriveFilesWithAiIngester] Engine Version: ' +
@@ -1084,8 +1218,7 @@ function processDriveFilesWithAiIngester() {
     console.log(
       '[processDriveFilesWithAiIngester] Searching non-trashed document files across Drive...'
     )
-    var query =
-      "trashed = false and 'me' in owners and (mimeType = 'application/vnd.google-apps.document' or mimeType = 'application/pdf' or mimeType = 'text/plain' or mimeType = 'image/jpeg' or mimeType = 'image/png')"
+    var query = buildEligibleMimeQuery_()
     var seenFileIds = {}
     var ctx = {
       config: config,
@@ -1098,10 +1231,11 @@ function processDriveFilesWithAiIngester() {
       processedCount: processedCount,
     }
     var inboxInspectedCount = 0
+    var looseInspectedCount = 0
     var treeInspectedCount = 0
 
-    // Pass 1: Priority drain of configured inbox (00_Inbox) so new uploads are
-    // never starved behind DRIVE_INGESTER_CONTINUATION_TOKEN across large drives.
+    // Pass 1: Priority drain of configured inbox (00_Inbox), Drive root, and domain roots
+    // so new manual uploads are never starved behind DRIVE_INGESTER_CONTINUATION_TOKEN.
     if (ctx.processedCount < MAX_FILES_PER_RUN) {
       var inboxFolder = resolveConfiguredInboxFolder_(config, services.DriveApp)
       if (inboxFolder && typeof inboxFolder.searchFiles === 'function') {
@@ -1122,6 +1256,15 @@ function processDriveFilesWithAiIngester() {
               inboxErr.message
           )
         }
+      }
+      if (ctx.processedCount < MAX_FILES_PER_RUN) {
+        looseInspectedCount = scanLooseRootAndDomainRootUploads_(
+          query,
+          config,
+          services,
+          ctx,
+          MAX_INSPECTED_PER_RUN
+        )
       }
     }
 
@@ -1159,7 +1302,8 @@ function processDriveFilesWithAiIngester() {
     }
 
     processedCount = ctx.processedCount
-    inspectedCount = inboxInspectedCount + treeInspectedCount
+    inspectedCount =
+      inboxInspectedCount + looseInspectedCount + treeInspectedCount
 
     if (didOpenTreeIterator) {
       if (files && files.hasNext()) {
@@ -1495,7 +1639,142 @@ const DEFAULT_EXCLUDED_FOLDERS = [
   'Hardware_Licenses',
   'Tasker',
   'Historical_Archives',
+  'Weekly_Dashboards',
+  'skill-source-md',
 ]
+
+const OOXML_DOCX_MIME_ =
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+const OOXML_XLSX_MIME_ =
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+const OOXML_PPTX_MIME_ =
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+const SHORTCUT_MIME_ = 'application/vnd.google-apps.shortcut'
+
+function isOoxmlMime_(mime) {
+  return (
+    mime === OOXML_DOCX_MIME_ ||
+    mime === OOXML_XLSX_MIME_ ||
+    mime === OOXML_PPTX_MIME_
+  )
+}
+
+function isEligibleDocumentMime_(mime, mimeTypeEnum) {
+  const m = String(mime || '')
+  const gdoc =
+    (mimeTypeEnum && mimeTypeEnum.GOOGLE_DOCS) ||
+    'application/vnd.google-apps.document'
+  const plain = (mimeTypeEnum && mimeTypeEnum.PLAIN_TEXT) || 'text/plain'
+  return (
+    m === gdoc ||
+    m === plain ||
+    m === 'text/markdown' ||
+    m === 'text/csv' ||
+    m === 'application/pdf' ||
+    m === 'image/jpeg' ||
+    m === 'image/png' ||
+    isOoxmlMime_(m)
+  )
+}
+
+function isBinaryCorruptCheckMime_(mime) {
+  const m = String(mime || '').toLowerCase()
+  return m === 'application/pdf' || m.startsWith('image/') || isOoxmlMime_(m)
+}
+
+function buildEligibleMimeQuery_() {
+  return (
+    "trashed = false and 'me' in owners and (" +
+    "mimeType = 'application/vnd.google-apps.document' or " +
+    "mimeType = 'application/pdf' or " +
+    "mimeType = 'text/plain' or " +
+    "mimeType = 'text/markdown' or " +
+    "mimeType = 'text/csv' or " +
+    "mimeType = 'image/jpeg' or " +
+    "mimeType = 'image/png' or " +
+    "mimeType = '" +
+    OOXML_DOCX_MIME_ +
+    "' or " +
+    "mimeType = '" +
+    OOXML_XLSX_MIME_ +
+    "' or " +
+    "mimeType = '" +
+    OOXML_PPTX_MIME_ +
+    "' or " +
+    "mimeType = '" +
+    SHORTCUT_MIME_ +
+    "')"
+  )
+}
+
+function stripXmlTagsLinear_(xmlText) {
+  const s = String(xmlText || '')
+  let out = ''
+  let inTag = false
+  for (let i = 0; i < s.length; i++) {
+    const ch = s.charAt(i)
+    if (ch === '<') {
+      inTag = true
+      out += ' '
+    } else if (ch === '>') {
+      inTag = false
+    } else if (!inTag) {
+      out += ch
+    }
+  }
+  return out.replace(/\s+/g, ' ').trim()
+}
+
+function isRelevantOoxmlEntry_(entryName) {
+  const lower = String(entryName || '').toLowerCase()
+  return (
+    lower === 'word/document.xml' ||
+    lower === 'xl/sharedstrings.xml' ||
+    (lower.startsWith('ppt/slides/slide') && lower.endsWith('.xml'))
+  )
+}
+
+function collectOoxmlEntryTexts_(blobs) {
+  const parts = []
+  for (const entry of blobs) {
+    const name =
+      entry && typeof entry.getName === 'function' ? entry.getName() : ''
+    if (
+      !isRelevantOoxmlEntry_(name) ||
+      typeof entry.getDataAsString !== 'function'
+    ) {
+      continue
+    }
+    const stripped = stripXmlTagsLinear_(entry.getDataAsString())
+    if (stripped) parts.push(stripped)
+  }
+  return parts.join(' ').trim()
+}
+
+function extractOoxmlText_(file, services, fallbackName) {
+  const utils = services && services.Utilities
+  if (
+    !utils ||
+    typeof utils.unzip !== 'function' ||
+    typeof file.getBlob !== 'function'
+  ) {
+    return fallbackName
+  }
+  try {
+    const blobs = utils.unzip(file.getBlob())
+    if (!Array.isArray(blobs)) return fallbackName
+    const joined = collectOoxmlEntryTexts_(blobs)
+    return joined ? joined.substring(0, 3000) : fallbackName
+  } catch (e) {
+    console.warn(
+      '[extractOoxmlText_] Could not extract OOXML text from ' +
+        fallbackName +
+        ': ' +
+        e.message
+    )
+    return fallbackName
+  }
+}
 
 function setDriveApiPropertiesSafe_(fileId, props, services) {
   return setDriveApiPropertiesSafe(fileId, props, services)
@@ -1606,13 +1885,19 @@ function extractFileContentText(file, services, options) {
   let extractionFailed = false
   try {
     const mime = file.getMimeType()
-    if (mime === MimeType.GOOGLE_DOCS) {
+    if (mime === MimeType?.GOOGLE_DOCS) {
       text = DocumentApp.openById(file.getId())
         .getBody()
         .getText()
         .substring(0, 3000)
-    } else if (mime === MimeType.PLAIN_TEXT) {
+    } else if (
+      mime === MimeType?.PLAIN_TEXT ||
+      mime === 'text/markdown' ||
+      mime === 'text/csv'
+    ) {
       text = file.getBlob().getDataAsString().substring(0, 3000)
+    } else if (isOoxmlMime_(mime)) {
+      text = extractOoxmlText_(file, services, fallbackName)
     }
   } catch (e) {
     extractionFailed = true
@@ -1624,6 +1909,143 @@ function extractFileContentText(file, services, options) {
     )
   }
   return withStatus ? { text: text, extractionFailed: extractionFailed } : text
+}
+
+function trashZeroByteCorruptBinary_(file, mime) {
+  if (!file || !isBinaryCorruptCheckMime_(mime)) return false
+  if (
+    typeof file.getSize !== 'function' ||
+    typeof file.setTrashed !== 'function'
+  ) {
+    return false
+  }
+  const rawSize = file.getSize()
+  if (rawSize === null || rawSize === undefined || rawSize === '') {
+    return false
+  }
+  if (Number(rawSize) !== 0) return false
+  file.setTrashed(true)
+  const label = typeof file.getName === 'function' ? file.getName() : ''
+  console.log(
+    '[processDriveFilesWithAiIngester] Trashed 0-byte corrupt binary upload: ' +
+      label
+  )
+  return true
+}
+
+function isShortcutTargetMissingOrTrashed_(driveFiles, targetId) {
+  try {
+    const target = driveFiles.get(targetId, {
+      fields: 'id,trashed',
+      supportsAllDrives: true,
+    })
+    return Boolean(target && target.trashed === true)
+  } catch (targetErr) {
+    const msg = String((targetErr && targetErr.message) || '').toLowerCase()
+    return msg.indexOf('404') !== -1 || msg.indexOf('not found') !== -1
+  }
+}
+
+function trashIfBrokenShortcut_(file, services) {
+  const mime =
+    file && typeof file.getMimeType === 'function' ? file.getMimeType() : ''
+  if (mime !== SHORTCUT_MIME_) return 'not-shortcut'
+  const fileId = file && typeof file.getId === 'function' ? file.getId() : ''
+  const driveFiles = services?.Drive?.Files
+  if (
+    !fileId ||
+    typeof file.setTrashed !== 'function' ||
+    typeof driveFiles?.get !== 'function'
+  ) {
+    return 'skipped'
+  }
+  try {
+    const sc = driveFiles.get(fileId, {
+      fields: 'id,shortcutDetails(targetId)',
+      supportsAllDrives: true,
+    })
+    const targetId = sc && sc.shortcutDetails && sc.shortcutDetails.targetId
+    if (!targetId || !isShortcutTargetMissingOrTrashed_(driveFiles, targetId)) {
+      return 'skipped'
+    }
+    file.setTrashed(true)
+    return 'trashed'
+  } catch (scErr) {
+    console.warn(
+      '[trashIfBrokenShortcut_] Shortcut inspection failed for ' +
+        fileId +
+        ': ' +
+        scErr.message
+    )
+    return 'skipped'
+  }
+}
+
+function hasMatchingMd5Twin_(files, fileId, md5, size) {
+  if (!Array.isArray(files)) return false
+  const expectedSize = String(size)
+  return files.some(
+    (twin) =>
+      twin &&
+      twin.id &&
+      twin.id !== fileId &&
+      twin.md5Checksum === md5 &&
+      String(twin.size) === expectedSize
+  )
+}
+
+function trashIfExactMd5DuplicateInFolder_(file, folderId, services) {
+  const fileId = file && typeof file.getId === 'function' ? file.getId() : ''
+  const driveFiles = services?.Drive?.Files
+  if (
+    !fileId ||
+    !folderId ||
+    typeof file.setTrashed !== 'function' ||
+    typeof driveFiles?.get !== 'function' ||
+    typeof driveFiles?.list !== 'function'
+  ) {
+    return false
+  }
+  try {
+    const meta = driveFiles.get(fileId, {
+      fields: 'id,md5Checksum,size',
+      supportsAllDrives: true,
+    })
+    const md5 = String((meta && meta.md5Checksum) || '')
+    if (!/^[0-9a-f]{32}$/i.test(md5) || !(Number(meta && meta.size) > 0)) {
+      return false
+    }
+    const res = driveFiles.list({
+      q:
+        "'" +
+        folderId +
+        "' in parents and trashed = false and md5Checksum = '" +
+        md5 +
+        "'",
+      fields: 'files(id,name,md5Checksum,size)',
+      pageSize: 10,
+      supportsAllDrives: true,
+      includeItemsFromAllDrives: true,
+    })
+    if (!hasMatchingMd5Twin_(res && res.files, fileId, md5, meta.size)) {
+      return false
+    }
+    file.setTrashed(true)
+    const label = typeof file.getName === 'function' ? file.getName() : fileId
+    console.log(
+      '[processDriveFilesWithAiIngester] Trashed exact MD5 duplicate upload: ' +
+        label
+    )
+    return true
+  } catch (e) {
+    console.warn(
+      '[trashIfExactMd5DuplicateInFolder_] Duplicate check failed for ' +
+        fileId +
+        ': ' +
+        e.message
+    )
+    return false
+  }
 }
 
 function isBinaryAiMime_(mimeType) {
@@ -1925,6 +2347,136 @@ function resolveIngesterSubfolderName(canonicalDomain, subLabel, config) {
  * @param {object} [services] - `{ Utilities }`
  * @returns {string} OneDrive-safe canonical filename
  */
+function stripSyncConflictSuffix_(stem) {
+  let out = String(stem || '')
+  const markers = ['(case conflict', '(conflicted copy']
+  for (const marker of markers) {
+    let lower = out.toLowerCase()
+    let idx = lower.indexOf(marker)
+    while (idx !== -1) {
+      const closeIdx = out.indexOf(')', idx)
+      if (closeIdx === -1) break
+      out = (out.slice(0, idx) + out.slice(closeIdx + 1))
+        .replace(/\s+/g, ' ')
+        .trim()
+      lower = out.toLowerCase()
+      idx = lower.indexOf(marker)
+    }
+  }
+  return out
+}
+
+function hasReservedOrConflictName_(name) {
+  const s = String(name || '')
+  if (/[/\\:*?"<>|$…]/.test(s)) return true
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i)
+    if (code < 32 || code === 127) return true
+  }
+  const lower = s.toLowerCase()
+  return (
+    lower.indexOf('(case conflict') !== -1 ||
+    lower.indexOf('(conflicted copy') !== -1
+  )
+}
+
+const OPAQUE_STEM_PREFIXES_ = [
+  'untitled',
+  'scan',
+  'scanned',
+  'img',
+  'image',
+  'doc',
+  'document',
+  'file',
+  'attachment',
+  'copy of',
+]
+const OPAQUE_PREFIX_SEPARATORS_ = new Set([' ', '_', '-'])
+const HEX_OR_NUM_CHARS_ = new Set('0123456789abcdef_- .'.split(''))
+
+function isOpaquePrefixDelimiter_(ch) {
+  return OPAQUE_PREFIX_SEPARATORS_.has(ch) || (ch >= '0' && ch <= '9')
+}
+
+function matchesOpaquePrefix_(trimmed) {
+  return OPAQUE_STEM_PREFIXES_.some(
+    (p) =>
+      trimmed === p ||
+      (trimmed.startsWith(p) &&
+        isOpaquePrefixDelimiter_(trimmed.charAt(p.length)))
+  )
+}
+
+function isHexOrNumericToken_(trimmed) {
+  for (let i = 0; i < trimmed.length; i++) {
+    if (!HEX_OR_NUM_CHARS_.has(trimmed.charAt(i))) return false
+  }
+  return true
+}
+
+function isOpaqueStem_(stem) {
+  const trimmed = String(stem || '')
+    .trim()
+    .toLowerCase()
+  if (!trimmed) return true
+  return matchesOpaquePrefix_(trimmed) || isHexOrNumericToken_(trimmed)
+}
+
+function isIsoCanonicalBinaryName_(name) {
+  const dotIdx = name.lastIndexOf('.')
+  if (dotIdx <= 0 || dotIdx === name.length - 1) return false
+  const ext = name.slice(dotIdx + 1)
+  if (!/^[a-z0-9_-]{1,10}$/i.test(ext)) return false
+  const stem = name.slice(0, dotIdx)
+  const sep1 = stem.indexOf(' - ')
+  if (sep1 !== 10 || !/^\d{4}-\d{2}-\d{2}$/.test(stem.slice(0, 10))) {
+    return false
+  }
+  const sep2 = stem.indexOf(' - ', sep1 + 3)
+  if (sep2 <= sep1 + 3) return false
+  const org = stem.slice(sep1 + 3, sep2).trim()
+  const subject = stem.slice(sep2 + 3).trim()
+  return org.length > 0 && subject.length > 0
+}
+
+function isAlreadyCanonicalDriveFilename_(fileName, mimeType) {
+  const name = String(fileName || '').trim()
+  if (!name || hasReservedOrConflictName_(name)) return false
+  if (/^Report_[A-Za-z0-9_-]{1,80}\.pdf$/.test(name)) return true
+  if (String(mimeType || '').startsWith('application/vnd.google-apps.')) {
+    return !isOpaqueStem_(name)
+  }
+  return isIsoCanonicalBinaryName_(name)
+}
+
+function splitFilenameStemAndExt_(raw, isNativeWorkspace) {
+  const dotIdx = !isNativeWorkspace ? raw.lastIndexOf('.') : -1
+  const rawStem = stripSyncConflictSuffix_(
+    dotIdx > 0 ? raw.slice(0, dotIdx) : raw
+  )
+  const cleanExt =
+    dotIdx > 0
+      ? raw
+          .slice(dotIdx)
+          .toLowerCase()
+          .replace(/[^.a-z0-9_-]/gi, '')
+      : ''
+  return { rawStem: rawStem, cleanExt: cleanExt }
+}
+
+function resolveFallbackIsoDate_(docDate, fallbackDate, services) {
+  if (docDate) return docDate
+  const dt =
+    fallbackDate instanceof Date && !Number.isNaN(fallbackDate.getTime())
+      ? fallbackDate
+      : new Date()
+  const utils = services?.Utilities
+  return utils && typeof utils.formatDate === 'function'
+    ? utils.formatDate(dt, 'America/Chicago', 'yyyy-MM-dd')
+    : dt.toISOString().slice(0, 10)
+}
+
 function formatInboxCanonicalFilename(
   originalName,
   mimeType,
@@ -1936,15 +2488,7 @@ function formatInboxCanonicalFilename(
   const isNativeWorkspace = String(mimeType || '').startsWith(
     'application/vnd.google-apps.'
   )
-  const dotIdx = !isNativeWorkspace ? raw.lastIndexOf('.') : -1
-  const rawStem = dotIdx > 0 ? raw.slice(0, dotIdx) : raw
-  const cleanExt =
-    dotIdx > 0
-      ? raw
-          .slice(dotIdx)
-          .toLowerCase()
-          .replace(/[^.a-z0-9_-]/gi, '')
-      : ''
+  const { rawStem, cleanExt } = splitFilenameStemAndExt_(raw, isNativeWorkspace)
 
   const orgRaw = Array.isArray(metadata?.organization)
     ? metadata.organization[0]
@@ -1969,19 +2513,7 @@ function formatInboxCanonicalFilename(
     return evergreen + cleanExt
   }
 
-  let finalDate = docDate
-  if (!finalDate) {
-    const dt =
-      fallbackDate instanceof Date && !Number.isNaN(fallbackDate.getTime())
-        ? fallbackDate
-        : new Date()
-    const utils = services?.Utilities
-    finalDate =
-      utils && typeof utils.formatDate === 'function'
-        ? utils.formatDate(dt, 'America/Chicago', 'yyyy-MM-dd')
-        : dt.toISOString().slice(0, 10)
-  }
-
+  const finalDate = resolveFallbackIsoDate_(docDate, fallbackDate, services)
   return finalDate + ' - ' + (org || 'Household') + ' - ' + title + cleanExt
 }
 
@@ -1994,9 +2526,16 @@ function findChildFolder_(parent, name) {
   return null
 }
 
-function resolveConfiguredInboxFolder_(config, driveApp, options) {
+function getImmediateParentFolder_(file) {
+  if (!file || typeof file.getParents !== 'function') return null
+  const parents = file.getParents()
+  return parents && typeof parents.hasNext === 'function' && parents.hasNext()
+    ? parents.next()
+    : null
+}
+
+function resolveConfiguredRootFolder_(config, driveApp, options) {
   if (!driveApp) return null
-  const inboxName = config?.inboxFolderName || '00_Inbox'
   try {
     let root = null
     if (config?.driveRootFolderId) {
@@ -2010,6 +2549,24 @@ function resolveConfiguredInboxFolder_(config, driveApp, options) {
     if (!config?.driveRootFolderId && config?.driveRootFolderName && root) {
       root = findChildFolder_(root, config.driveRootFolderName)
     }
+    return root
+  } catch (e) {
+    if (options && options.rethrow) throw e
+    console.warn(
+      '[resolveConfiguredRootFolder_] Failed resolving Drive root folder: ' +
+        e.message
+    )
+    return null
+  }
+}
+
+function resolveConfiguredInboxFolder_(config, driveApp, options) {
+  if (!driveApp) return null
+  const inboxName = config?.inboxFolderName || '00_Inbox'
+  try {
+    const root = resolveConfiguredRootFolder_(config, driveApp, {
+      rethrow: true,
+    })
     return findChildFolder_(root, inboxName)
   } catch (e) {
     if (options && options.rethrow) throw e
@@ -2023,16 +2580,53 @@ function resolveConfiguredInboxFolder_(config, driveApp, options) {
   }
 }
 
-function isFileDirectlyInConfiguredInbox_(file, config, driveApp) {
-  if (!file || typeof file.getParents !== 'function') return false
-  const inboxName = config?.inboxFolderName || '00_Inbox'
-  const parents = file.getParents()
-  const immediateParent =
-    parents && typeof parents.hasNext === 'function' && parents.hasNext()
-      ? parents.next()
-      : null
+function isFileDirectlyInConfiguredRoot_(file, config, driveApp, options) {
+  const immediateParent = getImmediateParentFolder_(file)
+  if (!immediateParent || !driveApp) return false
+  const rootFolder = resolveConfiguredRootFolder_(config, driveApp, options)
+  if (!rootFolder) return false
+  if (
+    typeof immediateParent.getId === 'function' &&
+    typeof rootFolder.getId === 'function'
+  ) {
+    return immediateParent.getId() === rootFolder.getId()
+  }
+  return immediateParent === rootFolder
+}
+
+function getDirectCanonicalDomainParent_(file, config, driveApp) {
+  const immediateParent = getImmediateParentFolder_(file)
   const parentName =
     immediateParent && typeof immediateParent.getName === 'function'
+      ? immediateParent.getName()
+      : ''
+  const allowedDomains = Array.isArray(config?.canonicalDomains)
+    ? config.canonicalDomains
+    : []
+  if (!parentName || allowedDomains.indexOf(parentName) === -1) {
+    return ''
+  }
+  const gp = getImmediateParentFolder_(immediateParent)
+  if (!gp) return parentName
+  const rootFolder = resolveConfiguredRootFolder_(config, driveApp)
+  if (
+    rootFolder &&
+    typeof gp.getId === 'function' &&
+    typeof rootFolder.getId === 'function'
+  ) {
+    return gp.getId() === rootFolder.getId() ? parentName : ''
+  }
+  const gpName = typeof gp.getName === 'function' ? gp.getName() : ''
+  const expectedRoot = config?.driveRootFolderName || 'My Drive'
+  return gpName === expectedRoot || gpName === 'My Drive' ? parentName : ''
+}
+
+function isFileDirectlyInConfiguredInbox_(file, config, driveApp) {
+  const immediateParent = getImmediateParentFolder_(file)
+  if (!immediateParent) return false
+  const inboxName = config?.inboxFolderName || '00_Inbox'
+  const parentName =
+    typeof immediateParent.getName === 'function'
       ? immediateParent.getName()
       : ''
   if (parentName !== inboxName) return false
@@ -2065,10 +2659,89 @@ function resolveCollisionName_(destFolder, desiredName) {
   return nextVersionedDriveFilename(destFolder, desiredName)
 }
 
+function resolveTargetDomainForFiling_(metadata, config, directDomainParent) {
+  const allowedDomains = Array.isArray(config?.canonicalDomains)
+    ? config.canonicalDomains
+    : []
+  if (directDomainParent && allowedDomains.indexOf(directDomainParent) !== -1) {
+    return directDomainParent
+  }
+  const rawDomain = metadata?.canonicalDomain || ''
+  return allowedDomains.indexOf(rawDomain) !== -1
+    ? rawDomain
+    : allowedDomains[0] || '01_Household'
+}
+
+function findAutoFileDestinationId_(
+  metadata,
+  directDomainParent,
+  config,
+  driveApp
+) {
+  const targetDomain = resolveTargetDomainForFiling_(
+    metadata,
+    config,
+    directDomainParent
+  )
+  const targetSubfolder = resolveIngesterSubfolderName(
+    targetDomain,
+    metadata?.subLabel || '',
+    config
+  )
+  const root = resolveConfiguredRootFolder_(config, driveApp)
+  const domainDir = findChildFolder_(root, targetDomain)
+  const destDir = findChildFolder_(domainDir, targetSubfolder)
+  return destDir && typeof destDir.getId === 'function' ? destDir.getId() : ''
+}
+
+function computeTargetDriveFilename_(file, baseInputName, metadata, services) {
+  const mime = typeof file.getMimeType === 'function' ? file.getMimeType() : ''
+  if (isAlreadyCanonicalDriveFilename_(baseInputName, mime)) {
+    return baseInputName
+  }
+  return formatInboxCanonicalFilename(
+    baseInputName,
+    mime,
+    metadata,
+    typeof file.getLastUpdated === 'function' ? file.getLastUpdated() : null,
+    services
+  )
+}
+
+function normalizeManualCanonicalFileInPlace_(file, metadata, services) {
+  if (!file || typeof file.setName !== 'function') {
+    return { moved: false, renamed: false }
+  }
+  const currentName = typeof file.getName === 'function' ? file.getName() : ''
+  const mime = typeof file.getMimeType === 'function' ? file.getMimeType() : ''
+  if (isAlreadyCanonicalDriveFilename_(currentName, mime)) {
+    return { moved: false, renamed: false }
+  }
+  const baseInputName = (metadata && metadata.originalName) || currentName
+  const desiredName = formatInboxCanonicalFilename(
+    baseInputName,
+    mime,
+    metadata,
+    typeof file.getLastUpdated === 'function' ? file.getLastUpdated() : null,
+    services
+  )
+  const immediateParent = getImmediateParentFolder_(file)
+  const finalName = resolveCollisionName_(immediateParent, desiredName)
+  if (!finalName) {
+    return { moved: false, reason: 'collision-cap-exhausted' }
+  }
+  if (finalName === currentName) {
+    return { moved: false, renamed: false }
+  }
+  file.setName(finalName)
+  return { moved: false, renamed: true, fileName: finalName }
+}
+
 /**
- * If a file sits directly inside `config.inboxFolderName` (`00_Inbox`), renames it to the
- * canonical format (with `(v2)` collision safety) and moves it to `<canonicalDomain>/<subfolder>`.
- * Files already inside `01`–`07` remain in place.
+ * If a file sits directly inside `config.inboxFolderName` (`00_Inbox`), Drive root, or a
+ * canonical domain root (`01`–`07`), renames it to the canonical format (with `(v2)`
+ * collision safety while preserving already-canonical names) and moves it to
+ * `<canonicalDomain>/<subfolder>`. Files already inside `<domain>/<subfolder>` remain in place.
  *
  * @param {object} file - Drive file object
  * @param {object} metadata - AI classification metadata
@@ -2081,18 +2754,23 @@ function autoFileInboxItem(file, metadata, config, services) {
   if (!file || !driveApp) {
     return { moved: false, reason: 'missing-drive-or-file' }
   }
-  if (!isFileDirectlyInConfiguredInbox_(file, config, driveApp)) {
+  const isInbox = isFileDirectlyInConfiguredInbox_(file, config, driveApp)
+  const isRoot =
+    !isInbox &&
+    isFileDirectlyInConfiguredRoot_(file, config, driveApp, { rethrow: true })
+  const directDomainParent =
+    !isInbox && !isRoot
+      ? getDirectCanonicalDomainParent_(file, config, driveApp)
+      : ''
+  if (!isInbox && !isRoot && !directDomainParent) {
     return { moved: false, reason: 'not-in-inbox' }
   }
 
-  const allowedDomains = Array.isArray(config?.canonicalDomains)
-    ? config.canonicalDomains
-    : []
-  const rawDomain = metadata?.canonicalDomain || ''
-  const targetDomain =
-    allowedDomains.indexOf(rawDomain) !== -1
-      ? rawDomain
-      : allowedDomains[0] || '01_Household'
+  const targetDomain = resolveTargetDomainForFiling_(
+    metadata,
+    config,
+    directDomainParent
+  )
   const targetSubfolder = resolveIngesterSubfolderName(
     targetDomain,
     metadata?.subLabel || '',
@@ -2109,11 +2787,10 @@ function autoFileInboxItem(file, metadata, config, services) {
   const destFolder = getOrCreateFolder_(domainFolder, targetSubfolder)
 
   const baseInputName = (metadata && metadata.originalName) || file.getName()
-  const desiredName = formatInboxCanonicalFilename(
+  const desiredName = computeTargetDriveFilename_(
+    file,
     baseInputName,
-    typeof file.getMimeType === 'function' ? file.getMimeType() : '',
     metadata,
-    typeof file.getLastUpdated === 'function' ? file.getLastUpdated() : null,
     services
   )
   const finalName = resolveCollisionName_(destFolder, desiredName)
@@ -2398,9 +3075,27 @@ if (typeof module !== 'undefined' && module.exports) {
     setDriveApiPropertiesSafe_: setDriveApiPropertiesSafe_,
     getFolderPathForFile: getFolderPathForFile,
     isExcludedDriveFile: isExcludedDriveFile,
+    resolveConfiguredRootFolder_: resolveConfiguredRootFolder_,
     resolveConfiguredInboxFolder_: resolveConfiguredInboxFolder_,
+    isFileDirectlyInConfiguredRoot_: isFileDirectlyInConfiguredRoot_,
     isFileDirectlyInConfiguredInbox_: isFileDirectlyInConfiguredInbox_,
+    getDirectCanonicalDomainParent_: getDirectCanonicalDomainParent_,
+    isOoxmlMime_: isOoxmlMime_,
+    isEligibleDocumentMime_: isEligibleDocumentMime_,
+    isBinaryCorruptCheckMime_: isBinaryCorruptCheckMime_,
+    buildEligibleMimeQuery_: buildEligibleMimeQuery_,
+    extractOoxmlText_: extractOoxmlText_,
     extractFileContentText: extractFileContentText,
+    trashZeroByteCorruptBinary_: trashZeroByteCorruptBinary_,
+    trashIfBrokenShortcut_: trashIfBrokenShortcut_,
+    trashIfExactMd5DuplicateInFolder_: trashIfExactMd5DuplicateInFolder_,
+    stripSyncConflictSuffix_: stripSyncConflictSuffix_,
+    hasReservedOrConflictName_: hasReservedOrConflictName_,
+    isOpaqueStem_: isOpaqueStem_,
+    isIsoCanonicalBinaryName_: isIsoCanonicalBinaryName_,
+    isAlreadyCanonicalDriveFilename_: isAlreadyCanonicalDriveFilename_,
+    findAutoFileDestinationId_: findAutoFileDestinationId_,
+    normalizeManualCanonicalFileInPlace_: normalizeManualCanonicalFileInPlace_,
     buildGeminiInlinePart_: buildGeminiInlinePart_,
     analyzeDocumentWithAi: analyzeDocumentWithAi,
     applyDualLayerTagsToDriveFile: applyDualLayerTagsToDriveFile,

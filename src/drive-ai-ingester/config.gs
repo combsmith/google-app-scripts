@@ -70,6 +70,8 @@ function getDriveIngesterConfig() {
         'Hardware_Licenses',
         'Tasker',
         'Historical_Archives',
+        'Weekly_Dashboards',
+        'skill-source-md',
       ]
 
   return {
