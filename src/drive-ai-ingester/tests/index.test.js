@@ -3775,3 +3775,3354 @@ describe('canonical scope, shards and markers', () => {
     jest.restoreAllMocks()
   })
 })
+
+describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and root/domain-root auto-filing', () => {
+  const mod = require('../src/index.js')
+  const { processDriveFilesWithAiIngester } = require('../code.gs')
+
+  const iter = (items) => {
+    let i = 0
+    return { hasNext: () => i < items.length, next: () => items[i++] }
+  }
+
+  beforeEach(() => {
+    jest.spyOn(console, 'log').mockImplementation(() => {})
+    jest.spyOn(console, 'warn').mockImplementation(() => {})
+    jest.spyOn(console, 'error').mockImplementation(() => {})
+  })
+  afterEach(() => jest.restoreAllMocks())
+
+  test('getDriveIngesterConfig parses cleanup safety guards, empty exclusions, and PROTECTED_DRIVE_FOLDERS', () => {
+    const { getDriveIngesterConfig } = require('../config.gs')
+
+    global.PropertiesService = {
+      getScriptProperties: () => ({
+        getProperty: () => null,
+      }),
+    }
+    const defaults = getDriveIngesterConfig()
+    expect(defaults.excludedFolders).toEqual([
+      'Device_Backups',
+      'Device-Backups',
+      'System_Archives',
+      'Hardware_Licenses',
+      'Historical_Archives',
+    ])
+    expect(defaults.protectedExcludedFolders).toEqual([])
+    expect(defaults.cleanupDryRun).toBe(false)
+    expect(defaults.maxCleanupTrashPerRun).toBe(10)
+    expect(defaults.cleanupMinAgeMinutes).toBe(2)
+    expect(defaults.ingestTabularContent).toBe(false)
+
+    global.PropertiesService = {
+      getScriptProperties: () => ({
+        getProperty: (k) => {
+          if (k === 'EXCLUDED_DRIVE_FOLDERS')
+            return 'Device_Backups, Custom_Dir'
+          if (k === 'PROTECTED_DRIVE_FOLDERS')
+            return 'Generated_Reports, custom_dir, Synced_Templates'
+          if (k === 'DRIVE_INGESTER_CLEANUP_DRY_RUN') return 'TRUE'
+          if (k === 'MAX_CLEANUP_TRASH_PER_RUN') return '99'
+          if (k === 'CLEANUP_MIN_AGE_MINUTES') return '0'
+          if (k === 'INGEST_TABULAR_CONTENT') return 'TRUE'
+          return null
+        },
+      }),
+    }
+    const overrides = getDriveIngesterConfig()
+    expect(overrides.excludedFolders).toEqual([
+      'Device_Backups',
+      'Custom_Dir',
+      'Generated_Reports',
+      'Synced_Templates',
+    ])
+    expect(overrides.protectedExcludedFolders).toEqual([
+      'Generated_Reports',
+      'custom_dir',
+      'Synced_Templates',
+    ])
+    expect(overrides.cleanupDryRun).toBe(true)
+    expect(overrides.maxCleanupTrashPerRun).toBe(50)
+    expect(overrides.cleanupMinAgeMinutes).toBe(0)
+    expect(overrides.ingestTabularContent).toBe(true)
+
+    global.PropertiesService = {
+      getScriptProperties: () => ({
+        getProperty: (k) => {
+          if (k === 'MAX_CLEANUP_TRASH_PER_RUN') return '0'
+          if (k === 'CLEANUP_MIN_AGE_MINUTES') return '-3'
+          if (k === 'INGEST_TABULAR_CONTENT') return 'false'
+          return null
+        },
+      }),
+    }
+    const lowClamped = getDriveIngesterConfig()
+    expect(lowClamped.maxCleanupTrashPerRun).toBe(1)
+    expect(lowClamped.cleanupMinAgeMinutes).toBe(0)
+    expect(lowClamped.ingestTabularContent).toBe(false)
+
+    global.PropertiesService = {
+      getScriptProperties: () => ({
+        getProperty: (k) => {
+          if (k === 'MAX_CLEANUP_TRASH_PER_RUN') return 'not-a-number'
+          if (k === 'CLEANUP_MIN_AGE_MINUTES') return 'nan'
+          if (k === 'EXCLUDED_DRIVE_FOLDERS') return ' , '
+          if (k === 'PROTECTED_DRIVE_FOLDERS') return ' , '
+          return null
+        },
+      }),
+    }
+    const nanDefaults = getDriveIngesterConfig()
+    expect(nanDefaults.maxCleanupTrashPerRun).toBe(10)
+    expect(nanDefaults.cleanupMinAgeMinutes).toBe(2)
+    expect(nanDefaults.excludedFolders).toContain('Device_Backups')
+    expect(nanDefaults.protectedExcludedFolders).toEqual([])
+  })
+
+  test('MIME helpers, buildEligibleMimeQuery_, and OOXML/markdown/csv extraction', () => {
+    const docx =
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    const xlsx =
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    const pptx =
+      'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+
+    expect(mod.isOoxmlMime_(docx)).toBe(true)
+    expect(mod.isOoxmlMime_(xlsx)).toBe(true)
+    expect(mod.isOoxmlMime_(pptx)).toBe(true)
+    expect(mod.isOoxmlMime_('application/pdf')).toBe(false)
+
+    expect(mod.isEligibleDocumentMime_(docx, MimeType)).toBe(true)
+    expect(mod.isEligibleDocumentMime_('text/markdown', MimeType)).toBe(true)
+    expect(mod.isEligibleDocumentMime_('text/csv', MimeType)).toBe(true)
+    expect(mod.isEligibleDocumentMime_('video/mp4', MimeType)).toBe(false)
+
+    expect(mod.isBinaryCorruptCheckMime_('application/pdf')).toBe(true)
+    expect(mod.isBinaryCorruptCheckMime_('image/jpeg')).toBe(true)
+    expect(mod.isBinaryCorruptCheckMime_(docx)).toBe(true)
+    expect(mod.isBinaryCorruptCheckMime_('text/csv')).toBe(false)
+    expect(
+      mod.isBinaryCorruptCheckMime_('application/vnd.google-apps.document')
+    ).toBe(false)
+
+    const q = mod.buildEligibleMimeQuery_()
+    expect(q).toContain(docx)
+    expect(q).toContain('application/vnd.google-apps.shortcut')
+
+    expect(
+      mod.extractFileContentText(
+        {
+          getName: () => 'notes.md',
+          getMimeType: () => 'text/markdown',
+          getBlob: () => ({ getDataAsString: () => '#Heading Body' }),
+        },
+        { MimeType }
+      )
+    ).toBe('#Heading Body')
+
+    expect(
+      mod.extractFileContentText(
+        {
+          getName: () => 'sheet.csv',
+          getMimeType: () => 'text/csv',
+          getBlob: () => ({ getDataAsString: () => 'a,b,1' }),
+        },
+        { MimeType },
+        { ingestTabularContent: true }
+      )
+    ).toBe('a,b,1')
+    expect(
+      mod.extractFileContentText(
+        {
+          getName: () => 'sheet.csv',
+          getMimeType: () => 'text/csv',
+          getBlob: () => ({ getDataAsString: () => 'a,b,1' }),
+        },
+        { MimeType }
+      )
+    ).toBe('sheet.csv')
+
+    const docxFile = {
+      getName: () => 'contract.docx',
+      getMimeType: () => docx,
+      getBlob: () => ({ bytes: [] }),
+    }
+    expect(mod.extractOoxmlText_(docxFile, {}, 'contract.docx')).toBe(
+      'contract.docx'
+    )
+    expect(
+      mod.extractFileContentText(docxFile, {
+        MimeType,
+        Utilities: {
+          unzip: () => [
+            { getName: () => '[Content_Types].xml', getDataAsString: () => '' },
+            {
+              getName: () => 'word/document.xml',
+              getDataAsString: () => '<w:p><w:t>Hello   World</w:t></w:p>',
+            },
+            {
+              getName: () => 'ppt/slides/slide1.xml',
+              getDataAsString: () => '<a:t>Slide One</a:t>',
+            },
+          ],
+        },
+      })
+    ).toBe('Hello World Slide One')
+
+    expect(
+      mod.extractOoxmlText_(
+        docxFile,
+        { Utilities: { unzip: () => null } },
+        'contract.docx'
+      )
+    ).toBe('contract.docx')
+
+    expect(
+      mod.extractOoxmlText_(
+        docxFile,
+        {
+          Utilities: {
+            unzip: () => [
+              {
+                getName: () => 'word/document.xml',
+                getDataAsString: () => '<x/>',
+              },
+            ],
+          },
+        },
+        'contract.docx'
+      )
+    ).toBe('contract.docx')
+
+    expect(() =>
+      mod.extractOoxmlText_(
+        docxFile,
+        {
+          Utilities: {
+            unzip: () => {
+              throw new Error('corrupt zip')
+            },
+          },
+        },
+        'contract.docx'
+      )
+    ).toThrow('corrupt zip')
+    expect(
+      mod.extractFileContentText(
+        docxFile,
+        {
+          MimeType,
+          Utilities: {
+            unzip: () => {
+              throw new Error('corrupt zip')
+            },
+          },
+        },
+        { withStatus: true }
+      )
+    ).toEqual({ text: 'contract.docx', extractionFailed: true })
+
+    // XLSX worksheets (shared strings + inline strings + numeric + formula stripping) and sharedStrings-only fallback
+    const xlsxFile = {
+      getName: () => 'budget.xlsx',
+      getMimeType: () =>
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      getBlob: () => ({ bytes: [] }),
+    }
+    const xlsxSharedXml =
+      '<sst><si><t>Vendor</t></si><si><t>Acme Utility</t></si></sst>'
+    const xlsxSheetXml =
+      '<worksheet><sheetData><row r="1">' +
+      '<c r="A1" t="s"><v>0</v></c>' +
+      '<c r="B1" t="s"><v>1</v></c>' +
+      '<c r="C1"/>' +
+      '<c r="D1" t="inlineStr"><is><t>March Bill</t></is></c>' +
+      '<c r="E1"><f>SUM(A1:D1)</f><v>145.67</v></c>' +
+      '</row></sheetData></worksheet>'
+    expect(
+      mod.extractFileContentText(
+        xlsxFile,
+        {
+          MimeType,
+          Utilities: {
+            unzip: () => [
+              {
+                getName: () => 'xl/sharedStrings.xml',
+                getDataAsString: () => xlsxSharedXml,
+              },
+              {
+                getName: () => 'xl/worksheets/sheet1.xml',
+                getDataAsString: () => xlsxSheetXml,
+              },
+            ],
+          },
+        },
+        { ingestTabularContent: true }
+      )
+    ).toBe('Vendor Acme Utility March Bill 145.67')
+    expect(
+      mod.extractFileContentText(
+        xlsxFile,
+        {
+          MimeType,
+          Utilities: {
+            unzip: () => [
+              {
+                getName: () => 'xl/sharedStrings.xml',
+                getDataAsString: () => xlsxSharedXml,
+              },
+            ],
+          },
+        },
+        { ingestTabularContent: true }
+      )
+    ).toBe('Vendor Acme Utility')
+    expect(
+      mod.extractFileContentText(
+        xlsxFile,
+        {
+          MimeType,
+          Utilities: {
+            unzip: () => [
+              {
+                getName: () => 'xl/worksheets/sheet1.xml',
+                getDataAsString: () =>
+                  '<worksheet><sheetData><row><c r="A1" t="s"><v>99</v></c><c r="B1" t="s"></c></row></sheetData></worksheet>',
+              },
+            ],
+          },
+        },
+        { ingestTabularContent: true }
+      )
+    ).toBe('budget.xlsx')
+    expect(mod.findXmlTagBlock_('<sheetData>', 'c', 0)).toBeNull()
+    expect(mod.findXmlTagBlock_('<cell><c r="A1">ok</c>', 'c', 0).inner).toBe(
+      'ok'
+    )
+    expect(mod.findXmlTagBlock_('<c r="A1">', 'c', 0)).toBeNull()
+    expect(mod.findXmlTagBlock_('<c r="A1" t="s"><v>0', 'v', 0)).toBeNull()
+    expect(
+      mod.findXmlTagBlock_('<x:c r="A1">val</x:col></x:c >', 'c', 0).inner
+    ).toBe('val</x:col>')
+    expect(
+      mod.extractXlsxCellValues_(
+        '<x:worksheet><x:sheetData><x:row><x:c r="A1" t="s"><x:v>0</x:v ></x:c ></x:row></x:sheetData></x:worksheet>',
+        ['SpacedTagValue']
+      )
+    ).toBe('SpacedTagValue')
+
+    // Rich-text runs across shared strings & inlineStr concatenate before redaction (ignoring <rPh>)
+    const richSharedXml =
+      '<sst>' +
+      '<si><r><t>alice</t></r><r><t>@example.org</t></r><rPh sb="0" eb="5"><t>ignored</t></rPh></si>' +
+      '<si><r><t xml:space="preserve">Hello </t></r><r><t>World</t></r></si>' +
+      '</sst>'
+    const richSheetXml =
+      '<x:worksheet><x:sheetData><x:row r="1">' +
+      '<x:c r="A1" t="s"><x:v>0</x:v ></x:c >' +
+      '<x:c r="B1" t="s"><x:v>1</x:v ></x:c >' +
+      '<x:c r="C1" t="inlineStr"><x:is><x:r><x:t>123-</x:t></x:r><x:r><x:t>45-6789</x:t></x:r></x:is></x:c >' +
+      '</x:row></x:sheetData></x:worksheet>'
+    expect(
+      mod.extractFileContentText(
+        xlsxFile,
+        {
+          MimeType,
+          Utilities: {
+            unzip: () => [
+              {
+                getName: () => 'xl/sharedStrings.xml',
+                getDataAsString: () => richSharedXml,
+              },
+              {
+                getName: () => 'xl/worksheets/sheet1.xml',
+                getDataAsString: () => richSheetXml,
+              },
+            ],
+          },
+        },
+        { ingestTabularContent: true }
+      )
+    ).toBe('[REDACTED_EMAIL] Hello World [REDACTED_SSN]')
+  })
+
+  test('trashZeroByteCorruptBinary_, trashIfBrokenShortcut_, and trashIfExactMd5DuplicateInFolder_', () => {
+    const zeroPdf = {
+      getName: () => 'empty.pdf',
+      getSize: () => 0,
+      setTrashed: jest.fn(),
+    }
+    expect(mod.trashZeroByteCorruptBinary_(zeroPdf, 'application/pdf')).toBe(
+      true
+    )
+    expect(zeroPdf.setTrashed).toHaveBeenCalledWith(true)
+
+    expect(mod.trashZeroByteCorruptBinary_(null, 'application/pdf')).toBe(false)
+    expect(
+      mod.trashZeroByteCorruptBinary_(
+        { getSize: () => 0, setTrashed: jest.fn() },
+        'text/plain'
+      )
+    ).toBe(false)
+    expect(
+      mod.trashZeroByteCorruptBinary_({ getSize: () => 0 }, 'application/pdf')
+    ).toBe(false)
+    expect(
+      mod.trashZeroByteCorruptBinary_(
+        { getSize: () => '', setTrashed: jest.fn() },
+        'application/pdf'
+      )
+    ).toBe(false)
+    expect(
+      mod.trashZeroByteCorruptBinary_(
+        { getSize: () => 128, setTrashed: jest.fn() },
+        'application/pdf'
+      )
+    ).toBe(false)
+    expect(
+      mod.trashZeroByteCorruptBinary_(
+        { getSize: () => 0, setTrashed: jest.fn() },
+        'application/pdf'
+      )
+    ).toBe(true)
+
+    const zeroGdoc = {
+      getName: () => 'Living Notes',
+      getSize: () => 0,
+      setTrashed: jest.fn(),
+    }
+    expect(
+      mod.trashZeroByteCorruptBinary_(
+        zeroGdoc,
+        'application/vnd.google-apps.document'
+      )
+    ).toBe(false)
+    expect(zeroGdoc.setTrashed).not.toHaveBeenCalled()
+
+    const scMime = 'application/vnd.google-apps.shortcut'
+    expect(
+      mod.trashIfBrokenShortcut_({ getMimeType: () => 'application/pdf' }, {})
+    ).toBe('not-shortcut')
+    expect(mod.trashIfBrokenShortcut_({ getMimeType: () => scMime }, {})).toBe(
+      'skipped'
+    )
+
+    const broken404 = {
+      getId: () => 'sc-404',
+      getMimeType: () => scMime,
+      setTrashed: jest.fn(),
+    }
+    expect(
+      mod.trashIfBrokenShortcut_(broken404, {
+        Drive: {
+          Files: {
+            get: (id) => {
+              if (id === 'sc-404')
+                return { shortcutDetails: { targetId: 't1' } }
+              throw new Error('404 File not found')
+            },
+          },
+        },
+      })
+    ).toBe('skipped')
+    expect(broken404.setTrashed).not.toHaveBeenCalled()
+
+    // Resource-keyed shortcut: trashed=true target gets trashed; non-trashed/error skipped
+    const rkTrashedSc = {
+      getId: () => 'sc-rk',
+      getMimeType: () => scMime,
+      setTrashed: jest.fn(),
+    }
+    const rkFetch = jest.fn(() =>
+      makeResponse(200, JSON.stringify({ id: 't-rk', trashed: true }))
+    )
+    expect(
+      mod.trashIfBrokenShortcut_(rkTrashedSc, {
+        Drive: {
+          Files: {
+            get: (id) => {
+              if (id === 'sc-rk') {
+                return {
+                  shortcutDetails: {
+                    targetId: 't-rk',
+                    targetResourceKey: 'rk-1',
+                  },
+                }
+              }
+              throw new Error('404 Not found without resource key')
+            },
+          },
+        },
+        UrlFetchApp: { fetch: rkFetch },
+        ScriptApp: { getOAuthToken: () => 'tok-123' },
+      })
+    ).toBe('trashed')
+    expect(rkFetch).toHaveBeenCalledWith(
+      expect.stringContaining('t-rk'),
+      expect.objectContaining({
+        headers: expect.objectContaining({
+          'X-Goog-Drive-Resource-Keys': 't-rk/rk-1',
+        }),
+      })
+    )
+    expect(rkTrashedSc.setTrashed).toHaveBeenCalledWith(true)
+
+    const rkFetchErr = {
+      getId: () => 'sc-rk2',
+      getMimeType: () => scMime,
+      setTrashed: jest.fn(),
+    }
+    expect(
+      mod.trashIfBrokenShortcut_(rkFetchErr, {
+        Drive: {
+          Files: {
+            get: (id) => {
+              if (id === 'sc-rk2') {
+                return {
+                  shortcutDetails: {
+                    targetId: 't-rk2',
+                    targetResourceKey: 'rk-2',
+                  },
+                }
+              }
+              throw new Error('404')
+            },
+          },
+        },
+        UrlFetchApp: {
+          fetch: () => {
+            throw new Error('network error')
+          },
+        },
+        ScriptApp: { getOAuthToken: () => 'tok-123' },
+      })
+    ).toBe('skipped')
+    expect(
+      mod.trashIfBrokenShortcut_(rkFetchErr, {
+        Drive: {
+          Files: {
+            get: (id) => {
+              if (id === 'sc-rk2') {
+                return {
+                  shortcutDetails: {
+                    targetId: 't-rk2',
+                    targetResourceKey: 'rk-2',
+                  },
+                }
+              }
+              throw new Error('404')
+            },
+          },
+        },
+      })
+    ).toBe('skipped')
+
+    const trashedTargetSc = {
+      getId: () => 'sc-tr',
+      getMimeType: () => scMime,
+      setTrashed: jest.fn(),
+    }
+    expect(
+      mod.trashIfBrokenShortcut_(trashedTargetSc, {
+        Drive: {
+          Files: {
+            get: (id) =>
+              id === 'sc-tr'
+                ? { shortcutDetails: { targetId: 't-tr' } }
+                : { id: 't-tr', trashed: true },
+          },
+        },
+      })
+    ).toBe('trashed')
+
+    const healthySc = {
+      getId: () => 'sc-ok',
+      getMimeType: () => scMime,
+      setTrashed: jest.fn(),
+    }
+    expect(
+      mod.trashIfBrokenShortcut_(healthySc, {
+        Drive: {
+          Files: {
+            get: (id) =>
+              id === 'sc-ok'
+                ? { shortcutDetails: { targetId: 't-ok' } }
+                : { id: 't-ok', trashed: false },
+          },
+        },
+      })
+    ).toBe('skipped')
+    expect(healthySc.setTrashed).not.toHaveBeenCalled()
+
+    expect(
+      mod.trashIfBrokenShortcut_(healthySc, {
+        Drive: {
+          Files: {
+            get: () => ({ shortcutDetails: {} }),
+          },
+        },
+      })
+    ).toBe('skipped')
+    expect(
+      mod.trashIfBrokenShortcut_(healthySc, {
+        Drive: {
+          Files: {
+            get: (id) => {
+              if (id === 'sc-ok') return { shortcutDetails: { targetId: 't5' } }
+              throw new Error('500 Backend Error')
+            },
+          },
+        },
+      })
+    ).toBe('skipped')
+    expect(
+      mod.trashIfBrokenShortcut_(healthySc, {
+        Drive: {
+          Files: {
+            get: () => {
+              throw new Error('permission err')
+            },
+          },
+        },
+      })
+    ).toBe('skipped')
+
+    // MD5 deduplication
+    expect(mod.trashIfExactMd5DuplicateInFolder_(null, 'dir-1', {})).toBe(false)
+    const md5 = 'a'.repeat(32)
+    const dupFile = {
+      getId: () => 'f-dup',
+      getName: () => 'dup.pdf',
+      setTrashed: jest.fn(),
+    }
+    const dupListMock = jest.fn(() => ({
+      files: [
+        { id: 'f-dup', md5Checksum: md5, size: '512' },
+        { id: 'f-keep', md5Checksum: md5, size: '512' },
+      ],
+    }))
+    expect(
+      mod.trashIfExactMd5DuplicateInFolder_(dupFile, 'dir-1', {
+        Drive: {
+          Files: {
+            get: () => ({ id: 'f-dup', md5Checksum: md5, size: '512' }),
+            list: dupListMock,
+          },
+        },
+      })
+    ).toBe(true)
+    expect(dupFile.setTrashed).toHaveBeenCalledWith(true)
+    expect(dupListMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        q: "'dir-1' in parents and trashed = false",
+        fields: 'nextPageToken,files(id,name,md5Checksum,size)',
+        pageSize: 100,
+      })
+    )
+    expect(dupListMock.mock.calls[0][0].q).not.toContain('md5Checksum')
+
+    // Pagination across nextPageToken
+    const pagedDupFile = {
+      getId: () => 'f-paged-dup',
+      getName: () => 'paged_dup.pdf',
+      setTrashed: jest.fn(),
+    }
+    const pagedListMock = jest.fn((req) => {
+      if (!req.pageToken) {
+        return {
+          files: [{ id: 'f-other', md5Checksum: 'b'.repeat(32), size: '512' }],
+          nextPageToken: 'tok-2',
+        }
+      }
+      expect(req.pageToken).toBe('tok-2')
+      return {
+        files: [{ id: 'f-keep-p2', md5Checksum: md5, size: '512' }],
+      }
+    })
+    expect(
+      mod.trashIfExactMd5DuplicateInFolder_(pagedDupFile, 'dir-p', {
+        Drive: {
+          Files: {
+            get: () => ({ id: 'f-paged-dup', md5Checksum: md5, size: '512' }),
+            list: pagedListMock,
+          },
+        },
+      })
+    ).toBe(true)
+    expect(pagedListMock).toHaveBeenCalledTimes(4)
+    expect(pagedDupFile.setTrashed).toHaveBeenCalledWith(true)
+
+    // Re-read race check: skips trash if file checksum changes between match and trash
+    let raceGetCalls = 0
+    const racedDupFile = {
+      getId: () => 'f-race',
+      getName: () => 'edited_mid_sweep.pdf',
+      setTrashed: jest.fn(),
+    }
+    expect(
+      mod.trashIfExactMd5DuplicateInFolder_(racedDupFile, 'dir-r', {
+        Drive: {
+          Files: {
+            get: () => {
+              raceGetCalls++
+              return {
+                id: 'f-race',
+                md5Checksum: raceGetCalls === 1 ? md5 : 'c'.repeat(32),
+                size: '512',
+              }
+            },
+            list: () => ({
+              files: [{ id: 'f-twin', md5Checksum: md5, size: '512' }],
+            }),
+          },
+        },
+      })
+    ).toBe(false)
+    expect(racedDupFile.setTrashed).not.toHaveBeenCalled()
+
+    const uniqueFile = {
+      getId: () => 'f-uniq',
+      setTrashed: jest.fn(),
+    }
+    expect(
+      mod.trashIfExactMd5DuplicateInFolder_(uniqueFile, 'dir-1', {
+        Drive: {
+          Files: {
+            get: () => ({ id: 'f-uniq', md5Checksum: 'bad', size: '512' }),
+            list: jest.fn(),
+          },
+        },
+      })
+    ).toBe(false)
+    expect(
+      mod.trashIfExactMd5DuplicateInFolder_(uniqueFile, 'dir-1', {
+        Drive: {
+          Files: {
+            get: () => ({ id: 'f-uniq', md5Checksum: md5, size: '512' }),
+            list: () => ({ files: null }),
+          },
+        },
+      })
+    ).toBe(false)
+    expect(
+      mod.trashIfExactMd5DuplicateInFolder_(uniqueFile, 'dir-1', {
+        Drive: {
+          Files: {
+            get: () => {
+              throw new Error('api err')
+            },
+            list: jest.fn(),
+          },
+        },
+      })
+    ).toBe(false)
+  })
+
+  test('canonical filename guards, conflict stripping, and root/domain-root/in-place cleanup', () => {
+    expect(mod.stripSyncConflictSuffix_('scan0001 (case conflict) (1)')).toBe(
+      'scan0001 (1)'
+    )
+    expect(
+      mod.stripSyncConflictSuffix_('tax (Conflicted Copy 2026-12-06)')
+    ).toBe('tax')
+    expect(mod.stripSyncConflictSuffix_('unclosed (case conflict')).toBe(
+      'unclosed (case conflict'
+    )
+
+    expect(mod.hasReservedOrConflictName_('ok.pdf')).toBe(false)
+    expect(mod.hasReservedOrConflictName_('bad\x01name.pdf')).toBe(true)
+    expect(mod.hasReservedOrConflictName_('scan (Case Conflict).pdf')).toBe(
+      true
+    )
+
+    expect(mod.isOpaqueStem_('')).toBe(true)
+    expect(mod.isOpaqueStem_('scan')).toBe(true)
+    expect(mod.isOpaqueStem_('scan_001')).toBe(true)
+    expect(mod.isOpaqueStem_('Document_001')).toBe(true)
+    expect(mod.isOpaqueStem_('Scan 123')).toBe(true)
+    expect(mod.isOpaqueStem_('1234-abcd')).toBe(true)
+    expect(mod.isOpaqueStem_('Document Retention Policy')).toBe(false)
+    expect(mod.isOpaqueStem_('My Test Doc')).toBe(false)
+
+    // Conflict marker placed after extension retains clean .pdf extension
+    expect(
+      mod.formatInboxCanonicalFilename(
+        'Receipt.pdf (Case Conflict)',
+        'application/pdf',
+        { docDate: '2026-12-06', organization: ['Acme'], title: 'Receipt' },
+        null,
+        {}
+      )
+    ).toBe('2026-12-06 - Acme - Receipt.pdf')
+
+    // Lossless sharded ai_orig_name for long filenames & oversized cap guard
+    const longOrig = 'Very_Long_Original_Upload_Name_'.repeat(5) + '.pdf'
+    const shardedProps = {}
+    expect(mod.assignOriginalNameProperties_(shardedProps, longOrig)).toBe(true)
+    expect(
+      shardedProps.ai_orig_name +
+        (shardedProps.ai_orig_name_1 || '') +
+        (shardedProps.ai_orig_name_2 || '')
+    ).toBe(longOrig)
+    const absurdOrig = 'x'.repeat(2200) + '.pdf'
+    expect(mod.canStoreFullOriginalName_(absurdOrig)).toBe(false)
+    expect(mod.assignOriginalNameProperties_({}, absurdOrig)).toBe(false)
+    expect(
+      mod.normalizeManualCanonicalFileInPlace_(
+        {
+          getName: () => absurdOrig,
+          getMimeType: () => 'application/pdf',
+          setName: jest.fn(),
+        },
+        { docDate: '2026-12-06', organization: ['IRS'], title: 'Short' },
+        {}
+      )
+    ).toEqual({ moved: false, renamed: false })
+    expect(
+      mod.applyDualLayerTagsToDriveFile(
+        {
+          getId: () => 'over-1',
+          getName: () => 'short.pdf',
+          getDescription: () => '[AI_INDEXED]',
+          setDescription: jest.fn(),
+        },
+        { canonicalDomain: '01_Household', originalName: absurdOrig },
+        { Drive: { Files: { update: jest.fn() } } }
+      )
+    ).toBe(false)
+
+    expect(mod.isIsoCanonicalBinaryName_('noext')).toBe(false)
+    expect(mod.isIsoCanonicalBinaryName_('file.weird_ext_toolong!')).toBe(false)
+    expect(mod.isIsoCanonicalBinaryName_('not-a-date - Org - Sub.pdf')).toBe(
+      false
+    )
+    expect(mod.isIsoCanonicalBinaryName_('2026-12-02 - Org.pdf')).toBe(false)
+    expect(
+      mod.isIsoCanonicalBinaryName_('2026-12-02 - KPMG - Offer Letter.pdf')
+    ).toBe(true)
+    expect(
+      mod.isIsoCanonicalBinaryName_('2026-12-02 - T-Mobile - Bill.pdf')
+    ).toBe(true)
+
+    expect(mod.isAlreadyCanonicalDriveFilename_('', 'application/pdf')).toBe(
+      false
+    )
+    expect(
+      mod.isAlreadyCanonicalDriveFilename_(
+        'Report_12345.pdf',
+        'application/pdf'
+      )
+    ).toBe(true)
+    expect(
+      mod.isAlreadyCanonicalDriveFilename_(
+        'Report_12345 (v2).pdf',
+        'application/pdf'
+      )
+    ).toBe(true)
+    expect(
+      mod.isAlreadyCanonicalDriveFilename_(
+        'House Handbook',
+        'application/vnd.google-apps.document'
+      )
+    ).toBe(true)
+    expect(
+      mod.isAlreadyCanonicalDriveFilename_(
+        'Untitled',
+        'application/vnd.google-apps.document'
+      )
+    ).toBe(false)
+
+    // Root and canonical domain root resolution
+    const rootFolder = {
+      getId: () => 'my-root',
+      getName: () => 'My Drive',
+      getFoldersByName: () => iter([]),
+    }
+    expect(mod.resolveConfiguredRootFolder_(null, null)).toBeNull()
+    expect(
+      mod.resolveConfiguredRootFolder_(
+        { driveRootFolderName: 'Sub' },
+        { getRootFolder: () => rootFolder },
+        { rethrow: false }
+      )
+    ).toBeNull()
+    expect(
+      mod.resolveConfiguredRootFolder_(
+        {},
+        {
+          getRootFolder: () => {
+            throw new Error('root fail')
+          },
+        }
+      )
+    ).toBeNull()
+    expect(() =>
+      mod.resolveConfiguredRootFolder_(
+        {},
+        {
+          getRootFolder: () => {
+            throw new Error('root fail')
+          },
+        },
+        { rethrow: true }
+      )
+    ).toThrow('root fail')
+
+    const looseRootFile = { getParents: () => iter([rootFolder]) }
+    expect(
+      mod.isFileDirectlyInConfiguredRoot_(
+        looseRootFile,
+        {},
+        { getRootFolder: () => rootFolder }
+      )
+    ).toBe(true)
+    expect(
+      mod.isFileDirectlyInConfiguredRoot_(
+        looseRootFile,
+        {},
+        { getRootFolder: () => null }
+      )
+    ).toBe(false)
+    expect(
+      mod.isFileDirectlyInConfiguredRoot_(
+        looseRootFile,
+        {},
+        { getRootFolder: () => ({}) }
+      )
+    ).toBe(false)
+    expect(
+      mod.isFileDirectlyInConfiguredRoot_(
+        { getParents: () => iter([{ getName: () => 'X' }]) },
+        {},
+        { getRootFolder: () => rootFolder }
+      )
+    ).toBe(false)
+
+    const workDirNoId = {
+      getName: () => '06_Work_Career',
+      getParents: () => iter([{ getName: () => 'My Drive' }]),
+    }
+    const workDirWithId = {
+      getId: () => 'work-dir',
+      getName: () => '06_Work_Career',
+      getParents: () => iter([rootFolder]),
+    }
+    const nestedFakeDomain = {
+      getId: () => 'fake-work',
+      getName: () => '06_Work_Career',
+      getParents: () =>
+        iter([{ getId: () => 'other-parent', getName: () => 'Archive' }]),
+    }
+    expect(
+      mod.getDirectCanonicalDomainParent_(
+        { getParents: () => iter([workDirNoId]) },
+        { canonicalDomains: ['06_Work_Career'] },
+        { getRootFolder: () => ({ getName: () => 'My Drive' }) }
+      )
+    ).toBe('06_Work_Career')
+    expect(
+      mod.getDirectCanonicalDomainParent_(
+        { getParents: () => iter([workDirWithId]) },
+        { canonicalDomains: ['06_Work_Career'] },
+        { getRootFolder: () => rootFolder }
+      )
+    ).toBe('06_Work_Career')
+    expect(
+      mod.getDirectCanonicalDomainParent_(
+        { getParents: () => iter([nestedFakeDomain]) },
+        { canonicalDomains: ['06_Work_Career'] },
+        { getRootFolder: () => rootFolder }
+      )
+    ).toBe('')
+
+    // autoFileInboxItem moves canonical filename from 06_Work_Career root preserving name, and finds destination ID
+    const careerSearchDir = {
+      getId: () => 'cs-dir',
+      getName: () => 'Career_Search',
+      getFilesByName: () => iter([]),
+    }
+    workDirWithId.getFoldersByName = (n) =>
+      iter(n === 'Career_Search' ? [careerSearchDir] : [])
+    workDirWithId.createFolder = () => careerSearchDir
+    rootFolder.getFoldersByName = (n) =>
+      iter(n === '06_Work_Career' ? [workDirWithId] : [])
+    rootFolder.createFolder = () => workDirWithId
+
+    expect(
+      mod.findAutoFileDestinationId_(
+        { canonicalDomain: '01_Household', subLabel: 'Work/Career' },
+        '06_Work_Career',
+        { canonicalDomains: ['01_Household', '06_Work_Career'] },
+        { getRootFolder: () => rootFolder }
+      )
+    ).toBe('cs-dir')
+
+    let offerParent = workDirWithId
+    const offerName = '2026-12-02 - KPMG - Offer Letter.pdf'
+    const offerFile = {
+      getName: () => offerName,
+      getMimeType: () => 'application/pdf',
+      getParents: () => iter([offerParent]),
+      setName: jest.fn(),
+      moveTo: jest.fn((d) => {
+        offerParent = d
+      }),
+    }
+    const moveRes = mod.autoFileInboxItem(
+      offerFile,
+      {
+        canonicalDomain: '01_Household',
+        subLabel: 'Work/Career',
+        organization: ['KPMG'],
+        title: 'Different',
+      },
+      { canonicalDomains: ['01_Household', '06_Work_Career'] },
+      { DriveApp: { getRootFolder: () => rootFolder } }
+    )
+    expect(moveRes).toEqual({
+      moved: true,
+      domain: '06_Work_Career',
+      subfolder: 'Career_Search',
+      fileName: offerName,
+    })
+    expect(offerFile.setName).not.toHaveBeenCalled()
+    expect(offerParent).toBe(careerSearchDir)
+
+    // normalizeManualCanonicalFileInPlace_ branches
+    expect(mod.normalizeManualCanonicalFileInPlace_(null, {}, {})).toEqual({
+      moved: false,
+      renamed: false,
+    })
+    expect(
+      mod.normalizeManualCanonicalFileInPlace_(
+        {
+          getName: () => offerName,
+          getMimeType: () => 'application/pdf',
+          setName: jest.fn(),
+        },
+        {},
+        {}
+      )
+    ).toEqual({ moved: false, renamed: false })
+    const alreadyMatchesDest = {
+      getName: () => '2026-12-06 - Acme - Bill.pdf',
+      getMimeType: () => 'application/pdf',
+      getLastUpdated: () => new Date('2026-12-06T12:00:00Z'),
+      getParents: () => iter([]),
+      setName: jest.fn(),
+    }
+    expect(
+      mod.normalizeManualCanonicalFileInPlace_(
+        alreadyMatchesDest,
+        { docDate: '2026-12-06', organization: ['Acme'], title: 'Bill' },
+        {}
+      )
+    ).toEqual({ moved: false, renamed: false })
+    const busySub = {
+      getName: () => 'Taxes',
+      getParents: () => iter([canonDomForSub]),
+      getFilesByName: () => ({ hasNext: () => true }),
+    }
+    const cappedManual = {
+      getName: () => 'scan (case conflict).pdf',
+      getMimeType: () => 'application/pdf',
+      getLastUpdated: () => new Date('2026-12-06T12:00:00Z'),
+      getParents: () => iter([busySub]),
+      setName: jest.fn(),
+    }
+    expect(
+      mod.normalizeManualCanonicalFileInPlace_(
+        cappedManual,
+        { docDate: '2026-12-06', organization: ['IRS'], title: 'Notice' },
+        {}
+      )
+    ).toEqual({ moved: false, reason: 'collision-cap-exhausted' })
+    expect(
+      mod.normalizeManualCanonicalFileInPlace_(
+        {
+          getName: () => 'Document',
+          getMimeType: () => 'application/vnd.google-apps.document',
+          getLastUpdated: () => new Date('2026-12-06T12:00:00Z'),
+          getParents: () => iter([]),
+          setName: jest.fn(),
+        },
+        { docKind: 'evergreen', originalName: 'Document' },
+        {}
+      )
+    ).toEqual({ moved: false, renamed: false })
+    const evergreenPdf = {
+      getName: () => 'scan01.pdf',
+      getMimeType: () => 'application/pdf',
+      getLastUpdated: () => new Date('2026-12-06T12:00:00Z'),
+      getParents: () => iter([]),
+      setName: jest.fn(),
+    }
+    expect(
+      mod.normalizeManualCanonicalFileInPlace_(
+        evergreenPdf,
+        { docKind: 'evergreen', organization: ['Acme'], title: 'Guide' },
+        {}
+      )
+    ).toEqual({
+      moved: false,
+      renamed: true,
+      fileName: '2026-12-06 - Acme - Guide.pdf',
+    })
+
+    const errFilingFile = {
+      getId: () => 'err-filing-1',
+      getName: () => 'scan_err.pdf',
+      getMimeType: () => 'application/pdf',
+      getLastUpdated: () => new Date('2026-12-06T12:00:00Z'),
+      getParents: () =>
+        iter([{ getId: () => 'nested-inb', getName: () => '00_Inbox' }]),
+      setDescription: jest.fn(),
+    }
+    const errFilingProps = {
+      getProperty: () => null,
+      setProperty: jest.fn(),
+      deleteProperty: jest.fn(),
+    }
+    expect(
+      mod.completeFileFilingAndTagging_(
+        errFilingFile,
+        { canonicalDomain: '01_Household', title: 'Err' },
+        'scan_err.pdf',
+        { canonicalDomains: ['01_Household'], inboxFolderName: '00_Inbox' },
+        {
+          DriveApp: {
+            getRootFolder: () => {
+              throw new Error('transient inbox lookup failure')
+            },
+          },
+        },
+        errFilingProps
+      )
+    ).toBe(false)
+
+    // In-place rename of manual upload inside canonical subfolder + same-name edge check
+    const propsMap = {}
+    const props = {
+      getProperty: (k) => propsMap[k] || null,
+      setProperty: (k, v) => {
+        propsMap[k] = String(v)
+      },
+      deleteProperty: (k) => {
+        delete propsMap[k]
+      },
+    }
+    // Direct domain parent reconciles incompatible subLabel while preserving compatible ones
+    expect(
+      mod.reconcileMetadataWithDirectDomain_(
+        { canonicalDomain: '02_Finance_Legal', subLabel: 'Finance/Taxes' },
+        '06_Work_Career',
+        { canonicalDomains: ['02_Finance_Legal', '06_Work_Career'] }
+      )
+    ).toEqual({
+      canonicalDomain: '06_Work_Career',
+      subLabel: 'Work/Career',
+    })
+    expect(
+      mod.reconcileMetadataWithDirectDomain_(
+        { canonicalDomain: '06_Work_Career', subLabel: 'Work/Career' },
+        '06_Work_Career',
+        { canonicalDomains: ['06_Work_Career'] }
+      )
+    ).toEqual({
+      canonicalDomain: '06_Work_Career',
+      subLabel: 'Work/Career',
+    })
+    expect(
+      mod.reconcileMetadataWithDirectDomain_(
+        { canonicalDomain: '06_Work_Career', subLabel: 'custom/match' },
+        '06_Work_Career',
+        {
+          canonicalDomains: ['06_Work_Career'],
+          customSublabelFolderMap: { 'custom/match': 'Career_Search' },
+        }
+      ).subLabel
+    ).toBe('custom/match')
+
+    const canonDomForSub = {
+      getId: () => 'fin-dom-1',
+      getName: () => '02_Finance_Legal',
+      getParents: () => iter([]),
+    }
+    const taxesSub = {
+      getId: () => 'taxes-sub',
+      getName: () => 'Taxes',
+      getFilesByName: () => iter([]),
+      getParents: () => iter([canonDomForSub]),
+    }
+    let manualName = 'scan0001 (case conflict).pdf'
+    let manualDesc = ''
+    const driveUpdates = []
+    const manualSubFile = {
+      getId: () => 'manual-sub-1',
+      getName: () => manualName,
+      setName: jest.fn((n) => {
+        manualName = n
+      }),
+      getMimeType: () => 'application/pdf',
+      getLastUpdated: () => new Date('2026-12-06T12:00:00Z'),
+      getParents: () => iter([taxesSub]),
+      getDescription: () => manualDesc,
+      setDescription: jest.fn((d) => {
+        manualDesc = d
+      }),
+    }
+    expect(
+      mod.completeFileFilingAndTagging_(
+        manualSubFile,
+        {
+          canonicalDomain: '02_Finance_Legal',
+          subLabel: 'Finance/Taxes',
+          docDate: '2026-12-06',
+          organization: ['IRS'],
+          title: 'Notice',
+        },
+        'scan0001 (case conflict).pdf',
+        { canonicalDomains: ['02_Finance_Legal'], inboxFolderName: '00_Inbox' },
+        {
+          DriveApp: { getRootFolder: () => rootFolder },
+          Drive: {
+            Files: {
+              update: (body, id) => driveUpdates.push({ body, id }),
+            },
+          },
+          Utilities: { formatDate: () => '2026-12-06' },
+        },
+        props
+      )
+    ).toBe(true)
+    expect(manualName).toBe('2026-12-06 - IRS - Notice.pdf')
+    expect(driveUpdates[0].body.properties.ai_orig_name).toBe(
+      'scan0001 (case conflict).pdf'
+    )
+
+    // completeFileFilingAndTagging_ covers collision-cap-exhausted from normalizeManualCanonicalFileInPlace_
+    const cappedManualWithId = Object.assign({}, cappedManual, {
+      getId: () => 'capped-manual-1',
+      getDescription: () => '',
+      setDescription: jest.fn(),
+    })
+    expect(
+      mod.completeFileFilingAndTagging_(
+        cappedManualWithId,
+        { docDate: '2026-12-06', organization: ['IRS'], title: 'Notice' },
+        'scan (case conflict).pdf',
+        { canonicalDomains: ['02_Finance_Legal'], inboxFolderName: '00_Inbox' },
+        { DriveApp: { getRootFolder: () => rootFolder } },
+        props
+      )
+    ).toBe(false)
+
+    // Retry guard: if pending file was moved into a protected excluded folder, skip in-place rename
+    const templateDir = {
+      getId: () => 'template-dir',
+      getName: () => 'Synced_Templates',
+      getParents: () => iter([canonDomForSub]),
+    }
+    const movedToTemplateFile = {
+      getId: () => 'moved-template-1',
+      getName: () => 'raw_template_notes.md',
+      setName: jest.fn(),
+      getMimeType: () => 'text/markdown',
+      getLastUpdated: () => new Date('2026-12-06T12:00:00Z'),
+      getParents: () => iter([templateDir]),
+      getDescription: () => '',
+      setDescription: jest.fn(),
+    }
+    expect(
+      mod.completeFileFilingAndTagging_(
+        movedToTemplateFile,
+        { canonicalDomain: '02_Finance_Legal', title: 'Moved' },
+        'raw_template_notes.md',
+        {
+          canonicalDomains: ['02_Finance_Legal'],
+          inboxFolderName: '00_Inbox',
+          protectedExcludedFolders: ['Synced_Templates'],
+        },
+        {
+          DriveApp: { getRootFolder: () => rootFolder },
+          Drive: { Files: { update: jest.fn() } },
+        },
+        props
+      )
+    ).toBe(true)
+    expect(movedToTemplateFile.setName).not.toHaveBeenCalled()
+  })
+
+  test('processDriveFilesWithAiIngester runner cleans shortcuts/0-byte/MD5-dups and auto-files loose domain-root + manual subfolder uploads', () => {
+    const { appendMarkdownEntryToGitHubRepo } = require('../gitHubSync.gs')
+    global.appendMarkdownEntryToGitHubRepo = appendMarkdownEntryToGitHubRepo
+    const propStore = {}
+    global.PropertiesService = {
+      getScriptProperties: () => ({
+        getProperty: (k) => propStore[k] || null,
+        setProperty: (k, v) => {
+          propStore[k] = String(v)
+        },
+        deleteProperty: (k) => {
+          delete propStore[k]
+        },
+      }),
+    }
+    global.LockService = {
+      getScriptLock: () => ({ tryLock: () => true, releaseLock: jest.fn() }),
+    }
+    global.MimeType = MimeType
+    global.Utilities = {
+      sleep: jest.fn(),
+      formatDate: jest.fn(() => '2026-12-06'),
+      base64Encode: (b) => Buffer.from(b).toString('base64'),
+      base64Decode: (s) => Buffer.from(s, 'base64'),
+      newBlob: (v) => ({
+        getBytes: () => Buffer.from(v),
+        getDataAsString: () => Buffer.from(v).toString('utf8'),
+      }),
+    }
+    global.DocumentApp = { openById: jest.fn() }
+    global.getDriveIngesterConfig = () => ({
+      geminiApiKey: 'key-123',
+      geminiModels: ['gemini-3.1-flash-lite'],
+      githubToken: 'gh-tok',
+      githubRepoOwner: 'owner',
+      githubRepoName: 'repo',
+      canonicalDomains: ['02_Finance_Legal', '06_Work_Career'],
+      inboxFolderName: '00_Inbox',
+      noteLogSharding: 'quarterly',
+      protectedExcludedFolders: ['Generated_Reports'],
+    })
+
+    let rootDir
+    const inboxDir = {
+      getId: () => 'inb-id',
+      getName: () => '00_Inbox',
+      getParents: () => iter([rootDir]),
+    }
+    const billsDir = {
+      getId: () => 'bills-id',
+      getName: () => 'Bills',
+      getFilesByName: () => iter([]),
+    }
+    const taxesDir = {
+      getId: () => 'taxes-id',
+      getName: () => 'Taxes',
+      getFilesByName: () => iter([]),
+    }
+    const careerDir = {
+      getId: () => 'career-id',
+      getName: () => 'Career_Search',
+      getFilesByName: () => iter([]),
+    }
+    const finDir = {
+      getId: () => 'fin-id',
+      getName: () => '02_Finance_Legal',
+      getParents: () => iter([rootDir]),
+      getFoldersByName: (n) =>
+        iter(n === 'Bills' ? [billsDir] : n === 'Taxes' ? [taxesDir] : []),
+      createFolder: () => billsDir,
+    }
+    const workDir = {
+      getId: () => 'work-id',
+      getName: () => '06_Work_Career',
+      getParents: () => iter([rootDir]),
+      getFoldersByName: (n) => iter(n === 'Career_Search' ? [careerDir] : []),
+      createFolder: () => careerDir,
+    }
+    billsDir.getParents = () => iter([finDir])
+    taxesDir.getParents = () => iter([finDir])
+    careerDir.getParents = () => iter([workDir])
+    rootDir = {
+      getId: () => 'root-id',
+      getName: () => 'My Drive',
+      getFoldersByName: (n) =>
+        iter(
+          n === '00_Inbox'
+            ? [inboxDir]
+            : n === '02_Finance_Legal'
+              ? [finDir]
+              : n === '06_Work_Career'
+                ? [workDir]
+                : []
+        ),
+      createFolder: () => finDir,
+    }
+
+    const md5InboxDup = 'b'.repeat(32)
+    const md5SubDup = 'c'.repeat(32)
+    const runnerOldDate = new Date(Date.now() - 60 * 60 * 1000)
+    const brokenSc = {
+      getId: () => 'sc-broken',
+      getName: () => 'Broken Shortcut',
+      getMimeType: () => 'application/vnd.google-apps.shortcut',
+      getLastUpdated: () => runnerOldDate,
+      getDescription: () => '',
+      getParents: () => iter([inboxDir]),
+      setTrashed: jest.fn(),
+    }
+    const inboxDupPdf = {
+      getId: () => 'inb-dup',
+      getName: () => 'duplicate_bill.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 256,
+      getBlob: () => ({ getBytes: () => [1, 2] }),
+      getLastUpdated: () => runnerOldDate,
+      getDescription: () => '',
+      getParents: () => iter([inboxDir]),
+      setTrashed: jest.fn(),
+    }
+    let looseParent = workDir
+    let looseName = '2026-12-02 - KPMG - Offer Letter.pdf'
+    let looseDesc = ''
+    const looseOffer = {
+      getId: () => 'loose-offer',
+      getName: () => looseName,
+      setName: jest.fn((n) => {
+        looseName = n
+      }),
+      moveTo: jest.fn((d) => {
+        looseParent = d
+      }),
+      getMimeType: () => 'application/pdf',
+      getSize: () => 512,
+      getBlob: () => ({ getBytes: () => [3, 4] }),
+      getLastUpdated: () => new Date('2026-12-02T12:00:00Z'),
+      getUrl: () => 'https://drive.google.com/file/d/loose-offer',
+      isTrashed: () => false,
+      getDescription: () => looseDesc,
+      setDescription: jest.fn((d) => {
+        looseDesc = d
+      }),
+      getParents: () => iter([looseParent]),
+    }
+    const zeroSubPdf = {
+      getId: () => 'zero-sub',
+      getName: () => 'broken_scan.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 0,
+      getLastUpdated: () => runnerOldDate,
+      getDescription: () => '',
+      getParents: () => iter([taxesDir]),
+      setTrashed: jest.fn(),
+    }
+    const subDupPdf = {
+      getId: () => 'sub-dup',
+      getName: () => 'already_here.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 128,
+      getLastUpdated: () => runnerOldDate,
+      getDescription: () => '',
+      getParents: () => iter([taxesDir]),
+      setTrashed: jest.fn(),
+    }
+    let manualName = 'scan99 (case conflict).pdf'
+    let manualDesc = ''
+    const manualUpload = {
+      getId: () => 'man-up',
+      getName: () => manualName,
+      setName: jest.fn((n) => {
+        manualName = n
+      }),
+      getMimeType: () => 'application/pdf',
+      getSize: () => 333,
+      getBlob: () => ({ getBytes: () => [7, 8] }),
+      getLastUpdated: () => runnerOldDate,
+      getUrl: () => 'https://drive.google.com/file/d/man-up',
+      isTrashed: () => false,
+      getDescription: () => manualDesc,
+      setDescription: jest.fn((d) => {
+        manualDesc = d
+      }),
+      getParents: () => iter([taxesDir]),
+    }
+
+    const reportsDir = {
+      getId: () => 'reports-id',
+      getName: () => 'Generated_Reports',
+      getParents: () => iter([finDir]),
+    }
+    const zeroExcludedPdf = {
+      getId: () => 'excl-zero',
+      getName: () => 'dashboard_export.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 0,
+      getDescription: () => '',
+      getParents: () => iter([reportsDir]),
+      setTrashed: jest.fn(),
+      setName: jest.fn(),
+    }
+    const driveUpdates = []
+    global.Drive = {
+      Files: {
+        get: jest.fn((id) => {
+          if (id === 'sc-broken')
+            return { shortcutDetails: { targetId: 'missing' } }
+          if (id === 'missing') return { id: 'missing', trashed: true }
+          if (id === 'inb-dup')
+            return { id, md5Checksum: md5InboxDup, size: '256' }
+          if (id === 'sub-dup')
+            return { id, md5Checksum: md5SubDup, size: '128' }
+          return { id, md5Checksum: '', size: '0' }
+        }),
+        list: jest.fn(({ q }) => {
+          expect(String(q)).not.toContain('md5Checksum')
+          if (String(q).includes('bills-id')) {
+            return {
+              files: [
+                { id: 'existing-bill', md5Checksum: md5InboxDup, size: '256' },
+              ],
+            }
+          }
+          if (String(q).includes('taxes-id')) {
+            return {
+              files: [
+                { id: 'existing-tax', md5Checksum: md5SubDup, size: '128' },
+              ],
+            }
+          }
+          return { files: [] }
+        }),
+        update: jest.fn((body, id) => driveUpdates.push({ body, id })),
+      },
+    }
+
+    inboxDir.searchFiles = jest.fn(() => iter([brokenSc, inboxDupPdf]))
+    global.DriveApp = {
+      getRootFolder: () => rootDir,
+      getFileById: (id) => (id === 'loose-offer' ? looseOffer : manualUpload),
+      searchFiles: jest.fn((q) =>
+        String(q).includes('work-id')
+          ? iter([looseOffer])
+          : iter([zeroExcludedPdf, zeroSubPdf, subDupPdf, manualUpload])
+      ),
+    }
+
+    const githubCommits = []
+    global.UrlFetchApp = {
+      fetch: jest.fn((url, opts) => {
+        const u = String(url)
+        if (u.startsWith('https://generativelanguage.googleapis.com/')) {
+          if (opts.payload.includes('duplicate_bill.pdf')) {
+            return makeResponse(
+              200,
+              geminiBody(
+                JSON.stringify({
+                  canonicalDomain: '02_Finance_Legal',
+                  subLabel: 'Finance/Bills',
+                  organization: ['Acme'],
+                  title: 'Bill',
+                  docDate: '2026-12-06',
+                })
+              )
+            )
+          }
+          if (opts.payload.includes('Offer Letter')) {
+            return makeResponse(
+              200,
+              geminiBody(
+                JSON.stringify({
+                  canonicalDomain: '02_Finance_Legal',
+                  subLabel: 'Work/Career',
+                  organization: ['KPMG'],
+                  title: 'Offer',
+                  docDate: '2026-12-02',
+                })
+              )
+            )
+          }
+          return makeResponse(
+            200,
+            geminiBody(
+              JSON.stringify({
+                canonicalDomain: '02_Finance_Legal',
+                subLabel: 'Finance/Taxes',
+                organization: ['IRS'],
+                title: 'Tax Notice',
+                docDate: '2026-12-06',
+                summary: 'Notice summary.',
+              })
+            )
+          )
+        }
+        if (opts && opts.method === 'get') {
+          return makeResponse(404, '{}')
+        }
+        githubCommits.push(u)
+        return makeResponse(201, '{}')
+      }),
+    }
+
+    processDriveFilesWithAiIngester()
+
+    expect(brokenSc.setTrashed).toHaveBeenCalledWith(true)
+    expect(inboxDupPdf.setTrashed).toHaveBeenCalledWith(true)
+    expect(zeroSubPdf.setTrashed).toHaveBeenCalledWith(true)
+    expect(subDupPdf.setTrashed).toHaveBeenCalledWith(true)
+    // Excluded Generated_Reports subtree is never trashed or renamed even at 0 bytes
+    expect(zeroExcludedPdf.setTrashed).not.toHaveBeenCalled()
+    expect(zeroExcludedPdf.setName).not.toHaveBeenCalled()
+
+    // Loose file in 06_Work_Career respects folder domain, moves to Career_Search, and preserves canonical filename
+    expect(looseParent).toBe(careerDir)
+    expect(looseOffer.setName).not.toHaveBeenCalled()
+    expect(looseDesc).toContain('Domain: 06_Work_Career')
+    expect(githubCommits).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('06_Work_Career/activity/2026-Q4.md'),
+        expect.stringContaining('02_Finance_Legal/activity/2026-Q4.md'),
+      ])
+    )
+    // Duplicate inbox upload NEVER committed to GitHub
+    expect(githubCommits).toHaveLength(2)
+
+    // Manual subfolder upload stripped (case conflict), ISO-renamed in place, and stored ai_orig_name
+    expect(manualName).toBe('2026-12-06 - IRS - Tax Notice.pdf')
+    expect(manualDesc).toContain('[AI_INDEXED:v2]')
+    expect(
+      driveUpdates.find((u) => u.id === 'man-up').body.properties.ai_orig_name
+    ).toBe('scan99 (case conflict).pdf')
+
+    // Reserve priority share: 50 indexed items in 00_Inbox stops at 35, leaving 15 slots for loose root/domain scan
+    let inboxReadCount = 0
+    const fiftyIndexedInbox = Array.from({ length: 50 }, (_, idx) => ({
+      getId: () => 'idx-' + idx,
+      getName: () => 'Already Indexed ' + idx,
+      getMimeType: () => 'application/pdf',
+      getDescription: () => '[AI_INDEXED]',
+      getParents: () => iter([inboxDir]),
+    }))
+    inboxDir.searchFiles = jest.fn(() => {
+      let i = 0
+      return {
+        hasNext: () => i < fiftyIndexedInbox.length,
+        next: () => {
+          inboxReadCount++
+          return fiftyIndexedInbox[i++]
+        },
+      }
+    })
+    global.DriveApp.searchFiles = jest.fn(() => iter([]))
+    processDriveFilesWithAiIngester()
+    expect(inboxReadCount).toBe(35)
+    expect(global.DriveApp.searchFiles).toHaveBeenCalledTimes(2)
+    expect(global.DriveApp.searchFiles.mock.calls[0][0]).toContain(
+      "'root-id' in parents"
+    )
+
+    // Unreadable file.getDescription throws -> skipped safely before cleanup
+    const unreadableOldDate = new Date(Date.now() - 60 * 60 * 1000)
+    const unreadableDescFile = {
+      getId: () => 'bad-desc-1',
+      getName: () => 'unreadable.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 0,
+      getLastUpdated: () => unreadableOldDate,
+      getParents: () => iter([inboxDir]),
+      getDescription: () => {
+        throw new Error('desc read failed')
+      },
+      setTrashed: jest.fn(),
+    }
+    const readableZeroControl = {
+      getId: () => 'good-desc-0',
+      getName: () => 'readable_zero.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 0,
+      getLastUpdated: () => unreadableOldDate,
+      getParents: () => iter([inboxDir]),
+      getDescription: () => '',
+      setTrashed: jest.fn(),
+    }
+    inboxDir.searchFiles = jest.fn(() =>
+      iter([unreadableDescFile, readableZeroControl])
+    )
+    processDriveFilesWithAiIngester()
+    expect(unreadableDescFile.setTrashed).not.toHaveBeenCalled()
+    expect(readableZeroControl.setTrashed).toHaveBeenCalledWith(true)
+
+    // Error boundary on scanLooseRootAndDomainRootUploads_
+    global.DriveApp.searchFiles = jest.fn(() => {
+      throw new Error('loose search err')
+    })
+    inboxDir.searchFiles = jest.fn(() => iter([]))
+    processDriveFilesWithAiIngester()
+    expect(console.warn).toHaveBeenCalledWith(
+      expect.stringContaining('Could not search loose root/domain uploads')
+    )
+  })
+
+  test('safety guards enforce cleanup age threshold, dryRun mode, per-run trash cap, and tabular redaction/opt-in', () => {
+    const fixedNow = Date.parse('2026-12-06T12:10:00Z')
+    // Fail closed when minAgeMinutes > 0 or timestamp is missing, throwing, or invalid (even when minAgeMinutes === 0)
+    expect(mod.isFileOldEnoughForCleanup_(null, 2, fixedNow)).toBe(false)
+    expect(mod.isFileOldEnoughForCleanup_({}, undefined, fixedNow)).toBe(false)
+    expect(mod.isFileOldEnoughForCleanup_({}, Number.NaN, fixedNow)).toBe(false)
+    expect(mod.isFileOldEnoughForCleanup_({}, 0, fixedNow)).toBe(false)
+    expect(
+      mod.isFileOldEnoughForCleanup_(
+        {
+          getLastUpdated: () => {
+            throw new Error('timestamp err')
+          },
+        },
+        0,
+        fixedNow
+      )
+    ).toBe(false)
+    expect(
+      mod.isFileOldEnoughForCleanup_(
+        { getLastUpdated: () => new Date('invalid') },
+        2,
+        fixedNow
+      )
+    ).toBe(false)
+    // Explicitly setting minAgeMinutes <= 0 waives the waiting period when timestamp is valid
+    expect(
+      mod.isFileOldEnoughForCleanup_(
+        { getLastUpdated: () => new Date(fixedNow - 60000) },
+        0,
+        fixedNow
+      )
+    ).toBe(true)
+    expect(
+      mod.isFileOldEnoughForCleanup_(
+        { getLastUpdated: () => new Date(fixedNow - 60000) },
+        2,
+        fixedNow
+      )
+    ).toBe(false)
+    expect(
+      mod.isFileOldEnoughForCleanup_(
+        { getLastUpdated: () => new Date(fixedNow - 120000) },
+        2,
+        fixedNow
+      )
+    ).toBe(true)
+    expect(
+      mod.isFileOldEnoughForCleanup_(
+        { getLastUpdated: () => new Date(Date.now() - 300000) },
+        2
+      )
+    ).toBe(true)
+
+    expect(mod.redactSensitiveTabularText_('')).toBe('')
+    const secretA = 'AIza' + 'FakeToken01234567890'
+    const secretB = 'ghp_' + 'FakeToken01234567890'
+    const secretC = 'sk-' + 'FakeToken01234567890'
+    const emailVal = ['alice.person', 'example.org'].join('@')
+    const ssnVal = ['123', '45', '6789'].join('-')
+    const einVal = ['12', '3456789'].join('-')
+    const phoneVal = ['555', '234', '5678'].join('-')
+    const cardFour = ['4111', '2222', '3333', '4444'].join(' ')
+    const cardAmex = ['3782', '822463', '10005'].join('-')
+    const routingVal = '062000019'
+    const acctLong = '1234567890123456'
+    const redacted = mod.redactSensitiveTabularText_(
+      `k=${secretA} ${secretB} ${secretC} e=${emailVal} ssn=${ssnVal} ein=${einVal} p=${phoneVal} c=${cardFour} ${cardAmex} r=${routingVal} a=${acctLong} inv=12345`
+    )
+    expect(redacted).not.toContain(secretA)
+    expect(redacted).not.toContain(secretB)
+    expect(redacted).not.toContain(secretC)
+    expect(redacted).not.toContain(emailVal)
+    expect(redacted).not.toContain(ssnVal)
+    expect(redacted).not.toContain(einVal)
+    expect(redacted).not.toContain(phoneVal)
+    expect(redacted).not.toContain(cardFour)
+    expect(redacted).not.toContain(cardAmex)
+    expect(redacted).not.toContain(routingVal)
+    expect(redacted).not.toContain(acctLong)
+    expect(redacted).toContain('[REDACTED_SECRET]')
+    expect(redacted).toContain('[REDACTED_EMAIL]')
+    expect(redacted).toContain('[REDACTED_SSN]')
+    expect(redacted).toContain('[REDACTED_EIN]')
+    expect(redacted).toContain('[REDACTED_PHONE]')
+    expect(redacted).toContain('[REDACTED_CARD]')
+    expect(redacted).toContain('[REDACTED_NUMBER]')
+    expect(redacted).toContain('inv=12345')
+
+    const csvFile = {
+      getName: () => 'budget.csv',
+      getMimeType: () => 'text/csv',
+      getBlob: () => ({
+        getDataAsString: () => `ssn,${ssnVal}\n` + 'x'.repeat(2000),
+      }),
+    }
+    expect(mod.extractFileContentText(csvFile, { MimeType })).toBe('budget.csv')
+    expect(
+      mod.extractFileContentText(
+        csvFile,
+        { MimeType },
+        { ingestTabularContent: false }
+      )
+    ).toBe('budget.csv')
+    const redactedCsv = mod.extractFileContentText(
+      csvFile,
+      { MimeType },
+      { ingestTabularContent: true }
+    )
+    expect(redactedCsv).toContain('[REDACTED_SSN]')
+    expect(redactedCsv).toHaveLength(1500)
+
+    const xlsxMime =
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    const xlsxUnzip = jest.fn(() => [
+      {
+        getName: () => 'xl/sharedStrings.xml',
+        getDataAsString: () => `<sst><si><t>${ssnVal}</t></si></sst>`,
+      },
+      {
+        getName: () => 'xl/worksheets/sheet1.xml',
+        getDataAsString: () =>
+          '<worksheet><sheetData><row><c r="A1" t="s"><v>0</v></c></row></sheetData></worksheet>',
+      },
+    ])
+    const xlsxFile = {
+      getName: () => 'ledger.xlsx',
+      getMimeType: () => xlsxMime,
+      getBlob: () => ({ type: 'xlsx' }),
+    }
+    expect(
+      mod.extractFileContentText(xlsxFile, {
+        MimeType,
+        Utilities: { unzip: xlsxUnzip },
+      })
+    ).toBe('ledger.xlsx')
+    expect(xlsxUnzip).not.toHaveBeenCalled()
+    expect(
+      mod.extractFileContentText(
+        xlsxFile,
+        { MimeType, Utilities: { unzip: xlsxUnzip } },
+        { ingestTabularContent: true }
+      )
+    ).toBe('[REDACTED_SSN]')
+
+    const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {})
+    expect(mod.isKnownZeroByteBinary_(null, 'application/pdf')).toBe(false)
+    expect(mod.isKnownZeroByteBinary_({}, 'application/pdf')).toBe(false)
+    expect(
+      mod.isKnownZeroByteBinary_({ getSize: () => '' }, 'application/pdf')
+    ).toBe(false)
+    const dryZero = {
+      getName: () => 'zero.pdf',
+      getSize: () => 0,
+      setTrashed: jest.fn(),
+    }
+    expect(
+      mod.trashZeroByteCorruptBinary_(dryZero, 'application/pdf', {
+        dryRun: true,
+      })
+    ).toBe(false)
+    expect(dryZero.setTrashed).not.toHaveBeenCalled()
+    expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('[DRY_RUN]'))
+
+    const dryShortcut = {
+      getId: () => 'sc-dry',
+      getMimeType: () => 'application/vnd.google-apps.shortcut',
+      setTrashed: jest.fn(),
+    }
+    expect(
+      mod.trashIfBrokenShortcut_(
+        dryShortcut,
+        {
+          Drive: {
+            Files: {
+              get: (id) =>
+                id === 'sc-dry'
+                  ? { shortcutDetails: { targetId: 'dead-target' } }
+                  : { id: 'dead-target', trashed: true },
+            },
+          },
+        },
+        { dryRun: true }
+      )
+    ).toBe('skipped')
+    expect(dryShortcut.setTrashed).not.toHaveBeenCalled()
+
+    const dryDup = {
+      getId: () => 'dup-dry',
+      getName: () => 'dup.pdf',
+      setTrashed: jest.fn(),
+    }
+    const md5Dry = 'd'.repeat(32)
+    const dryDupOpts = { dryRun: true }
+    expect(
+      mod.trashIfExactMd5DuplicateInFolder_(
+        dryDup,
+        'fld-1',
+        {
+          Drive: {
+            Files: {
+              get: () => ({ id: 'dup-dry', md5Checksum: md5Dry, size: '42' }),
+              list: () => ({
+                files: [{ id: 'twin', md5Checksum: md5Dry, size: '42' }],
+              }),
+            },
+          },
+        },
+        dryDupOpts
+      )
+    ).toBe(false)
+    expect(dryDupOpts.wouldTrash).toBe(true)
+    expect(dryDup.setTrashed).not.toHaveBeenCalled()
+
+    let rootDir
+    const taxFolder = {
+      getId: () => 'tax-fld',
+      getName: () => 'Taxes',
+      getFilesByName: () => iter([]),
+    }
+    const finFolder = {
+      getId: () => 'fin-fld',
+      getName: () => '02_Finance_Legal',
+      getParents: () => iter([rootDir]),
+      getFoldersByName: (n) => iter(n === 'Taxes' ? [taxFolder] : []),
+      createFolder: jest.fn(),
+    }
+    taxFolder.getParents = () => iter([finFolder])
+    const inboxFolder = {
+      getId: () => 'inb-fld',
+      getName: () => '00_Inbox',
+      getParents: () => iter([rootDir]),
+    }
+    rootDir = {
+      getId: () => 'root-fld',
+      getName: () => 'My Drive',
+      getFoldersByName: (n) =>
+        iter(
+          n === '00_Inbox'
+            ? [inboxFolder]
+            : n === '02_Finance_Legal'
+              ? [finFolder]
+              : []
+        ),
+      createFolder: jest.fn(),
+    }
+
+    // autoFileInboxItem in cleanupDryRun mode neither creates folders nor moves/renames
+    const dryInboxFile = {
+      getId: () => 'inb-dry',
+      getName: () => 'scan01.pdf',
+      getMimeType: () => 'application/pdf',
+      getLastUpdated: () => new Date('2026-12-06T12:00:00Z'),
+      getParents: () => iter([inboxFolder]),
+      setName: jest.fn(),
+      moveTo: jest.fn(),
+      setDescription: jest.fn(),
+    }
+    expect(
+      mod.autoFileInboxItem(
+        dryInboxFile,
+        {
+          canonicalDomain: '02_Finance_Legal',
+          subLabel: 'Finance/Taxes',
+          organization: ['IRS'],
+          title: 'Notice',
+          docDate: '2026-12-06',
+        },
+        {
+          canonicalDomains: ['02_Finance_Legal'],
+          inboxFolderName: '00_Inbox',
+          cleanupDryRun: true,
+        },
+        { DriveApp: { getRootFolder: () => rootDir } }
+      )
+    ).toEqual({
+      moved: false,
+      dryRun: true,
+      domain: '02_Finance_Legal',
+      subfolder: 'Taxes',
+      wouldMoveTo: '2026-12-06 - IRS - Notice.pdf',
+    })
+    expect(
+      mod.autoFileInboxItem(
+        dryInboxFile,
+        {
+          canonicalDomain: '01_Household',
+          subLabel: 'Household/Bills',
+          organization: ['Utility'],
+          title: 'Bill',
+          docDate: '2026-12-06',
+        },
+        {
+          canonicalDomains: ['01_Household'],
+          inboxFolderName: '00_Inbox',
+          cleanupDryRun: true,
+        },
+        { DriveApp: { getRootFolder: () => rootDir } }
+      )
+    ).toEqual({
+      moved: false,
+      dryRun: true,
+      domain: '01_Household',
+      subfolder: 'Bills',
+      wouldMoveTo: '2026-12-06 - Utility - Bill.pdf',
+    })
+    expect(finFolder.createFolder).not.toHaveBeenCalled()
+    expect(rootDir.createFolder).not.toHaveBeenCalled()
+    expect(dryInboxFile.setName).not.toHaveBeenCalled()
+    expect(dryInboxFile.moveTo).not.toHaveBeenCalled()
+
+    const dryManual = {
+      getId: () => 'man-dry',
+      getName: () => 'scan (case conflict).pdf',
+      setName: jest.fn(),
+      getMimeType: () => 'application/pdf',
+      getLastUpdated: () => new Date('2026-12-06T12:00:00Z'),
+      getParents: () => iter([taxFolder]),
+      getDescription: () => '',
+      setDescription: jest.fn(),
+    }
+    const dryRenameRes = mod.normalizeManualCanonicalFileInPlace_(
+      dryManual,
+      { docDate: '2026-12-06', organization: ['IRS'], title: 'Form' },
+      {},
+      { dryRun: true }
+    )
+    expect(dryRenameRes).toEqual({
+      moved: false,
+      renamed: false,
+      dryRun: true,
+      wouldRenameTo: '2026-12-06 - IRS - Form.pdf',
+    })
+    expect(dryManual.setName).not.toHaveBeenCalled()
+
+    const propsStore = {}
+    const propsMock = {
+      getProperty: (k) => propsStore[k] || null,
+      setProperty: (k, v) => {
+        propsStore[k] = String(v)
+      },
+      deleteProperty: (k) => {
+        delete propsStore[k]
+      },
+    }
+    expect(
+      mod.completeFileFilingAndTagging_(
+        dryManual,
+        { docDate: '2026-12-06', organization: ['IRS'], title: 'Form' },
+        '',
+        {
+          canonicalDomains: ['02_Finance_Legal'],
+          inboxFolderName: '00_Inbox',
+          cleanupDryRun: true,
+        },
+        {
+          DriveApp: { getRootFolder: () => rootDir },
+          Drive: { Files: { update: jest.fn() } },
+        },
+        propsMock
+      )
+    ).toBe(false)
+    expect(dryManual.setName).not.toHaveBeenCalled()
+    expect(dryManual.setDescription).not.toHaveBeenCalled()
+    expect(propsStore).toEqual({})
+
+    // Runner test: age threshold + trash cap + dryRun + ingestTabularContent opt-out
+    const runnerProps = {}
+    global.PropertiesService = {
+      getScriptProperties: () => ({
+        getProperty: (k) => runnerProps[k] || null,
+        setProperty: (k, v) => {
+          runnerProps[k] = String(v)
+        },
+        deleteProperty: (k) => {
+          delete runnerProps[k]
+        },
+      }),
+    }
+    global.LockService = {
+      getScriptLock: () => ({ tryLock: () => true, releaseLock: jest.fn() }),
+    }
+    global.MimeType = MimeType
+    global.DocumentApp = { openById: jest.fn() }
+    const freshNow = new Date()
+    const freshZero = {
+      getId: () => 'fresh-0',
+      getName: () => 'fresh_zero.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 0,
+      getLastUpdated: () => freshNow,
+      getDescription: () => '',
+      getParents: () => iter([taxFolder]),
+      setTrashed: jest.fn(),
+    }
+    const freshManual = {
+      getId: () => 'fresh-man',
+      getName: () => 'fresh_scan.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 100,
+      getLastUpdated: () => freshNow,
+      getDescription: () => '',
+      getParents: () => iter([taxFolder]),
+      setName: jest.fn(),
+      setTrashed: jest.fn(),
+    }
+    const freshShortcut = {
+      getId: () => 'fresh-sc',
+      getName: () => 'Fresh Shortcut',
+      getMimeType: () => 'application/vnd.google-apps.shortcut',
+      getLastUpdated: () => freshNow,
+      getDescription: () => '',
+      getParents: () => iter([inboxFolder]),
+      setTrashed: jest.fn(),
+    }
+    finFolder.getFoldersByName = (n) => iter(n === 'Taxes' ? [taxFolder] : [])
+    finFolder.createFolder = () => taxFolder
+    rootDir.getFoldersByName = (n) =>
+      iter(
+        n === '00_Inbox'
+          ? [inboxFolder]
+          : n === '02_Finance_Legal'
+            ? [finFolder]
+            : []
+      )
+    rootDir.createFolder = () => finFolder
+    let freshCsvParent = inboxFolder
+    const freshCsv = {
+      getId: () => 'fresh-csv',
+      getName: () => 'family_roster.csv',
+      getMimeType: () => 'text/csv',
+      getBlob: () => ({ getDataAsString: () => `secret,${ssnVal}` }),
+      getLastUpdated: () => freshNow,
+      getUrl: () => 'https://drive.google.com/file/d/fresh-csv',
+      isTrashed: () => false,
+      getDescription: () => '',
+      setDescription: jest.fn(),
+      getParents: () => iter([freshCsvParent]),
+      moveTo: jest.fn((dest) => {
+        freshCsvParent = dest
+      }),
+      setName: jest.fn(),
+    }
+    const geminiPayloads = []
+    global.UrlFetchApp = {
+      fetch: jest.fn((url, opts) => {
+        if (
+          String(url).startsWith('https://generativelanguage.googleapis.com/')
+        ) {
+          geminiPayloads.push(String(opts.payload || ''))
+          return makeResponse(
+            200,
+            geminiBody(
+              JSON.stringify({
+                canonicalDomain: '02_Finance_Legal',
+                subLabel: 'Finance/Taxes',
+                organization: ['IRS'],
+                title: 'Roster',
+                docDate: '2026-12-06',
+              })
+            )
+          )
+        }
+        return makeResponse(opts?.method === 'get' ? 404 : 201, '{}')
+      }),
+    }
+    global.Drive = {
+      Files: {
+        get: jest.fn((id) => {
+          if (id.startsWith('old-sc'))
+            return { shortcutDetails: { targetId: 'dead-tgt' } }
+          if (id === 'dead-tgt') return { id: 'dead-tgt', trashed: true }
+          return { id, md5Checksum: md5Dry, size: '100' }
+        }),
+        list: jest.fn(() => ({ files: [] })),
+        update: jest.fn(),
+      },
+    }
+    const freshDomainRoot = {
+      getId: () => 'fresh-dom-root',
+      getName: () => 'fresh_loose_tax.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 256,
+      getLastUpdated: () => freshNow,
+      getDescription: () => '',
+      getParents: () => iter([finFolder]),
+      setName: jest.fn(),
+      moveTo: jest.fn(),
+      setDescription: jest.fn(),
+      setTrashed: jest.fn(),
+    }
+    const dryGitHubPosts = []
+    global.UrlFetchApp = {
+      fetch: jest.fn((url, opts) => {
+        if (
+          String(url).startsWith('https://generativelanguage.googleapis.com/')
+        ) {
+          geminiPayloads.push(String(opts.payload || ''))
+          return makeResponse(
+            200,
+            geminiBody(
+              JSON.stringify({
+                canonicalDomain: '02_Finance_Legal',
+                subLabel: 'Finance/Taxes',
+                organization: ['IRS'],
+                title: 'Roster',
+                docDate: '2026-12-06',
+              })
+            )
+          )
+        }
+        if (opts && opts.method !== 'get') {
+          dryGitHubPosts.push(String(url))
+        }
+        return makeResponse(opts?.method === 'get' ? 404 : 201, '{}')
+      }),
+    }
+    global.getDriveIngesterConfig = () => ({
+      geminiApiKey: 'key-123',
+      geminiModels: ['gemini-3.1-flash-lite'],
+      canonicalDomains: ['02_Finance_Legal'],
+      inboxFolderName: '00_Inbox',
+      noteLogSharding: 'quarterly',
+      cleanupDryRun: false,
+      maxCleanupTrashPerRun: 1,
+      cleanupMinAgeMinutes: 2,
+      ingestTabularContent: false,
+    })
+    inboxFolder.searchFiles = jest.fn(() => iter([freshShortcut, freshCsv]))
+    global.DriveApp = {
+      getRootFolder: () => rootDir,
+      getFileById: () => freshCsv,
+      searchFiles: jest.fn((q) => {
+        if (String(q).includes("'fin-fld'")) return iter([freshDomainRoot])
+        if (String(q).includes("'root-fld'")) return iter([])
+        return iter([freshZero, freshManual])
+      }),
+    }
+    processDriveFilesWithAiIngester()
+    expect(freshZero.setTrashed).not.toHaveBeenCalled()
+    expect(freshShortcut.setTrashed).not.toHaveBeenCalled()
+    expect(freshManual.setName).not.toHaveBeenCalled()
+    expect(freshDomainRoot.moveTo).not.toHaveBeenCalled()
+    expect(freshDomainRoot.setDescription).not.toHaveBeenCalled()
+    expect(freshCsv.setDescription).toHaveBeenCalled()
+    expect(geminiPayloads).toHaveLength(1)
+    expect(geminiPayloads[0]).not.toContain(ssnVal)
+
+    // Cap at maxCleanupTrashPerRun: 1 when 2 old broken shortcuts exist
+    const oldDate = new Date(Date.now() - 60 * 60 * 1000)
+    const oldSc1 = {
+      getId: () => 'old-sc-1',
+      getName: () => 'Old Broken 1',
+      getMimeType: () => 'application/vnd.google-apps.shortcut',
+      getLastUpdated: () => oldDate,
+      getDescription: () => '',
+      getParents: () => iter([inboxFolder]),
+      setTrashed: jest.fn(),
+    }
+    const oldSc2 = {
+      getId: () => 'old-sc-2',
+      getName: () => 'Old Broken 2',
+      getMimeType: () => 'application/vnd.google-apps.shortcut',
+      getLastUpdated: () => oldDate,
+      getDescription: () => '',
+      getParents: () => iter([inboxFolder]),
+      setTrashed: jest.fn(),
+    }
+    inboxFolder.searchFiles = jest.fn(() => iter([oldSc1, oldSc2]))
+    global.DriveApp.searchFiles = jest.fn(() => iter([]))
+    processDriveFilesWithAiIngester()
+    expect(oldSc1.setTrashed).toHaveBeenCalledWith(true)
+    expect(oldSc2.setTrashed).not.toHaveBeenCalled()
+
+    // dryRunCleanup: true previews cleanup/filing without trashing, moving, renaming, GitHub sync, [AI_INDEXED], or cursor/pending mutation
+    const dryRunZero = {
+      getId: () => 'dry-zero-runner',
+      getName: () => 'dry_zero.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 0,
+      getLastUpdated: () => oldDate,
+      getDescription: () => '',
+      getParents: () => iter([inboxFolder]),
+      setTrashed: jest.fn(),
+      setDescription: jest.fn(),
+    }
+    const dryRunSameDup = {
+      getId: () => 'dry-same-dup',
+      getName: () => 'dry_same_dup.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 42,
+      getLastUpdated: () => oldDate,
+      getDescription: () => '',
+      getParents: () => iter([taxFolder]),
+      setTrashed: jest.fn(),
+      setName: jest.fn(),
+      setDescription: jest.fn(),
+    }
+    const dryRunInboxDup = {
+      getId: () => 'dry-inb-dup',
+      getName: () => 'dry_inb_dup.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 42,
+      getBlob: () => ({ getBytes: () => [9, 9] }),
+      getLastUpdated: () => oldDate,
+      getDescription: () => '',
+      getParents: () => iter([inboxFolder]),
+      setTrashed: jest.fn(),
+      setName: jest.fn(),
+      moveTo: jest.fn(),
+      setDescription: jest.fn(),
+    }
+    const dryRunInbox = {
+      getId: () => 'dry-inb-file',
+      getName: () => 'dry_inb.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 99,
+      getBlob: () => ({ getBytes: () => [1, 3] }),
+      getLastUpdated: () => oldDate,
+      getUrl: () => 'https://drive.google.com/file/d/dry-inb-file',
+      isTrashed: () => false,
+      getDescription: () => '',
+      getParents: () => iter([inboxFolder]),
+      setTrashed: jest.fn(),
+      setName: jest.fn(),
+      moveTo: jest.fn(),
+      setDescription: jest.fn(),
+    }
+    const dryRunManualSub = {
+      getId: () => 'dry-man-sub',
+      getName: () => 'scan05 (case conflict).pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 88,
+      getBlob: () => ({ getBytes: () => [2, 4] }),
+      getLastUpdated: () => oldDate,
+      getUrl: () => 'https://drive.google.com/file/d/dry-man-sub',
+      isTrashed: () => false,
+      getDescription: () => '',
+      getParents: () => iter([taxFolder]),
+      setTrashed: jest.fn(),
+      setName: jest.fn(),
+      setDescription: jest.fn(),
+    }
+    const dryRunCanonicalSub = {
+      getId: () => 'dry-canon-sub',
+      getName: () => '2026-12-01 - IRS - Canonical Unindexed.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 77,
+      getBlob: () => ({ getBytes: () => [3, 5] }),
+      getLastUpdated: () => oldDate,
+      getUrl: () => 'https://drive.google.com/file/d/dry-canon-sub',
+      isTrashed: () => false,
+      getDescription: () => '',
+      getParents: () => iter([taxFolder]),
+      setTrashed: jest.fn(),
+      setName: jest.fn(),
+      setDescription: jest.fn(),
+    }
+    global.Drive = {
+      Files: {
+        get: jest.fn((id) => {
+          if (id === 'dry-same-dup' || id === 'dry-inb-dup') {
+            return { id, md5Checksum: md5Dry, size: '42' }
+          }
+          return { id, md5Checksum: '', size: '0' }
+        }),
+        list: jest.fn(({ q }) => {
+          if (String(q).includes('tax-fld')) {
+            return {
+              files: [{ id: 'twin-in-tax', md5Checksum: md5Dry, size: '42' }],
+            }
+          }
+          return { files: [] }
+        }),
+        update: jest.fn(),
+      },
+    }
+    dryGitHubPosts.length = 0
+    runnerProps.DRIVE_INGESTER_CONTINUATION_TOKEN = 'saved-cursor-1'
+    runnerProps.DRIVE_INGESTER_PENDING_TAGGING = JSON.stringify({
+      'dry-inb-file': { originalName: 'dry_inb.pdf', metadata: {} },
+    })
+    const deletePropSpy = jest.fn((k) => {
+      delete runnerProps[k]
+    })
+    const setPropSpy = jest.fn((k, v) => {
+      runnerProps[k] = String(v)
+    })
+    global.PropertiesService = {
+      getScriptProperties: () => ({
+        getProperty: (k) => runnerProps[k] || null,
+        setProperty: setPropSpy,
+        deleteProperty: deletePropSpy,
+      }),
+    }
+    global.getDriveIngesterConfig = () => ({
+      geminiApiKey: 'key-123',
+      geminiModels: ['gemini-3.1-flash-lite'],
+      githubToken: 'gh-tok',
+      githubRepoOwner: 'owner',
+      githubRepoName: 'repo',
+      canonicalDomains: ['02_Finance_Legal'],
+      inboxFolderName: '00_Inbox',
+      noteLogSharding: 'quarterly',
+      cleanupDryRun: true,
+      maxCleanupTrashPerRun: 10,
+      cleanupMinAgeMinutes: 2,
+      ingestTabularContent: false,
+    })
+    inboxFolder.searchFiles = jest.fn(() =>
+      iter([dryRunZero, dryRunInboxDup, dryRunInbox])
+    )
+    global.DriveApp.continueFileIterator = jest.fn(() =>
+      iter([dryRunSameDup, dryRunManualSub, dryRunCanonicalSub])
+    )
+    global.DriveApp.searchFiles = jest.fn(() => iter([]))
+    processDriveFilesWithAiIngester()
+    expect(dryRunZero.setTrashed).not.toHaveBeenCalled()
+    expect(dryRunSameDup.setTrashed).not.toHaveBeenCalled()
+    expect(dryRunInboxDup.setTrashed).not.toHaveBeenCalled()
+    expect(dryRunInboxDup.moveTo).not.toHaveBeenCalled()
+    expect(dryRunInboxDup.setDescription).not.toHaveBeenCalled()
+    expect(dryRunInbox.moveTo).not.toHaveBeenCalled()
+    expect(dryRunInbox.setName).not.toHaveBeenCalled()
+    expect(dryRunInbox.setDescription).not.toHaveBeenCalled()
+    expect(dryRunManualSub.setName).not.toHaveBeenCalled()
+    expect(dryRunManualSub.setDescription).not.toHaveBeenCalled()
+    expect(dryRunCanonicalSub.setName).not.toHaveBeenCalled()
+    expect(dryRunCanonicalSub.setDescription).not.toHaveBeenCalled()
+    expect(dryGitHubPosts).toHaveLength(0)
+    expect(runnerProps.DRIVE_INGESTER_CONTINUATION_TOKEN).toBe('saved-cursor-1')
+    expect(deletePropSpy).not.toHaveBeenCalled()
+    expect(setPropSpy).not.toHaveBeenCalled()
+    expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('[DRY_RUN]'))
+    expect(
+      mod.processPendingTagging_(propsMock, { cleanupDryRun: true }, {}, 5)
+    ).toBe(0)
+
+    // XML namespace-qualified cells, XML entity decoding before redaction, and single-pass entity safety
+    const namespacedXlsx = {
+      getName: () => 'contacts.xlsx',
+      getMimeType: () => xlsxMime,
+      getBlob: () => ({ type: 'xlsx' }),
+    }
+    const entityXml = mod.extractFileContentText(
+      namespacedXlsx,
+      {
+        MimeType,
+        Utilities: {
+          unzip: () => [
+            {
+              getName: () => 'xl/sharedStrings.xml',
+              getDataAsString: () =>
+                '<x:sst><x:si><x:t>alice&#64;example.org &#x26; &amp;#64; &lt;tag&gt; &#0; &#9999999;</x:t></x:si></x:sst>',
+            },
+            {
+              getName: () => 'xl/worksheets/sheet1.xml',
+              getDataAsString: () =>
+                '<x:worksheet><x:sheetData><x:row><x:c r="A1" t = "s"><x:f>SUM(A1)</x:f><x:v>0</x:v></x:c></x:row></x:sheetData></x:worksheet>',
+            },
+          ],
+        },
+      },
+      { ingestTabularContent: true }
+    )
+    expect(entityXml).toContain('[REDACTED_EMAIL]')
+    expect(entityXml).not.toContain('alice@')
+    expect(entityXml).toContain('&#64;')
+    expect(entityXml).toContain('<tag>')
+    expect(
+      mod.findXmlTagBlock_(
+        '<?xml version="1.0"?><bad<foo><c r="A1">ok</c>',
+        'c',
+        0
+      ).inner
+    ).toBe('ok')
+    expect(mod.decodeXmlCharacterReferences_('&#X40;&amp;#64;&#0;')).toBe(
+      '@&#64;&#0;'
+    )
+
+    // Configured root scoping for isInCanonicalFolderTree_, protected root IDs, and Workspace My Drive skip
+    let houseRoot
+    const personalDir = {
+      getId: () => 'pers-dir',
+      getName: () => 'Personal',
+      getParents: () => iter([]),
+    }
+    const fakeFin = {
+      getId: () => 'fake-fin',
+      getName: () => '02_Finance_Legal',
+      getParents: () => iter([personalDir]),
+    }
+    const fakeTax = {
+      getId: () => 'fake-tax',
+      getName: () => 'Taxes',
+      getParents: () => iter([fakeFin]),
+    }
+    const realFin = {
+      getId: () => 'real-fin',
+      getName: () => '02_Finance_Legal',
+      getParents: () => iter([houseRoot]),
+    }
+    const realTax = {
+      getId: () => 'real-tax',
+      getName: () => 'Taxes',
+      getParents: () => iter([realFin]),
+    }
+    houseRoot = {
+      getId: () => 'house-root',
+      getName: () => 'HouseDocs',
+      getParents: () => iter([]),
+    }
+    const orphanFin = {
+      getId: () => 'orphan-fin',
+      getName: () => '02_Finance_Legal',
+      getParents: () => iter([]),
+    }
+    const houseConfig = {
+      driveRootFolderId: 'house-root',
+      driveRootFolderName: 'HouseDocs',
+    }
+    const fakeSubFile = { getParents: () => iter([fakeTax]) }
+    const realSubFile = { getParents: () => iter([realTax]) }
+    const orphanSubFile = { getParents: () => iter([orphanFin]) }
+    const houseDriveApp = { getFolderById: () => houseRoot }
+    expect(
+      mod.isInCanonicalFolderTree_(
+        fakeSubFile,
+        ['02_Finance_Legal'],
+        {},
+        houseConfig,
+        houseDriveApp
+      )
+    ).toBe(false)
+    expect(
+      mod.isInCanonicalFolderTree_(
+        fakeSubFile,
+        ['02_Finance_Legal'],
+        {},
+        { driveRootFolderName: 'HouseDocs' }
+      )
+    ).toBe(false)
+    expect(
+      mod.isInCanonicalFolderTree_(
+        realSubFile,
+        ['02_Finance_Legal'],
+        {},
+        houseConfig,
+        houseDriveApp
+      )
+    ).toBe(true)
+    expect(
+      mod.isInCanonicalFolderTree_(
+        orphanSubFile,
+        ['02_Finance_Legal'],
+        {},
+        houseConfig,
+        houseDriveApp
+      )
+    ).toBe(false)
+    expect(
+      mod.isInCanonicalFolderTree_(
+        realSubFile,
+        ['02_Finance_Legal'],
+        {},
+        { driveRootFolderId: 'missing-root' },
+        { getFolderById: () => null }
+      )
+    ).toBe(false)
+
+    // Protected folders remain excluded even if configured as driveRootFolderId
+    const protectedRootDir = {
+      getId: () => 'protected-root-id',
+      getName: () => 'Protected_Exports',
+      getParents: () => iter([]),
+    }
+    expect(
+      mod.isExcludedDriveFile(
+        { getParents: () => iter([protectedRootDir]) },
+        {
+          driveRootFolderId: 'protected-root-id',
+          protectedExcludedFolders: ['Protected_Exports', ''],
+        }
+      )
+    ).toBe(true)
+    expect(
+      mod.isExcludedDriveFile(
+        { getParents: () => iter([protectedRootDir]) },
+        {
+          driveRootFolderId: 'protected-root-id',
+          excludedFolders: ['Protected_Exports'],
+        }
+      )
+    ).toBe(false)
+    expect(
+      mod.isExcludedDriveFile(
+        {
+          getParents: () =>
+            iter([{ getId: () => 'nameless', getParents: () => iter([]) }]),
+        },
+        { excludedFolders: ['Device_Backups'] }
+      )
+    ).toBe(false)
+
+    // Root Workspace docs skipped; root shortcuts eligible
+    const rootDoc = {
+      getMimeType: () => 'application/vnd.google-apps.document',
+      getParents: () => iter([houseRoot]),
+    }
+    const rootShortcut = {
+      getMimeType: () => 'application/vnd.google-apps.shortcut',
+      getParents: () => iter([houseRoot]),
+    }
+    expect(
+      mod.isFileDirectlyInConfiguredRoot_(rootDoc, houseConfig, houseDriveApp)
+    ).toBe(false)
+    expect(
+      mod.isFileDirectlyInConfiguredRoot_(
+        rootShortcut,
+        houseConfig,
+        houseDriveApp
+      )
+    ).toBe(true)
+
+    // Community-domain direct upload keeps built-in Projects/Business -> Projects_Telemetry without custom map
+    expect(
+      mod.reconcileMetadataWithDirectDomain_(
+        { canonicalDomain: '02_Finance_Legal', subLabel: 'Projects/Business' },
+        '07_Community_NonProfit',
+        { canonicalDomains: ['02_Finance_Legal', '07_Community_NonProfit'] }
+      )
+    ).toEqual({
+      canonicalDomain: '07_Community_NonProfit',
+      subLabel: 'Projects/Business',
+    })
+
+    // Built-in Projects/Business routing & customSublabelFolderMap override with distinct folders by name
+    const tagUpdates = []
+    const projDir = {
+      getId: () => 'proj-fld',
+      getName: () => 'Projects_Telemetry',
+      getFilesByName: () => iter([]),
+    }
+    const customProjDir = {
+      getId: () => 'custom-proj-fld',
+      getName: () => 'Custom_Projects',
+      getFilesByName: () => iter([]),
+    }
+    const commDir = {
+      getId: () => 'comm-fld',
+      getName: () => '07_Community_NonProfit',
+      getParents: () => iter([houseRoot]),
+      getFoldersByName: (n) => {
+        if (n === 'Projects_Telemetry') return iter([projDir])
+        if (n === 'Custom_Projects') return iter([customProjDir])
+        return iter([])
+      },
+      createFolder: (n) => ({
+        getId: () => 'created-' + n,
+        getName: () => n,
+        getParents: () => iter([commDir]),
+        getFilesByName: () => iter([]),
+      }),
+    }
+    projDir.getParents = () => iter([commDir])
+    customProjDir.getParents = () => iter([commDir])
+    houseRoot.getFoldersByName = (n) =>
+      iter(n === '07_Community_NonProfit' ? [commDir] : [])
+    let commMoveParent = commDir
+    const commUpload = {
+      getId: () => 'comm-up-1',
+      getName: () => 'raw_vendor.pdf',
+      getMimeType: () => 'application/pdf',
+      getLastUpdated: () => oldDate,
+      getParents: () => iter([commMoveParent]),
+      setName: jest.fn(),
+      moveTo: jest.fn((d) => {
+        commMoveParent = d
+      }),
+      getDescription: () => '',
+      setDescription: jest.fn(),
+    }
+    expect(
+      mod.completeFileFilingAndTagging_(
+        commUpload,
+        {
+          canonicalDomain: '02_Finance_Legal',
+          subLabel: 'Projects/Business',
+          organization: ['HB'],
+          title: 'Price List',
+          docDate: '2026-12-06',
+        },
+        'raw_vendor.pdf',
+        {
+          canonicalDomains: ['02_Finance_Legal', '07_Community_NonProfit'],
+          driveRootFolderId: 'house-root',
+        },
+        {
+          DriveApp: { getFolderById: () => houseRoot },
+          Drive: { Files: { update: (b, id) => tagUpdates.push({ b, id }) } },
+        },
+        propsMock
+      )
+    ).toBe(true)
+    expect(commMoveParent).toBe(projDir)
+    expect(tagUpdates[0].b.properties.ai_domain).toBe('07_Community_NonProfit')
+
+    let customParent = commDir
+    const customUpload = {
+      getId: () => 'comm-custom-1',
+      getName: () => 'custom_vendor.pdf',
+      getMimeType: () => 'application/pdf',
+      getLastUpdated: () => oldDate,
+      getParents: () => iter([customParent]),
+      setName: jest.fn(),
+      moveTo: jest.fn((d) => {
+        customParent = d
+      }),
+      getDescription: () => '',
+      setDescription: jest.fn(),
+    }
+    expect(
+      mod.autoFileInboxItem(
+        customUpload,
+        {
+          canonicalDomain: '07_Community_NonProfit',
+          subLabel: 'Projects/Business',
+          organization: ['HB'],
+          title: 'Custom Item',
+          docDate: '2026-12-06',
+        },
+        {
+          canonicalDomains: ['02_Finance_Legal', '07_Community_NonProfit'],
+          customSublabelFolderMap: { 'Projects/Business': 'Custom_Projects' },
+          driveRootFolderId: 'house-root',
+        },
+        { DriveApp: { getFolderById: () => houseRoot } }
+      )
+    ).toEqual({
+      moved: true,
+      domain: '07_Community_NonProfit',
+      subfolder: 'Custom_Projects',
+      fileName: '2026-12-06 - HB - Custom Item.pdf',
+    })
+    expect(customParent).toBe(customProjDir)
+
+    // Retry retains reconciled domain/subLabel even if setDescription fails on first retry attempt
+    const retryPropsStore = {
+      DRIVE_INGESTER_PENDING_TAGGING: JSON.stringify({
+        'comm-retry-1': {
+          originalName: 'raw_retry.pdf',
+          metadata: {
+            canonicalDomain: '02_Finance_Legal',
+            subLabel: 'Finance/Bills',
+            organization: ['HB'],
+            title: 'Retry Item',
+            docDate: '2026-12-06',
+          },
+        },
+      }),
+    }
+    const retryProps = {
+      getProperty: (k) => retryPropsStore[k] || null,
+      setProperty: (k, v) => {
+        retryPropsStore[k] = String(v)
+      },
+      deleteProperty: (k) => {
+        delete retryPropsStore[k]
+      },
+    }
+    let retryParent = commDir
+    let failDescOnce = true
+    const retryMovedFile = {
+      getId: () => 'comm-retry-1',
+      getName: () => 'raw_retry.pdf',
+      getMimeType: () => 'application/pdf',
+      getLastUpdated: () => oldDate,
+      getParents: () => iter([retryParent]),
+      setName: jest.fn(),
+      moveTo: jest.fn((d) => {
+        retryParent = d
+      }),
+      getDescription: () => '',
+      setDescription: jest.fn(() => {
+        if (failDescOnce) {
+          failDescOnce = false
+          throw new Error('transient desc write err')
+        }
+      }),
+    }
+    const retryConfig = {
+      canonicalDomains: ['02_Finance_Legal', '07_Community_NonProfit'],
+      driveRootFolderId: 'house-root',
+    }
+    const retryUpdates = []
+    expect(
+      mod.completeFileFilingAndTagging_(
+        retryMovedFile,
+        mod.readPendingTaggingMap_(retryProps)['comm-retry-1'].metadata,
+        'raw_retry.pdf',
+        retryConfig,
+        {
+          DriveApp: { getFolderById: () => houseRoot },
+          Drive: { Files: { update: (b, id) => retryUpdates.push({ b, id }) } },
+        },
+        retryProps
+      )
+    ).toBe(false)
+    expect(retryParent.getName()).toBe('Community_BOD')
+    const savedRetryMeta =
+      mod.readPendingTaggingMap_(retryProps)['comm-retry-1'].metadata
+    expect(savedRetryMeta.canonicalDomain).toBe('07_Community_NonProfit')
+    expect(savedRetryMeta.subLabel).toBe('Community/General')
+    expect(
+      mod.completeFileFilingAndTagging_(
+        retryMovedFile,
+        savedRetryMeta,
+        'raw_retry.pdf',
+        retryConfig,
+        {
+          DriveApp: { getFolderById: () => houseRoot },
+          Drive: { Files: { update: (b, id) => retryUpdates.push({ b, id }) } },
+        },
+        retryProps
+      )
+    ).toBe(true)
+    expect(retryUpdates[0].b.properties.ai_domain).toBe(
+      '07_Community_NonProfit'
+    )
+    expect(retryUpdates[0].b.properties.ai_sublabel).toBe('Community/General')
+    expect(mod.isInCanonicalFolderTree_(null, ['01_Household'])).toBe(false)
+
+    // Fail-closed when persisting reconciled pending metadata fails before move
+    let blockedMoveParent = commDir
+    const blockedMoveFile = {
+      getId: () => 'comm-block-1',
+      getName: () => 'raw_block.pdf',
+      getMimeType: () => 'application/pdf',
+      getLastUpdated: () => oldDate,
+      getParents: () => iter([blockedMoveParent]),
+      setName: jest.fn(),
+      moveTo: jest.fn(),
+      getDescription: () => '',
+      setDescription: jest.fn(),
+    }
+    const failWriteProps = {
+      getProperty: (k) =>
+        k === 'DRIVE_INGESTER_PENDING_TAGGING'
+          ? JSON.stringify({
+              'comm-block-1': {
+                originalName: 'raw_block.pdf',
+                metadata: {
+                  canonicalDomain: '02_Finance_Legal',
+                  subLabel: 'Finance/Bills',
+                  title: 'Blocked',
+                  docDate: '2026-12-06',
+                },
+              },
+            })
+          : null,
+      setProperty: () => {
+        throw new Error('quota err')
+      },
+    }
+    expect(
+      mod.completeFileFilingAndTagging_(
+        blockedMoveFile,
+        {
+          canonicalDomain: '02_Finance_Legal',
+          subLabel: 'Finance/Bills',
+          title: 'Blocked',
+          docDate: '2026-12-06',
+        },
+        'raw_block.pdf',
+        retryConfig,
+        {
+          DriveApp: { getFolderById: () => houseRoot },
+          Drive: { Files: { update: jest.fn() } },
+        },
+        failWriteProps
+      )
+    ).toBe(false)
+    expect(blockedMoveFile.moveTo).not.toHaveBeenCalled()
+
+    // Root/scope lookup failure during in-place filing propagates instead of tagging unnormalized file
+    const subTaxDir = {
+      getId: () => 'sub-tax-id',
+      getName: () => 'Taxes',
+      getParents: () => iter([commDir]),
+    }
+    const unnormalizedSubFile = {
+      getId: () => 'sub-err-1',
+      getName: () => 'raw_sub.pdf',
+      getMimeType: () => 'application/pdf',
+      getLastUpdated: () => oldDate,
+      getParents: () => iter([subTaxDir]),
+      setName: jest.fn(),
+      getDescription: () => '',
+      setDescription: jest.fn(),
+    }
+    expect(
+      mod.completeFileFilingAndTagging_(
+        unnormalizedSubFile,
+        {
+          canonicalDomain: '07_Community_NonProfit',
+          title: 'Err',
+          docDate: '2026-12-06',
+        },
+        'raw_sub.pdf',
+        {
+          canonicalDomains: ['07_Community_NonProfit'],
+          driveRootFolderId: 'house-root',
+        },
+        {
+          DriveApp: {
+            getFolderById: () => {
+              throw new Error('transient drive root error')
+            },
+          },
+          Drive: { Files: { update: jest.fn() } },
+        },
+        propsMock
+      )
+    ).toBe(false)
+    expect(unnormalizedSubFile.setDescription).not.toHaveBeenCalled()
+    expect(unnormalizedSubFile.setName).not.toHaveBeenCalled()
+
+    // Protected direct domain root refuses auto-file while excluded System_Archives keeps tagging-only recovery
+    const workProtectedDir = {
+      getId: () => 'work-prot-id',
+      getName: () => '06_Work_Career',
+      getParents: () => iter([houseRoot]),
+    }
+    const protectedWorkFile = {
+      getId: () => 'prot-work-1',
+      getName: () => 'offer.pdf',
+      getMimeType: () => 'application/pdf',
+      getLastUpdated: () => oldDate,
+      getParents: () => iter([workProtectedDir]),
+      setName: jest.fn(),
+      moveTo: jest.fn(),
+      getDescription: () => '',
+      setDescription: jest.fn(),
+    }
+    expect(
+      mod.autoFileInboxItem(
+        protectedWorkFile,
+        { canonicalDomain: '06_Work_Career', title: 'Offer' },
+        {
+          canonicalDomains: ['06_Work_Career'],
+          protectedExcludedFolders: ['06_Work_Career'],
+          driveRootFolderId: 'house-root',
+        },
+        { DriveApp: { getFolderById: () => houseRoot } }
+      )
+    ).toEqual({ moved: false, reason: 'excluded-folder' })
+    expect(
+      mod.executeDriveFilingOrInPlaceRename_(
+        protectedWorkFile,
+        { canonicalDomain: '06_Work_Career', title: 'Offer' },
+        {
+          canonicalDomains: ['06_Work_Career'],
+          protectedExcludedFolders: ['06_Work_Career'],
+          driveRootFolderId: 'house-root',
+        },
+        { DriveApp: { getFolderById: () => houseRoot } }
+      )
+    ).toEqual({
+      moved: false,
+      renamed: false,
+      reason: 'ineligible-for-in-place-rename',
+    })
+    const sysArchDir = {
+      getId: () => 'sys-arch-id',
+      getName: () => 'System_Archives',
+      getParents: () => iter([commDir]),
+    }
+    const sysArchPendingFile = {
+      getId: () => 'sys-pend-1',
+      getName: () => '2026-12-06 - Ops - Alert.pdf',
+      getMimeType: () => 'application/pdf',
+      getLastUpdated: () => oldDate,
+      getParents: () => iter([sysArchDir]),
+      setName: jest.fn(),
+      moveTo: jest.fn(),
+      getDescription: () => '',
+      setDescription: jest.fn(),
+    }
+    expect(
+      mod.completeFileFilingAndTagging_(
+        sysArchPendingFile,
+        { canonicalDomain: '07_Community_NonProfit', title: 'Alert' },
+        '2026-12-06 - Ops - Alert.pdf',
+        {
+          canonicalDomains: ['07_Community_NonProfit'],
+          excludedFolders: ['System_Archives'],
+        },
+        {
+          DriveApp: { getFolderById: () => houseRoot },
+          Drive: { Files: { update: jest.fn() } },
+        },
+        propsMock
+      )
+    ).toBe(true)
+    expect(sysArchPendingFile.setName).not.toHaveBeenCalled()
+    expect(sysArchPendingFile.moveTo).not.toHaveBeenCalled()
+    expect(sysArchPendingFile.setDescription).toHaveBeenCalled()
+
+    // Boundary rechecks in trashIfExactMd5DuplicateInFolder_ (trashed / moved parent / excluded folder)
+    const liveOtherDir = { getId: () => 'other-dir', getName: () => 'Taxes' }
+    const movedMidCheckFile = {
+      getId: () => 'dup-moved-1',
+      getName: () => 'moved.pdf',
+      getParents: () => iter([liveOtherDir]),
+      setTrashed: jest.fn(),
+    }
+    expect(
+      mod.trashIfExactMd5DuplicateInFolder_(
+        movedMidCheckFile,
+        'orig-dir',
+        {
+          Drive: {
+            Files: {
+              get: () => ({
+                id: 'dup-moved-1',
+                md5Checksum: md5Dry,
+                size: '42',
+                parents: ['orig-dir'],
+                trashed: false,
+              }),
+              list: () => ({
+                files: [{ id: 'twin-other', md5Checksum: md5Dry, size: '42' }],
+              }),
+            },
+          },
+        },
+        { expectedParentId: 'orig-dir' }
+      )
+    ).toBe(false)
+    expect(
+      mod.trashIfExactMd5DuplicateInFolder_(
+        movedMidCheckFile,
+        'orig-dir',
+        {
+          Drive: {
+            Files: {
+              get: () => ({
+                id: 'dup-moved-1',
+                md5Checksum: md5Dry,
+                size: '42',
+                parents: ['other-dir'],
+                trashed: false,
+              }),
+              list: () => ({
+                files: [{ id: 'twin-other', md5Checksum: md5Dry, size: '42' }],
+              }),
+            },
+          },
+        },
+        { expectedParentId: 'orig-dir' }
+      )
+    ).toBe(false)
+    const excludedMidCheckFile = {
+      getId: () => 'dup-excl-1',
+      getName: () => 'excl.pdf',
+      getParents: () =>
+        iter([
+          {
+            getId: () => 'sys-arch-id',
+            getName: () => 'System_Archives',
+            getParents: () => iter([]),
+          },
+        ]),
+      setTrashed: jest.fn(),
+    }
+    expect(
+      mod.trashIfExactMd5DuplicateInFolder_(
+        excludedMidCheckFile,
+        'sys-arch-id',
+        {
+          Drive: {
+            Files: {
+              get: () => ({
+                id: 'dup-excl-1',
+                md5Checksum: md5Dry,
+                size: '42',
+                trashed: false,
+              }),
+              list: () => ({
+                files: [{ id: 'twin-other', md5Checksum: md5Dry, size: '42' }],
+              }),
+            },
+          },
+        },
+        {
+          expectedParentId: 'sys-arch-id',
+          config: { excludedFolders: ['System_Archives'] },
+        }
+      )
+    ).toBe(false)
+    expect(movedMidCheckFile.setTrashed).not.toHaveBeenCalled()
+    expect(excludedMidCheckFile.setTrashed).not.toHaveBeenCalled()
+
+    // Boundary check aborts when final verify after 2nd twin scan detects trashed=true
+    let finalGetCalls = 0
+    const finalRaceFile = {
+      getId: () => 'dup-final-race',
+      getName: () => 'race.pdf',
+      getParents: () =>
+        iter([{ getId: () => 'orig-dir', getName: () => 'Bills' }]),
+      setTrashed: jest.fn(),
+    }
+    expect(
+      mod.trashIfExactMd5DuplicateInFolder_(
+        finalRaceFile,
+        'orig-dir',
+        {
+          Drive: {
+            Files: {
+              get: () => {
+                finalGetCalls++
+                return {
+                  id: 'dup-final-race',
+                  md5Checksum: md5Dry,
+                  size: '42',
+                  parents: ['orig-dir'],
+                  trashed: finalGetCalls >= 3,
+                }
+              },
+              list: () => ({
+                files: [{ id: 'twin-other', md5Checksum: md5Dry, size: '42' }],
+              }),
+            },
+          },
+        },
+        { expectedParentId: 'orig-dir' }
+      )
+    ).toBe(false)
+    expect(finalRaceFile.setTrashed).not.toHaveBeenCalled()
+
+    // Post-recheck changed twin stops MD5 trashing
+    let twinListCalls = 0
+    const twinChangedFile = {
+      getId: () => 'dup-race-1',
+      getName: () => 'dup.pdf',
+      setTrashed: jest.fn(),
+    }
+    expect(
+      mod.trashIfExactMd5DuplicateInFolder_(twinChangedFile, 'fld-race', {
+        Drive: {
+          Files: {
+            get: () => ({ id: 'dup-race-1', md5Checksum: md5Dry, size: '42' }),
+            list: () => {
+              twinListCalls++
+              return {
+                files:
+                  twinListCalls === 1
+                    ? [{ id: 'twin-other', md5Checksum: md5Dry, size: '42' }]
+                    : [],
+              }
+            },
+          },
+        },
+      })
+    ).toBe(false)
+    expect(twinChangedFile.setTrashed).not.toHaveBeenCalled()
+
+    // Loose upload slot reservation & same-folder 00_Inbox dedup
+    delete runnerProps.DRIVE_INGESTER_CONTINUATION_TOKEN
+    delete runnerProps.DRIVE_INGESTER_PENDING_TAGGING
+    global.getDriveIngesterConfig = () => ({
+      geminiApiKey: 'key-123',
+      geminiModels: ['gemini-3.1-flash-lite'],
+      canonicalDomains: ['02_Finance_Legal'],
+      inboxFolderName: '00_Inbox',
+      noteLogSharding: 'quarterly',
+      cleanupDryRun: false,
+      maxCleanupTrashPerRun: 10,
+      cleanupMinAgeMinutes: 2,
+      ingestTabularContent: false,
+    })
+    let rootParent = rootDir
+    const tenInboxPdfs = Array.from({ length: 10 }, (_, idx) => {
+      let curParent = inboxFolder
+      return {
+        getId: () => 'burst-inb-' + idx,
+        getName: () => 'burst_' + idx + '.pdf',
+        getMimeType: () => 'application/pdf',
+        getSize: () => 50,
+        getBlob: () => ({ getBytes: () => [idx] }),
+        getLastUpdated: () => oldDate,
+        getUrl: () => 'https://drive.google.com/file/d/burst-' + idx,
+        isTrashed: () => false,
+        getDescription: () => '',
+        setDescription: jest.fn(),
+        getParents: () => iter([curParent]),
+        moveTo: jest.fn((d) => {
+          curParent = d
+        }),
+        setName: jest.fn(),
+        setTrashed: jest.fn(),
+      }
+    })
+    const loosePriorityPdf = {
+      getId: () => 'loose-priority-1',
+      getName: () => 'loose_priority.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 50,
+      getBlob: () => ({ getBytes: () => [99] }),
+      getLastUpdated: () => oldDate,
+      getUrl: () => 'https://drive.google.com/file/d/loose-priority-1',
+      isTrashed: () => false,
+      getDescription: () => '',
+      setDescription: jest.fn(),
+      getParents: () => iter([rootParent]),
+      moveTo: jest.fn((d) => {
+        rootParent = d
+      }),
+      setName: jest.fn(),
+      setTrashed: jest.fn(),
+    }
+    const inboxDupTwinA = {
+      getId: () => 'inb-same-a',
+      getName: () => 'same_a.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 42,
+      getLastUpdated: () => oldDate,
+      getDescription: () => '',
+      getParents: () => iter([inboxFolder]),
+      setTrashed: jest.fn(),
+    }
+    global.Drive = {
+      Files: {
+        get: jest.fn((id) =>
+          id === 'inb-same-a'
+            ? { id, md5Checksum: md5Dry, size: '42' }
+            : { id, md5Checksum: '', size: '0' }
+        ),
+        list: jest.fn(({ q }) =>
+          String(q).includes("'inb-fld'")
+            ? { files: [{ id: 'inb-same-b', md5Checksum: md5Dry, size: '42' }] }
+            : { files: [] }
+        ),
+        update: jest.fn(),
+      },
+    }
+    inboxFolder.searchFiles = jest.fn(() =>
+      iter([inboxDupTwinA, ...tenInboxPdfs])
+    )
+    global.DriveApp.searchFiles = jest.fn((q) =>
+      String(q).includes("'root-fld'") ? iter([loosePriorityPdf]) : iter([])
+    )
+    processDriveFilesWithAiIngester()
+    expect(inboxDupTwinA.setTrashed).toHaveBeenCalledWith(true)
+    expect(loosePriorityPdf.moveTo).toHaveBeenCalled()
+    expect(tenInboxPdfs[8].moveTo).toHaveBeenCalled()
+    expect(tenInboxPdfs[9].moveTo).not.toHaveBeenCalled()
+
+    // Combined Pass 1 priority inspection cap (50) prevents inbox tail from pushing total past 50
+    const firstEightPdfs = Array.from({ length: 8 }, (_, idx) => {
+      let p = inboxFolder
+      return {
+        getId: () => 'cap-inb-' + idx,
+        getName: () => 'cap_' + idx + '.pdf',
+        getMimeType: () => 'application/pdf',
+        getSize: () => 50,
+        getBlob: () => ({ getBytes: () => [idx] }),
+        getLastUpdated: () => oldDate,
+        getUrl: () => 'https://drive.google.com/file/d/cap-' + idx,
+        isTrashed: () => false,
+        getDescription: () => '',
+        setDescription: jest.fn(),
+        getParents: () => iter([p]),
+        moveTo: jest.fn((d) => {
+          p = d
+        }),
+        setName: jest.fn(),
+      }
+    })
+    const ninthTailPdf = {
+      getId: () => 'cap-tail-9',
+      getName: () => 'tail.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 50,
+      getLastUpdated: () => oldDate,
+      getDescription: () => '[AI_INDEXED]',
+      getParents: () => iter([inboxFolder]),
+      moveTo: jest.fn(),
+    }
+    const fortyTwoSkippedLoose = Array.from({ length: 42 }, (_, idx) => ({
+      getId: () => 'loose-skip-' + idx,
+      getName: () => 'skip_' + idx + '.pdf',
+      getMimeType: () => 'application/pdf',
+      getDescription: () => '[AI_INDEXED]',
+      getParents: () => iter([rootDir]),
+    }))
+    inboxFolder.searchFiles = jest.fn(() =>
+      iter([...firstEightPdfs, ninthTailPdf])
+    )
+    global.DriveApp.searchFiles = jest.fn((q) =>
+      String(q).includes("'root-fld'") ? iter(fortyTwoSkippedLoose) : iter([])
+    )
+    const logSpyCap = jest.spyOn(console, 'log')
+    processDriveFilesWithAiIngester()
+    expect(logSpyCap).toHaveBeenCalledWith(
+      expect.stringContaining('Inspected 50 file(s), Tagged 8 document(s).')
+    )
+    logSpyCap.mockRestore()
+
+    // Fresh per-candidate scope verification prevents stale cached canonical folder from cleaning moved folder
+    let finParentDir = rootDir
+    const dynamicFinDir = {
+      getId: () => 'dyn-fin-id',
+      getName: () => '02_Finance_Legal',
+      getParents: () => iter([finParentDir]),
+      getFoldersByName: () => iter([]),
+    }
+    const externalOtherRoot = {
+      getId: () => 'external-root',
+      getName: () => 'External_Shared',
+      getParents: () => iter([]),
+    }
+    const movedSubDir = {
+      getId: () => 'moved-sub-id',
+      getName: () => 'Taxes',
+      getParents: () => iter([dynamicFinDir]),
+    }
+    const cand1 = {
+      getId: () => 'dyn-c1',
+      getName: () => '2026-12-06 - Acme - First.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 50,
+      getLastUpdated: () => oldDate,
+      getDescription: () => '[AI_INDEXED]',
+      getParents: () => iter([movedSubDir]),
+      setTrashed: jest.fn(),
+    }
+    const cand2 = {
+      getId: () => 'dyn-c2',
+      getName: () => 'stale_zero.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 0,
+      getLastUpdated: () => oldDate,
+      getDescription: () => '',
+      getParents: () => iter([movedSubDir]),
+      setTrashed: jest.fn(),
+    }
+    global.getDriveIngesterConfig = () => ({
+      geminiApiKey: 'key-123',
+      canonicalDomains: ['02_Finance_Legal'],
+      driveRootFolderId: 'root-fld',
+      inboxFolderName: '00_Inbox',
+      cleanupMinAgeMinutes: 2,
+    })
+    inboxFolder.searchFiles = jest.fn(() => iter([]))
+    global.DriveApp.searchFiles = jest.fn((q) => {
+      if (String(q).includes("'root-fld'")) return iter([])
+      return {
+        idx: 0,
+        hasNext() {
+          return this.idx < 2
+        },
+        next() {
+          if (this.idx === 1) finParentDir = externalOtherRoot
+          return this.idx++ === 0 ? cand1 : cand2
+        },
+        getContinuationToken: () => 'tok',
+      }
+    })
+    processDriveFilesWithAiIngester()
+    expect(cand2.setTrashed).not.toHaveBeenCalled()
+  })
+})
