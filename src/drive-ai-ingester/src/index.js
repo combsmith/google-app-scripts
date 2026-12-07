@@ -489,8 +489,21 @@ const TABULAR_REDACTION_RULES_ = [
     replacement: '[REDACTED_SECRET]',
   },
   {
+    pattern:
+      /\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,4}\b/g,
+    replacement: '[REDACTED_EMAIL]',
+  },
+  {
     pattern: /\b\d{3}[ -]\d{2}[ -]\d{4}\b/g,
     replacement: '[REDACTED_SSN]',
+  },
+  {
+    pattern: /\b\d{2}-\d{7}\b/g,
+    replacement: '[REDACTED_EIN]',
+  },
+  {
+    pattern: /\b\d{3}[ -]\d{3}[ -]\d{4}\b/g,
+    replacement: '[REDACTED_PHONE]',
   },
   {
     pattern: /\b\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{1,7}\b/g,
@@ -501,7 +514,7 @@ const TABULAR_REDACTION_RULES_ = [
     replacement: '[REDACTED_CARD]',
   },
   {
-    pattern: /\b\d{13,19}\b/g,
+    pattern: /\b\d{9,19}\b/g,
     replacement: '[REDACTED_NUMBER]',
   },
 ]
@@ -522,14 +535,22 @@ function isFileOldEnoughForCleanup_(file, minAgeMinutes, nowMs) {
       : Number(minAgeMinutes)
   const effectiveMinutes = Number.isNaN(rawMinutes) ? 2 : rawMinutes
   if (effectiveMinutes <= 0) return true
-  if (!file || typeof file.getLastUpdated !== 'function') return true
-  const updated = file.getLastUpdated()
-  if (!(updated instanceof Date) || Number.isNaN(updated.getTime())) {
-    return true
+  if (!file || typeof file.getLastUpdated !== 'function') return false
+  try {
+    const updated = file.getLastUpdated()
+    if (!(updated instanceof Date) || Number.isNaN(updated.getTime())) {
+      return false
+    }
+    const refNowMs =
+      typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now()
+    return refNowMs - updated.getTime() >= effectiveMinutes * 60000
+  } catch (e) {
+    console.warn(
+      '[isFileOldEnoughForCleanup_] Could not read lastUpdated timestamp: ' +
+        e.message
+    )
+    return false
   }
-  const refNowMs =
-    typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now()
-  return refNowMs - updated.getTime() >= effectiveMinutes * 60000
 }
 
 function extractTabularContentText_(
@@ -557,7 +578,7 @@ function extractTabularContentText_(
 function extractFileContentText(file, services, options) {
   const { DocumentApp, MimeType } = services || {}
   const withStatus = Boolean(options && options.withStatus)
-  const ingestTabular = !options || options.ingestTabularContent !== false
+  const ingestTabular = Boolean(options?.ingestTabularContent)
   const fallbackName =
     file && typeof file.getName === 'function' ? file.getName() : ''
   let text = fallbackName
@@ -828,6 +849,7 @@ function trashIfExactMd5DuplicateInFolder_(file, folderId, services, options) {
     }
     const label = typeof file.getName === 'function' ? file.getName() : fileId
     if (options?.dryRun) {
+      options.wouldTrash = true
       console.log(
         '[DRY_RUN] [processDriveFilesWithAiIngester] Would trash exact MD5 duplicate upload: ' +
           label
@@ -1672,6 +1694,70 @@ function normalizeManualCanonicalFileInPlace_(
   return { moved: false, renamed: true, fileName: finalName }
 }
 
+function resolveAutoFileDestFolder_(
+  driveApp,
+  config,
+  targetDomain,
+  targetSubfolder,
+  dryRun
+) {
+  if (dryRun) {
+    const root = resolveConfiguredRootFolder_(config, driveApp)
+    const domainFolder = findChildFolder_(root, targetDomain)
+    return findChildFolder_(domainFolder, targetSubfolder)
+  }
+  let root = config?.driveRootFolderId
+    ? driveApp.getFolderById(config.driveRootFolderId)
+    : driveApp.getRootFolder()
+  if (!config?.driveRootFolderId && config?.driveRootFolderName) {
+    root = getOrCreateFolder_(root, config.driveRootFolderName)
+  }
+  const domainFolder = getOrCreateFolder_(root, targetDomain)
+  return getOrCreateFolder_(domainFolder, targetSubfolder)
+}
+
+function applyOrPreviewAutoFileMove_(
+  file,
+  destFolder,
+  targetDomain,
+  targetSubfolder,
+  finalName,
+  dryRun
+) {
+  const currentName = typeof file.getName === 'function' ? file.getName() : ''
+  if (dryRun) {
+    console.log(
+      '[DRY_RUN] [autoFileInboxItem] Would move "' +
+        currentName +
+        '" -> ' +
+        targetDomain +
+        '/' +
+        targetSubfolder +
+        '/' +
+        finalName
+    )
+    return {
+      moved: false,
+      dryRun: true,
+      domain: targetDomain,
+      subfolder: targetSubfolder,
+      wouldMoveTo: finalName,
+    }
+  }
+  if (finalName !== currentName && typeof file.setName === 'function') {
+    file.setName(finalName)
+  }
+  if (typeof file.moveTo === 'function') {
+    file.moveTo(destFolder)
+  }
+  return {
+    moved: true,
+    domain: targetDomain,
+    subfolder: targetSubfolder,
+    fileName: finalName,
+  }
+}
+
 /**
  * If a file sits directly inside `config.inboxFolderName` (`00_Inbox`), Drive root, or a
  * canonical domain root (`01`–`07`), renames it to the canonical format (with `(v2)`
@@ -1719,39 +1805,36 @@ function autoFileInboxItem(file, metadata, config, services) {
     config
   )
 
-  let root = config?.driveRootFolderId
-    ? driveApp.getFolderById(config.driveRootFolderId)
-    : driveApp.getRootFolder()
-  if (!config?.driveRootFolderId && config?.driveRootFolderName) {
-    root = getOrCreateFolder_(root, config.driveRootFolderName)
-  }
-  const domainFolder = getOrCreateFolder_(root, targetDomain)
-  const destFolder = getOrCreateFolder_(domainFolder, targetSubfolder)
+  const dryRun = Boolean(config?.cleanupDryRun)
+  const destFolder = resolveAutoFileDestFolder_(
+    driveApp,
+    config,
+    targetDomain,
+    targetSubfolder,
+    dryRun
+  )
 
-  const baseInputName = (metadata && metadata.originalName) || file.getName()
+  const baseInputName = metadata?.originalName || file.getName()
   const desiredName = computeTargetDriveFilename_(
     file,
     baseInputName,
     metadata,
     services
   )
-  const finalName = resolveCollisionName_(destFolder, desiredName)
+  const finalName = destFolder
+    ? resolveCollisionName_(destFolder, desiredName)
+    : desiredName
   if (!finalName) {
     return { moved: false, reason: 'collision-cap-exhausted' }
   }
-  if (finalName !== file.getName() && typeof file.setName === 'function') {
-    file.setName(finalName)
-  }
-  if (typeof file.moveTo === 'function') {
-    file.moveTo(destFolder)
-  }
-
-  return {
-    moved: true,
-    domain: targetDomain,
-    subfolder: targetSubfolder,
-    fileName: finalName,
-  }
+  return applyOrPreviewAutoFileMove_(
+    file,
+    destFolder,
+    targetDomain,
+    targetSubfolder,
+    finalName,
+    dryRun
+  )
 }
 
 /**
@@ -2320,6 +2403,35 @@ function resolveFileLabelForLog_(file, fallbackName) {
   return (typeof file.getName === 'function' && file.getName()) || fallbackName
 }
 
+function runDryRunFilingPreview_(
+  file,
+  metadata,
+  originalNameBeforeMove,
+  config,
+  services
+) {
+  const mime = typeof file.getMimeType === 'function' ? file.getMimeType() : ''
+  const normalizedMeta = normalizeIngestionMetadata_(
+    metadata,
+    file,
+    mime,
+    services
+  )
+  const savedOriginal =
+    originalNameBeforeMove ||
+    (typeof file.getName === 'function' ? file.getName() : '')
+  const filingMeta = savedOriginal
+    ? Object.assign({}, normalizedMeta, { originalName: savedOriginal })
+    : normalizedMeta
+  const preview = executeDriveFilingOrInPlaceRename_(
+    file,
+    filingMeta,
+    config,
+    services
+  )
+  return Boolean(preview?.dryRun)
+}
+
 function completeFileFilingAndTagging_(
   file,
   metadata,
@@ -2328,6 +2440,18 @@ function completeFileFilingAndTagging_(
   services,
   props
 ) {
+  if (
+    config?.cleanupDryRun &&
+    runDryRunFilingPreview_(
+      file,
+      metadata,
+      originalNameBeforeMove,
+      config,
+      services
+    )
+  ) {
+    return false
+  }
   const fileId = typeof file.getId === 'function' ? file.getId() : ''
   let pendingMap = {}
   try {

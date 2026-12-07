@@ -115,7 +115,7 @@ function getDriveIngesterConfig() {
   var ingestTabularContent =
     String(getProp('INGEST_TABULAR_CONTENT') || '')
       .trim()
-      .toLowerCase() !== 'false'
+      .toLowerCase() === 'true'
 
   return {
     geminiApiKey: getProp('GEMINI_API_KEY') || '',

@@ -561,7 +561,7 @@ describe('config and gitHubSync validation', () => {
     expect(config.cleanupDryRun).toBe(false)
     expect(config.maxCleanupTrashPerRun).toBe(10)
     expect(config.cleanupMinAgeMinutes).toBe(2)
-    expect(config.ingestTabularContent).toBe(true)
+    expect(config.ingestTabularContent).toBe(false)
 
     global.PropertiesService = {
       getScriptProperties: () => ({
@@ -570,7 +570,7 @@ describe('config and gitHubSync validation', () => {
           if (k === 'DRIVE_INGESTER_CLEANUP_DRY_RUN') return 'TRUE'
           if (k === 'MAX_CLEANUP_TRASH_PER_RUN') return '99'
           if (k === 'CLEANUP_MIN_AGE_MINUTES') return '0'
-          if (k === 'INGEST_TABULAR_CONTENT') return 'False'
+          if (k === 'INGEST_TABULAR_CONTENT') return 'TRUE'
           return null
         },
       }),
@@ -580,7 +580,7 @@ describe('config and gitHubSync validation', () => {
     expect(configOverrides.cleanupDryRun).toBe(true)
     expect(configOverrides.maxCleanupTrashPerRun).toBe(50)
     expect(configOverrides.cleanupMinAgeMinutes).toBe(0)
-    expect(configOverrides.ingestTabularContent).toBe(false)
+    expect(configOverrides.ingestTabularContent).toBe(true)
     expect(console.warn).toHaveBeenCalled()
 
     global.PropertiesService = {
@@ -588,6 +588,7 @@ describe('config and gitHubSync validation', () => {
         getProperty: (k) => {
           if (k === 'MAX_CLEANUP_TRASH_PER_RUN') return '0'
           if (k === 'CLEANUP_MIN_AGE_MINUTES') return '-3'
+          if (k === 'INGEST_TABULAR_CONTENT') return 'false'
           return null
         },
       }),
@@ -595,6 +596,7 @@ describe('config and gitHubSync validation', () => {
     const configLowClamped = getDriveIngesterConfig()
     expect(configLowClamped.maxCleanupTrashPerRun).toBe(1)
     expect(configLowClamped.cleanupMinAgeMinutes).toBe(0)
+    expect(configLowClamped.ingestTabularContent).toBe(false)
 
     global.PropertiesService = {
       getScriptProperties: () => ({
@@ -3885,9 +3887,20 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
           getMimeType: () => 'text/csv',
           getBlob: () => ({ getDataAsString: () => 'a,b,1' }),
         },
-        { MimeType }
+        { MimeType },
+        { ingestTabularContent: true }
       )
     ).toBe('a,b,1')
+    expect(
+      mod.extractFileContentText(
+        {
+          getName: () => 'sheet.csv',
+          getMimeType: () => 'text/csv',
+          getBlob: () => ({ getDataAsString: () => 'a,b,1' }),
+        },
+        { MimeType }
+      )
+    ).toBe('sheet.csv')
 
     const docxFile = {
       getName: () => 'contract.docx',
@@ -3987,48 +4000,60 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
       '<c r="E1"><f>SUM(A1:D1)</f><v>145.67</v></c>' +
       '</row></sheetData></worksheet>'
     expect(
-      mod.extractFileContentText(xlsxFile, {
-        MimeType,
-        Utilities: {
-          unzip: () => [
-            {
-              getName: () => 'xl/sharedStrings.xml',
-              getDataAsString: () => xlsxSharedXml,
-            },
-            {
-              getName: () => 'xl/worksheets/sheet1.xml',
-              getDataAsString: () => xlsxSheetXml,
-            },
-          ],
+      mod.extractFileContentText(
+        xlsxFile,
+        {
+          MimeType,
+          Utilities: {
+            unzip: () => [
+              {
+                getName: () => 'xl/sharedStrings.xml',
+                getDataAsString: () => xlsxSharedXml,
+              },
+              {
+                getName: () => 'xl/worksheets/sheet1.xml',
+                getDataAsString: () => xlsxSheetXml,
+              },
+            ],
+          },
         },
-      })
+        { ingestTabularContent: true }
+      )
     ).toBe('Vendor Spire Energy March Bill 145.67')
     expect(
-      mod.extractFileContentText(xlsxFile, {
-        MimeType,
-        Utilities: {
-          unzip: () => [
-            {
-              getName: () => 'xl/sharedStrings.xml',
-              getDataAsString: () => xlsxSharedXml,
-            },
-          ],
+      mod.extractFileContentText(
+        xlsxFile,
+        {
+          MimeType,
+          Utilities: {
+            unzip: () => [
+              {
+                getName: () => 'xl/sharedStrings.xml',
+                getDataAsString: () => xlsxSharedXml,
+              },
+            ],
+          },
         },
-      })
+        { ingestTabularContent: true }
+      )
     ).toBe('Vendor Spire Energy')
     expect(
-      mod.extractFileContentText(xlsxFile, {
-        MimeType,
-        Utilities: {
-          unzip: () => [
-            {
-              getName: () => 'xl/worksheets/sheet1.xml',
-              getDataAsString: () =>
-                '<worksheet><sheetData><row><c r="A1" t="s"><v>99</v></c><c r="B1" t="s"></c></row></sheetData></worksheet>',
-            },
-          ],
+      mod.extractFileContentText(
+        xlsxFile,
+        {
+          MimeType,
+          Utilities: {
+            unzip: () => [
+              {
+                getName: () => 'xl/worksheets/sheet1.xml',
+                getDataAsString: () =>
+                  '<worksheet><sheetData><row><c r="A1" t="s"><v>99</v></c><c r="B1" t="s"></c></row></sheetData></worksheet>',
+              },
+            ],
+          },
         },
-      })
+        { ingestTabularContent: true }
+      )
     ).toBe('budget.xlsx')
     expect(mod.findXmlTagBlock_('<sheetData>', 'c', 0)).toBeNull()
     expect(mod.findXmlTagBlock_('<cell><c r="A1">ok</c>', 'c', 0).inner).toBe(
@@ -5025,6 +5050,7 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
       getId: () => 'sc-broken',
       getName: () => 'Broken Shortcut',
       getMimeType: () => 'application/vnd.google-apps.shortcut',
+      getLastUpdated: () => new Date('2026-12-06T12:00:00Z'),
       getDescription: () => '',
       getParents: () => iter([inboxDir]),
       setTrashed: jest.fn(),
@@ -5069,6 +5095,7 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
       getName: () => 'broken_scan.pdf',
       getMimeType: () => 'application/pdf',
       getSize: () => 0,
+      getLastUpdated: () => new Date('2026-12-06T12:00:00Z'),
       getDescription: () => '',
       getParents: () => iter([taxesDir]),
       setTrashed: jest.fn(),
@@ -5078,6 +5105,7 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
       getName: () => 'already_here.pdf',
       getMimeType: () => 'application/pdf',
       getSize: () => 128,
+      getLastUpdated: () => new Date('2026-12-06T12:00:00Z'),
       getDescription: () => '',
       getParents: () => iter([taxesDir]),
       setTrashed: jest.fn(),
@@ -5302,18 +5330,32 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
     )
   })
 
-  test('safety guards enforce cleanup age threshold, dryRun mode, per-run trash cap, and tabular redaction/opt-out', () => {
+  test('safety guards enforce cleanup age threshold, dryRun mode, per-run trash cap, and tabular redaction/opt-in', () => {
     const fixedNow = Date.parse('2026-12-06T12:10:00Z')
-    expect(mod.isFileOldEnoughForCleanup_(null, 2, fixedNow)).toBe(true)
-    expect(mod.isFileOldEnoughForCleanup_({}, undefined, fixedNow)).toBe(true)
-    expect(mod.isFileOldEnoughForCleanup_({}, Number.NaN, fixedNow)).toBe(true)
+    // Fail closed when minAgeMinutes > 0 and timestamp is missing, throwing, or invalid
+    expect(mod.isFileOldEnoughForCleanup_(null, 2, fixedNow)).toBe(false)
+    expect(mod.isFileOldEnoughForCleanup_({}, undefined, fixedNow)).toBe(false)
+    expect(mod.isFileOldEnoughForCleanup_({}, Number.NaN, fixedNow)).toBe(false)
+    expect(
+      mod.isFileOldEnoughForCleanup_(
+        {
+          getLastUpdated: () => {
+            throw new Error('timestamp err')
+          },
+        },
+        2,
+        fixedNow
+      )
+    ).toBe(false)
     expect(
       mod.isFileOldEnoughForCleanup_(
         { getLastUpdated: () => new Date('invalid') },
         2,
         fixedNow
       )
-    ).toBe(true)
+    ).toBe(false)
+    // Explicitly setting minAgeMinutes <= 0 allows immediate cleanup even without timestamp
+    expect(mod.isFileOldEnoughForCleanup_({}, 0, fixedNow)).toBe(true)
     expect(
       mod.isFileOldEnoughForCleanup_(
         { getLastUpdated: () => new Date(fixedNow - 60000) },
@@ -5346,22 +5388,33 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
     const secretA = 'AIza' + 'FakeToken01234567890'
     const secretB = 'ghp_' + 'FakeToken01234567890'
     const secretC = 'sk-' + 'FakeToken01234567890'
+    const emailVal = ['alice.person', 'example.org'].join('@')
     const ssnVal = ['123', '45', '6789'].join('-')
+    const einVal = ['12', '3456789'].join('-')
+    const phoneVal = ['555', '234', '5678'].join('-')
     const cardFour = ['4111', '2222', '3333', '4444'].join(' ')
     const cardAmex = ['3782', '822463', '10005'].join('-')
+    const routingVal = '062000019'
     const acctLong = '1234567890123456'
     const redacted = mod.redactSensitiveTabularText_(
-      `k=${secretA} ${secretB} ${secretC} ssn=${ssnVal} c=${cardFour} ${cardAmex} a=${acctLong} inv=12345`
+      `k=${secretA} ${secretB} ${secretC} e=${emailVal} ssn=${ssnVal} ein=${einVal} p=${phoneVal} c=${cardFour} ${cardAmex} r=${routingVal} a=${acctLong} inv=12345`
     )
     expect(redacted).not.toContain(secretA)
     expect(redacted).not.toContain(secretB)
     expect(redacted).not.toContain(secretC)
+    expect(redacted).not.toContain(emailVal)
     expect(redacted).not.toContain(ssnVal)
+    expect(redacted).not.toContain(einVal)
+    expect(redacted).not.toContain(phoneVal)
     expect(redacted).not.toContain(cardFour)
     expect(redacted).not.toContain(cardAmex)
+    expect(redacted).not.toContain(routingVal)
     expect(redacted).not.toContain(acctLong)
     expect(redacted).toContain('[REDACTED_SECRET]')
+    expect(redacted).toContain('[REDACTED_EMAIL]')
     expect(redacted).toContain('[REDACTED_SSN]')
+    expect(redacted).toContain('[REDACTED_EIN]')
+    expect(redacted).toContain('[REDACTED_PHONE]')
     expect(redacted).toContain('[REDACTED_CARD]')
     expect(redacted).toContain('[REDACTED_NUMBER]')
     expect(redacted).toContain('inv=12345')
@@ -5373,15 +5426,19 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
         getDataAsString: () => `ssn,${ssnVal}\n` + 'x'.repeat(2000),
       }),
     }
-    const optedOutCsv = mod.extractFileContentText(
+    expect(mod.extractFileContentText(csvFile, { MimeType })).toBe('budget.csv')
+    expect(
+      mod.extractFileContentText(
+        csvFile,
+        { MimeType },
+        { ingestTabularContent: false }
+      )
+    ).toBe('budget.csv')
+    const redactedCsv = mod.extractFileContentText(
       csvFile,
       { MimeType },
-      {
-        ingestTabularContent: false,
-      }
+      { ingestTabularContent: true }
     )
-    expect(optedOutCsv).toBe('budget.csv')
-    const redactedCsv = mod.extractFileContentText(csvFile, { MimeType })
     expect(redactedCsv).toContain('[REDACTED_SSN]')
     expect(redactedCsv).toHaveLength(1500)
 
@@ -5404,11 +5461,10 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
       getBlob: () => ({ type: 'xlsx' }),
     }
     expect(
-      mod.extractFileContentText(
-        xlsxFile,
-        { MimeType, Utilities: { unzip: xlsxUnzip } },
-        { ingestTabularContent: false }
-      )
+      mod.extractFileContentText(xlsxFile, {
+        MimeType,
+        Utilities: { unzip: xlsxUnzip },
+      })
     ).toBe('ledger.xlsx')
     expect(xlsxUnzip).not.toHaveBeenCalled()
     expect(
@@ -5467,6 +5523,7 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
       setTrashed: jest.fn(),
     }
     const md5Dry = 'd'.repeat(32)
+    const dryDupOpts = { dryRun: true }
     expect(
       mod.trashIfExactMd5DuplicateInFolder_(
         dryDup,
@@ -5481,9 +5538,10 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
             },
           },
         },
-        { dryRun: true }
+        dryDupOpts
       )
     ).toBe(false)
+    expect(dryDupOpts.wouldTrash).toBe(true)
     expect(dryDup.setTrashed).not.toHaveBeenCalled()
 
     let rootDir
@@ -5496,6 +5554,8 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
       getId: () => 'fin-fld',
       getName: () => '02_Finance_Legal',
       getParents: () => iter([rootDir]),
+      getFoldersByName: (n) => iter(n === 'Taxes' ? [taxFolder] : []),
+      createFolder: jest.fn(),
     }
     taxFolder.getParents = () => iter([finFolder])
     const inboxFolder = {
@@ -5506,8 +5566,81 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
     rootDir = {
       getId: () => 'root-fld',
       getName: () => 'My Drive',
-      getFoldersByName: (n) => iter(n === '00_Inbox' ? [inboxFolder] : []),
+      getFoldersByName: (n) =>
+        iter(
+          n === '00_Inbox'
+            ? [inboxFolder]
+            : n === '02_Finance_Legal'
+              ? [finFolder]
+              : []
+        ),
+      createFolder: jest.fn(),
     }
+
+    // autoFileInboxItem in cleanupDryRun mode neither creates folders nor moves/renames
+    const dryInboxFile = {
+      getId: () => 'inb-dry',
+      getName: () => 'scan01.pdf',
+      getMimeType: () => 'application/pdf',
+      getLastUpdated: () => new Date('2026-12-06T12:00:00Z'),
+      getParents: () => iter([inboxFolder]),
+      setName: jest.fn(),
+      moveTo: jest.fn(),
+      setDescription: jest.fn(),
+    }
+    expect(
+      mod.autoFileInboxItem(
+        dryInboxFile,
+        {
+          canonicalDomain: '02_Finance_Legal',
+          subLabel: 'Finance/Taxes',
+          organization: ['IRS'],
+          title: 'Notice',
+          docDate: '2026-12-06',
+        },
+        {
+          canonicalDomains: ['02_Finance_Legal'],
+          inboxFolderName: '00_Inbox',
+          cleanupDryRun: true,
+        },
+        { DriveApp: { getRootFolder: () => rootDir } }
+      )
+    ).toEqual({
+      moved: false,
+      dryRun: true,
+      domain: '02_Finance_Legal',
+      subfolder: 'Taxes',
+      wouldMoveTo: '2026-12-06 - IRS - Notice.pdf',
+    })
+    expect(
+      mod.autoFileInboxItem(
+        dryInboxFile,
+        {
+          canonicalDomain: '01_Household',
+          subLabel: 'Household/Bills',
+          organization: ['Utility'],
+          title: 'Bill',
+          docDate: '2026-12-06',
+        },
+        {
+          canonicalDomains: ['01_Household'],
+          inboxFolderName: '00_Inbox',
+          cleanupDryRun: true,
+        },
+        { DriveApp: { getRootFolder: () => rootDir } }
+      )
+    ).toEqual({
+      moved: false,
+      dryRun: true,
+      domain: '01_Household',
+      subfolder: 'Bills',
+      wouldMoveTo: '2026-12-06 - Utility - Bill.pdf',
+    })
+    expect(finFolder.createFolder).not.toHaveBeenCalled()
+    expect(rootDir.createFolder).not.toHaveBeenCalled()
+    expect(dryInboxFile.setName).not.toHaveBeenCalled()
+    expect(dryInboxFile.moveTo).not.toHaveBeenCalled()
+
     const dryManual = {
       getId: () => 'man-dry',
       getName: () => 'scan (case conflict).pdf',
@@ -5546,7 +5679,7 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
       mod.completeFileFilingAndTagging_(
         dryManual,
         { docDate: '2026-12-06', organization: ['IRS'], title: 'Form' },
-        'scan (case conflict).pdf',
+        '',
         {
           canonicalDomains: ['02_Finance_Legal'],
           inboxFolderName: '00_Inbox',
@@ -5558,8 +5691,10 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
         },
         propsMock
       )
-    ).toBe(true)
+    ).toBe(false)
     expect(dryManual.setName).not.toHaveBeenCalled()
+    expect(dryManual.setDescription).not.toHaveBeenCalled()
+    expect(propsStore).toEqual({})
 
     // Runner test: age threshold + trash cap + dryRun + ingestTabularContent opt-out
     const runnerProps = {}
@@ -5673,6 +5808,45 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
         update: jest.fn(),
       },
     }
+    const freshDomainRoot = {
+      getId: () => 'fresh-dom-root',
+      getName: () => 'fresh_loose_tax.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 256,
+      getLastUpdated: () => freshNow,
+      getDescription: () => '',
+      getParents: () => iter([finFolder]),
+      setName: jest.fn(),
+      moveTo: jest.fn(),
+      setDescription: jest.fn(),
+      setTrashed: jest.fn(),
+    }
+    const dryGitHubPosts = []
+    global.UrlFetchApp = {
+      fetch: jest.fn((url, opts) => {
+        if (
+          String(url).startsWith('https://generativelanguage.googleapis.com/')
+        ) {
+          geminiPayloads.push(String(opts.payload || ''))
+          return makeResponse(
+            200,
+            geminiBody(
+              JSON.stringify({
+                canonicalDomain: '02_Finance_Legal',
+                subLabel: 'Finance/Taxes',
+                organization: ['IRS'],
+                title: 'Roster',
+                docDate: '2026-12-06',
+              })
+            )
+          )
+        }
+        if (opts && opts.method !== 'get') {
+          dryGitHubPosts.push(String(url))
+        }
+        return makeResponse(opts?.method === 'get' ? 404 : 201, '{}')
+      }),
+    }
     global.getDriveIngesterConfig = () => ({
       geminiApiKey: 'key-123',
       geminiModels: ['gemini-3.1-flash-lite'],
@@ -5688,16 +5862,18 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
     global.DriveApp = {
       getRootFolder: () => rootDir,
       getFileById: () => freshCsv,
-      searchFiles: jest.fn((q) =>
-        String(q).includes("'root-fld'")
-          ? iter([])
-          : iter([freshZero, freshManual])
-      ),
+      searchFiles: jest.fn((q) => {
+        if (String(q).includes("'fin-fld'")) return iter([freshDomainRoot])
+        if (String(q).includes("'root-fld'")) return iter([])
+        return iter([freshZero, freshManual])
+      }),
     }
     processDriveFilesWithAiIngester()
     expect(freshZero.setTrashed).not.toHaveBeenCalled()
     expect(freshShortcut.setTrashed).not.toHaveBeenCalled()
     expect(freshManual.setName).not.toHaveBeenCalled()
+    expect(freshDomainRoot.moveTo).not.toHaveBeenCalled()
+    expect(freshDomainRoot.setDescription).not.toHaveBeenCalled()
     expect(freshCsv.setDescription).toHaveBeenCalled()
     expect(geminiPayloads).toHaveLength(1)
     expect(geminiPayloads[0]).not.toContain(ssnVal)
@@ -5728,7 +5904,7 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
     expect(oldSc1.setTrashed).toHaveBeenCalledWith(true)
     expect(oldSc2.setTrashed).not.toHaveBeenCalled()
 
-    // dryRunCleanup: true skips trashing and in-place rename while logging [DRY_RUN]
+    // dryRunCleanup: true previews cleanup/filing without trashing, moving, renaming, GitHub sync, or [AI_INDEXED]
     const dryRunZero = {
       getId: () => 'dry-zero-runner',
       getName: () => 'dry_zero.pdf',
@@ -5738,21 +5914,119 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
       getDescription: () => '',
       getParents: () => iter([inboxFolder]),
       setTrashed: jest.fn(),
+      setDescription: jest.fn(),
     }
+    const dryRunSameDup = {
+      getId: () => 'dry-same-dup',
+      getName: () => 'dry_same_dup.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 42,
+      getLastUpdated: () => oldDate,
+      getDescription: () => '',
+      getParents: () => iter([taxFolder]),
+      setTrashed: jest.fn(),
+      setName: jest.fn(),
+      setDescription: jest.fn(),
+    }
+    const dryRunInboxDup = {
+      getId: () => 'dry-inb-dup',
+      getName: () => 'dry_inb_dup.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 42,
+      getBlob: () => ({ getBytes: () => [9, 9] }),
+      getLastUpdated: () => oldDate,
+      getDescription: () => '',
+      getParents: () => iter([inboxFolder]),
+      setTrashed: jest.fn(),
+      setName: jest.fn(),
+      moveTo: jest.fn(),
+      setDescription: jest.fn(),
+    }
+    const dryRunInbox = {
+      getId: () => 'dry-inb-file',
+      getName: () => 'dry_inb.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 99,
+      getBlob: () => ({ getBytes: () => [1, 3] }),
+      getLastUpdated: () => oldDate,
+      getUrl: () => 'https://drive.google.com/file/d/dry-inb-file',
+      isTrashed: () => false,
+      getDescription: () => '',
+      getParents: () => iter([inboxFolder]),
+      setTrashed: jest.fn(),
+      setName: jest.fn(),
+      moveTo: jest.fn(),
+      setDescription: jest.fn(),
+    }
+    const dryRunManualSub = {
+      getId: () => 'dry-man-sub',
+      getName: () => 'scan05 (case conflict).pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 88,
+      getBlob: () => ({ getBytes: () => [2, 4] }),
+      getLastUpdated: () => oldDate,
+      getUrl: () => 'https://drive.google.com/file/d/dry-man-sub',
+      isTrashed: () => false,
+      getDescription: () => '',
+      getParents: () => iter([taxFolder]),
+      setTrashed: jest.fn(),
+      setName: jest.fn(),
+      setDescription: jest.fn(),
+    }
+    global.Drive = {
+      Files: {
+        get: jest.fn((id) => {
+          if (id === 'dry-same-dup' || id === 'dry-inb-dup') {
+            return { id, md5Checksum: md5Dry, size: '42' }
+          }
+          return { id, md5Checksum: '', size: '0' }
+        }),
+        list: jest.fn(({ q }) => {
+          if (String(q).includes('tax-fld')) {
+            return {
+              files: [{ id: 'twin-in-tax', md5Checksum: md5Dry, size: '42' }],
+            }
+          }
+          return { files: [] }
+        }),
+        update: jest.fn(),
+      },
+    }
+    dryGitHubPosts.length = 0
     global.getDriveIngesterConfig = () => ({
       geminiApiKey: 'key-123',
       geminiModels: ['gemini-3.1-flash-lite'],
+      githubToken: 'gh-tok',
+      githubRepoOwner: 'owner',
+      githubRepoName: 'repo',
       canonicalDomains: ['02_Finance_Legal'],
       inboxFolderName: '00_Inbox',
       noteLogSharding: 'quarterly',
       cleanupDryRun: true,
       maxCleanupTrashPerRun: 10,
       cleanupMinAgeMinutes: 2,
-      ingestTabularContent: true,
+      ingestTabularContent: false,
     })
-    inboxFolder.searchFiles = jest.fn(() => iter([dryRunZero]))
+    inboxFolder.searchFiles = jest.fn(() =>
+      iter([dryRunZero, dryRunInboxDup, dryRunInbox])
+    )
+    global.DriveApp.searchFiles = jest.fn((q) =>
+      String(q).includes("'root-fld'") || String(q).includes("'fin-fld'")
+        ? iter([])
+        : iter([dryRunSameDup, dryRunManualSub])
+    )
     processDriveFilesWithAiIngester()
     expect(dryRunZero.setTrashed).not.toHaveBeenCalled()
+    expect(dryRunSameDup.setTrashed).not.toHaveBeenCalled()
+    expect(dryRunInboxDup.setTrashed).not.toHaveBeenCalled()
+    expect(dryRunInboxDup.moveTo).not.toHaveBeenCalled()
+    expect(dryRunInboxDup.setDescription).not.toHaveBeenCalled()
+    expect(dryRunInbox.moveTo).not.toHaveBeenCalled()
+    expect(dryRunInbox.setName).not.toHaveBeenCalled()
+    expect(dryRunInbox.setDescription).not.toHaveBeenCalled()
+    expect(dryRunManualSub.setName).not.toHaveBeenCalled()
+    expect(dryRunManualSub.setDescription).not.toHaveBeenCalled()
+    expect(dryGitHubPosts).toHaveLength(0)
     expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('[DRY_RUN]'))
   })
 })
