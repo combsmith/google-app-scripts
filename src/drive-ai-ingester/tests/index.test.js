@@ -603,6 +603,7 @@ describe('config and gitHubSync validation', () => {
         getProperty: (k) => {
           if (k === 'MAX_CLEANUP_TRASH_PER_RUN') return 'not-a-number'
           if (k === 'CLEANUP_MIN_AGE_MINUTES') return 'nan'
+          if (k === 'EXCLUDED_DRIVE_FOLDERS') return ' , '
           return null
         },
       }),
@@ -610,6 +611,8 @@ describe('config and gitHubSync validation', () => {
     const configNanDefaults = getDriveIngesterConfig()
     expect(configNanDefaults.maxCleanupTrashPerRun).toBe(10)
     expect(configNanDefaults.cleanupMinAgeMinutes).toBe(2)
+    expect(configNanDefaults.excludedFolders).toContain('Device_Backups')
+    expect(configNanDefaults.excludedFolders).toContain('Weekly_Dashboards')
   })
 
   test('gitHubSync initializes 404 quarterly shards with 3-layer header and inserts into </details>', () => {
@@ -4366,7 +4369,7 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
         },
       })
     ).toBe(true)
-    expect(pagedListMock).toHaveBeenCalledTimes(2)
+    expect(pagedListMock).toHaveBeenCalledTimes(4)
     expect(pagedDupFile.setTrashed).toHaveBeenCalledWith(true)
 
     // Re-read race check: skips trash if file checksum changes between match and trash
@@ -4758,7 +4761,7 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
       mod.normalizeManualCanonicalFileInPlace_(
         {
           getName: () => 'Document',
-          getMimeType: () => 'text/plain',
+          getMimeType: () => 'application/vnd.google-apps.document',
           getLastUpdated: () => new Date('2026-12-06T12:00:00Z'),
           getParents: () => iter([]),
           setName: jest.fn(),
@@ -4767,6 +4770,24 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
         {}
       )
     ).toEqual({ moved: false, renamed: false })
+    const evergreenPdf = {
+      getName: () => 'scan01.pdf',
+      getMimeType: () => 'application/pdf',
+      getLastUpdated: () => new Date('2026-12-06T12:00:00Z'),
+      getParents: () => iter([]),
+      setName: jest.fn(),
+    }
+    expect(
+      mod.normalizeManualCanonicalFileInPlace_(
+        evergreenPdf,
+        { docKind: 'evergreen', organization: ['Acme'], title: 'Guide' },
+        {}
+      )
+    ).toEqual({
+      moved: false,
+      renamed: true,
+      fileName: '2026-12-06 - Acme - Guide.pdf',
+    })
 
     const errFilingFile = {
       getId: () => 'err-filing-1',
@@ -5046,11 +5067,12 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
 
     const md5InboxDup = 'b'.repeat(32)
     const md5SubDup = 'c'.repeat(32)
+    const runnerOldDate = new Date(Date.now() - 60 * 60 * 1000)
     const brokenSc = {
       getId: () => 'sc-broken',
       getName: () => 'Broken Shortcut',
       getMimeType: () => 'application/vnd.google-apps.shortcut',
-      getLastUpdated: () => new Date('2026-12-06T12:00:00Z'),
+      getLastUpdated: () => runnerOldDate,
       getDescription: () => '',
       getParents: () => iter([inboxDir]),
       setTrashed: jest.fn(),
@@ -5061,7 +5083,7 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
       getMimeType: () => 'application/pdf',
       getSize: () => 256,
       getBlob: () => ({ getBytes: () => [1, 2] }),
-      getLastUpdated: () => new Date('2026-12-06T12:00:00Z'),
+      getLastUpdated: () => runnerOldDate,
       getDescription: () => '',
       getParents: () => iter([inboxDir]),
       setTrashed: jest.fn(),
@@ -5095,7 +5117,7 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
       getName: () => 'broken_scan.pdf',
       getMimeType: () => 'application/pdf',
       getSize: () => 0,
-      getLastUpdated: () => new Date('2026-12-06T12:00:00Z'),
+      getLastUpdated: () => runnerOldDate,
       getDescription: () => '',
       getParents: () => iter([taxesDir]),
       setTrashed: jest.fn(),
@@ -5105,7 +5127,7 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
       getName: () => 'already_here.pdf',
       getMimeType: () => 'application/pdf',
       getSize: () => 128,
-      getLastUpdated: () => new Date('2026-12-06T12:00:00Z'),
+      getLastUpdated: () => runnerOldDate,
       getDescription: () => '',
       getParents: () => iter([taxesDir]),
       setTrashed: jest.fn(),
@@ -5121,7 +5143,7 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
       getMimeType: () => 'application/pdf',
       getSize: () => 333,
       getBlob: () => ({ getBytes: () => [7, 8] }),
-      getLastUpdated: () => new Date('2026-12-06T12:00:00Z'),
+      getLastUpdated: () => runnerOldDate,
       getUrl: () => 'https://drive.google.com/file/d/man-up',
       isTrashed: () => false,
       getDescription: () => manualDesc,
@@ -5305,19 +5327,35 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
     )
 
     // Unreadable file.getDescription throws -> skipped safely before cleanup
+    const unreadableOldDate = new Date(Date.now() - 60 * 60 * 1000)
     const unreadableDescFile = {
       getId: () => 'bad-desc-1',
       getName: () => 'unreadable.pdf',
       getMimeType: () => 'application/pdf',
       getSize: () => 0,
+      getLastUpdated: () => unreadableOldDate,
+      getParents: () => iter([inboxDir]),
       getDescription: () => {
         throw new Error('desc read failed')
       },
       setTrashed: jest.fn(),
     }
-    inboxDir.searchFiles = jest.fn(() => iter([unreadableDescFile]))
+    const readableZeroControl = {
+      getId: () => 'good-desc-0',
+      getName: () => 'readable_zero.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 0,
+      getLastUpdated: () => unreadableOldDate,
+      getParents: () => iter([inboxDir]),
+      getDescription: () => '',
+      setTrashed: jest.fn(),
+    }
+    inboxDir.searchFiles = jest.fn(() =>
+      iter([unreadableDescFile, readableZeroControl])
+    )
     processDriveFilesWithAiIngester()
     expect(unreadableDescFile.setTrashed).not.toHaveBeenCalled()
+    expect(readableZeroControl.setTrashed).toHaveBeenCalledWith(true)
 
     // Error boundary on scanLooseRootAndDomainRootUploads_
     global.DriveApp.searchFiles = jest.fn(() => {
@@ -5332,10 +5370,11 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
 
   test('safety guards enforce cleanup age threshold, dryRun mode, per-run trash cap, and tabular redaction/opt-in', () => {
     const fixedNow = Date.parse('2026-12-06T12:10:00Z')
-    // Fail closed when minAgeMinutes > 0 and timestamp is missing, throwing, or invalid
+    // Fail closed when minAgeMinutes > 0 or timestamp is missing, throwing, or invalid (even when minAgeMinutes === 0)
     expect(mod.isFileOldEnoughForCleanup_(null, 2, fixedNow)).toBe(false)
     expect(mod.isFileOldEnoughForCleanup_({}, undefined, fixedNow)).toBe(false)
     expect(mod.isFileOldEnoughForCleanup_({}, Number.NaN, fixedNow)).toBe(false)
+    expect(mod.isFileOldEnoughForCleanup_({}, 0, fixedNow)).toBe(false)
     expect(
       mod.isFileOldEnoughForCleanup_(
         {
@@ -5343,7 +5382,7 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
             throw new Error('timestamp err')
           },
         },
-        2,
+        0,
         fixedNow
       )
     ).toBe(false)
@@ -5354,8 +5393,7 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
         fixedNow
       )
     ).toBe(false)
-    // Explicitly setting minAgeMinutes <= 0 allows immediate cleanup even without timestamp
-    expect(mod.isFileOldEnoughForCleanup_({}, 0, fixedNow)).toBe(true)
+    // Explicitly setting minAgeMinutes <= 0 waives the waiting period when timestamp is valid
     expect(
       mod.isFileOldEnoughForCleanup_(
         { getLastUpdated: () => new Date(fixedNow - 60000) },
@@ -5879,7 +5917,7 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
     expect(geminiPayloads[0]).not.toContain(ssnVal)
 
     // Cap at maxCleanupTrashPerRun: 1 when 2 old broken shortcuts exist
-    const oldDate = new Date('2026-12-06T12:00:00Z')
+    const oldDate = new Date(Date.now() - 60 * 60 * 1000)
     const oldSc1 = {
       getId: () => 'old-sc-1',
       getName: () => 'Old Broken 1',
@@ -5904,7 +5942,7 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
     expect(oldSc1.setTrashed).toHaveBeenCalledWith(true)
     expect(oldSc2.setTrashed).not.toHaveBeenCalled()
 
-    // dryRunCleanup: true previews cleanup/filing without trashing, moving, renaming, GitHub sync, or [AI_INDEXED]
+    // dryRunCleanup: true previews cleanup/filing without trashing, moving, renaming, GitHub sync, [AI_INDEXED], or cursor/pending mutation
     const dryRunZero = {
       getId: () => 'dry-zero-runner',
       getName: () => 'dry_zero.pdf',
@@ -5973,6 +6011,21 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
       setName: jest.fn(),
       setDescription: jest.fn(),
     }
+    const dryRunCanonicalSub = {
+      getId: () => 'dry-canon-sub',
+      getName: () => '2026-12-01 - IRS - Canonical Unindexed.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 77,
+      getBlob: () => ({ getBytes: () => [3, 5] }),
+      getLastUpdated: () => oldDate,
+      getUrl: () => 'https://drive.google.com/file/d/dry-canon-sub',
+      isTrashed: () => false,
+      getDescription: () => '',
+      getParents: () => iter([taxFolder]),
+      setTrashed: jest.fn(),
+      setName: jest.fn(),
+      setDescription: jest.fn(),
+    }
     global.Drive = {
       Files: {
         get: jest.fn((id) => {
@@ -5993,6 +6046,23 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
       },
     }
     dryGitHubPosts.length = 0
+    runnerProps.DRIVE_INGESTER_CONTINUATION_TOKEN = 'saved-cursor-1'
+    runnerProps.DRIVE_INGESTER_PENDING_TAGGING = JSON.stringify({
+      'dry-inb-file': { originalName: 'dry_inb.pdf', metadata: {} },
+    })
+    const deletePropSpy = jest.fn((k) => {
+      delete runnerProps[k]
+    })
+    const setPropSpy = jest.fn((k, v) => {
+      runnerProps[k] = String(v)
+    })
+    global.PropertiesService = {
+      getScriptProperties: () => ({
+        getProperty: (k) => runnerProps[k] || null,
+        setProperty: setPropSpy,
+        deleteProperty: deletePropSpy,
+      }),
+    }
     global.getDriveIngesterConfig = () => ({
       geminiApiKey: 'key-123',
       geminiModels: ['gemini-3.1-flash-lite'],
@@ -6010,11 +6080,10 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
     inboxFolder.searchFiles = jest.fn(() =>
       iter([dryRunZero, dryRunInboxDup, dryRunInbox])
     )
-    global.DriveApp.searchFiles = jest.fn((q) =>
-      String(q).includes("'root-fld'") || String(q).includes("'fin-fld'")
-        ? iter([])
-        : iter([dryRunSameDup, dryRunManualSub])
+    global.DriveApp.continueFileIterator = jest.fn(() =>
+      iter([dryRunSameDup, dryRunManualSub, dryRunCanonicalSub])
     )
+    global.DriveApp.searchFiles = jest.fn(() => iter([]))
     processDriveFilesWithAiIngester()
     expect(dryRunZero.setTrashed).not.toHaveBeenCalled()
     expect(dryRunSameDup.setTrashed).not.toHaveBeenCalled()
@@ -6026,7 +6095,374 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
     expect(dryRunInbox.setDescription).not.toHaveBeenCalled()
     expect(dryRunManualSub.setName).not.toHaveBeenCalled()
     expect(dryRunManualSub.setDescription).not.toHaveBeenCalled()
+    expect(dryRunCanonicalSub.setName).not.toHaveBeenCalled()
+    expect(dryRunCanonicalSub.setDescription).not.toHaveBeenCalled()
     expect(dryGitHubPosts).toHaveLength(0)
+    expect(runnerProps.DRIVE_INGESTER_CONTINUATION_TOKEN).toBe('saved-cursor-1')
+    expect(deletePropSpy).not.toHaveBeenCalled()
+    expect(setPropSpy).not.toHaveBeenCalled()
     expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('[DRY_RUN]'))
+    expect(
+      mod.processPendingTagging_(propsMock, { cleanupDryRun: true }, {}, 5)
+    ).toBe(0)
+
+    // XML namespace-qualified cells, XML entity decoding before redaction, and single-pass entity safety
+    const namespacedXlsx = {
+      getName: () => 'contacts.xlsx',
+      getMimeType: () => xlsxMime,
+      getBlob: () => ({ type: 'xlsx' }),
+    }
+    const entityXml = mod.extractFileContentText(
+      namespacedXlsx,
+      {
+        MimeType,
+        Utilities: {
+          unzip: () => [
+            {
+              getName: () => 'xl/sharedStrings.xml',
+              getDataAsString: () =>
+                '<x:sst><x:si><x:t>alice&#64;example.org &#x26; &amp;#64; &lt;tag&gt; &#0; &#9999999;</x:t></x:si></x:sst>',
+            },
+            {
+              getName: () => 'xl/worksheets/sheet1.xml',
+              getDataAsString: () =>
+                '<x:worksheet><x:sheetData><x:row><x:c r="A1" t = "s"><x:f>SUM(A1)</x:f><x:v>0</x:v></x:c></x:row></x:sheetData></x:worksheet>',
+            },
+          ],
+        },
+      },
+      { ingestTabularContent: true }
+    )
+    expect(entityXml).toContain('[REDACTED_EMAIL]')
+    expect(entityXml).not.toContain('alice@')
+    expect(entityXml).toContain('&#64;')
+    expect(entityXml).toContain('<tag>')
+    expect(
+      mod.findXmlTagBlock_(
+        '<?xml version="1.0"?><bad<foo><c r="A1">ok</c>',
+        'c',
+        0
+      ).inner
+    ).toBe('ok')
+    expect(mod.decodeXmlCharacterReferences_('&#X40;&amp;#64;&#0;')).toBe(
+      '@&#64;&#0;'
+    )
+
+    // Configured root scoping for isInCanonicalFolderTree_, protected root IDs, and Workspace My Drive skip
+    let houseRoot
+    const personalDir = {
+      getId: () => 'pers-dir',
+      getName: () => 'Personal',
+      getParents: () => iter([]),
+    }
+    const fakeFin = {
+      getId: () => 'fake-fin',
+      getName: () => '02_Finance_Legal',
+      getParents: () => iter([personalDir]),
+    }
+    const fakeTax = {
+      getId: () => 'fake-tax',
+      getName: () => 'Taxes',
+      getParents: () => iter([fakeFin]),
+    }
+    const realFin = {
+      getId: () => 'real-fin',
+      getName: () => '02_Finance_Legal',
+      getParents: () => iter([houseRoot]),
+    }
+    const realTax = {
+      getId: () => 'real-tax',
+      getName: () => 'Taxes',
+      getParents: () => iter([realFin]),
+    }
+    houseRoot = {
+      getId: () => 'house-root',
+      getName: () => 'HouseDocs',
+      getParents: () => iter([]),
+    }
+    const orphanFin = {
+      getId: () => 'orphan-fin',
+      getName: () => '02_Finance_Legal',
+      getParents: () => iter([]),
+    }
+    const houseConfig = {
+      driveRootFolderId: 'house-root',
+      driveRootFolderName: 'HouseDocs',
+    }
+    const fakeSubFile = { getParents: () => iter([fakeTax]) }
+    const realSubFile = { getParents: () => iter([realTax]) }
+    const orphanSubFile = { getParents: () => iter([orphanFin]) }
+    const houseDriveApp = { getFolderById: () => houseRoot }
+    expect(
+      mod.isInCanonicalFolderTree_(
+        fakeSubFile,
+        ['02_Finance_Legal'],
+        {},
+        houseConfig,
+        houseDriveApp
+      )
+    ).toBe(false)
+    expect(
+      mod.isInCanonicalFolderTree_(
+        fakeSubFile,
+        ['02_Finance_Legal'],
+        {},
+        { driveRootFolderName: 'HouseDocs' }
+      )
+    ).toBe(false)
+    expect(
+      mod.isInCanonicalFolderTree_(
+        realSubFile,
+        ['02_Finance_Legal'],
+        {},
+        houseConfig,
+        houseDriveApp
+      )
+    ).toBe(true)
+    expect(
+      mod.isInCanonicalFolderTree_(
+        orphanSubFile,
+        ['02_Finance_Legal'],
+        {},
+        houseConfig,
+        houseDriveApp
+      )
+    ).toBe(false)
+    expect(
+      mod.isInCanonicalFolderTree_(
+        realSubFile,
+        ['02_Finance_Legal'],
+        {},
+        { driveRootFolderId: 'missing-root' },
+        { getFolderById: () => null }
+      )
+    ).toBe(false)
+
+    // Weekly_Dashboards remains protected even if configured as driveRootFolderId
+    const weeklyRootDir = {
+      getId: () => 'weekly-root-id',
+      getName: () => 'Weekly_Dashboards',
+      getParents: () => iter([]),
+    }
+    expect(
+      mod.isExcludedDriveFile(
+        { getParents: () => iter([weeklyRootDir]) },
+        { driveRootFolderId: 'weekly-root-id' }
+      )
+    ).toBe(true)
+
+    // Root Workspace docs skipped; root shortcuts eligible
+    const rootDoc = {
+      getMimeType: () => 'application/vnd.google-apps.document',
+      getParents: () => iter([houseRoot]),
+    }
+    const rootShortcut = {
+      getMimeType: () => 'application/vnd.google-apps.shortcut',
+      getParents: () => iter([houseRoot]),
+    }
+    expect(
+      mod.isFileDirectlyInConfiguredRoot_(rootDoc, houseConfig, houseDriveApp)
+    ).toBe(false)
+    expect(
+      mod.isFileDirectlyInConfiguredRoot_(
+        rootShortcut,
+        houseConfig,
+        houseDriveApp
+      )
+    ).toBe(true)
+
+    // Community-domain direct upload keeps Projects/Business -> Projects_Telemetry
+    expect(
+      mod.reconcileMetadataWithDirectDomain_(
+        { canonicalDomain: '02_Finance_Legal', subLabel: 'Projects/Business' },
+        '07_Community_NonProfit',
+        {
+          canonicalDomains: ['02_Finance_Legal', '07_Community_NonProfit'],
+          customSublabelFolderMap: {
+            'Projects/Business': 'Projects_Telemetry',
+          },
+        }
+      )
+    ).toEqual({
+      canonicalDomain: '07_Community_NonProfit',
+      subLabel: 'Projects/Business',
+    })
+
+    // Reconciled domain metadata flows into Drive tags even on move
+    const tagUpdates = []
+    const projDir = {
+      getId: () => 'proj-fld',
+      getName: () => 'Projects_Telemetry',
+      getFilesByName: () => iter([]),
+    }
+    const commDir = {
+      getId: () => 'comm-fld',
+      getName: () => '07_Community_NonProfit',
+      getParents: () => iter([houseRoot]),
+      getFoldersByName: (n) =>
+        iter(n === 'Projects_Telemetry' ? [projDir] : []),
+      createFolder: () => projDir,
+    }
+    projDir.getParents = () => iter([commDir])
+    houseRoot.getFoldersByName = (n) =>
+      iter(n === '07_Community_NonProfit' ? [commDir] : [])
+    let commMoveParent = commDir
+    const commUpload = {
+      getId: () => 'comm-up-1',
+      getName: () => 'raw_vendor.pdf',
+      getMimeType: () => 'application/pdf',
+      getLastUpdated: () => oldDate,
+      getParents: () => iter([commMoveParent]),
+      setName: jest.fn(),
+      moveTo: jest.fn((d) => {
+        commMoveParent = d
+      }),
+      getDescription: () => '',
+      setDescription: jest.fn(),
+    }
+    expect(
+      mod.completeFileFilingAndTagging_(
+        commUpload,
+        {
+          canonicalDomain: '02_Finance_Legal',
+          subLabel: 'Projects/Business',
+          organization: ['HB'],
+          title: 'Price List',
+          docDate: '2026-12-06',
+        },
+        'raw_vendor.pdf',
+        {
+          canonicalDomains: ['02_Finance_Legal', '07_Community_NonProfit'],
+          customSublabelFolderMap: {
+            'Projects/Business': 'Projects_Telemetry',
+          },
+          driveRootFolderId: 'house-root',
+        },
+        {
+          DriveApp: { getFolderById: () => houseRoot },
+          Drive: { Files: { update: (b, id) => tagUpdates.push({ b, id }) } },
+        },
+        propsMock
+      )
+    ).toBe(true)
+    expect(tagUpdates[0].b.properties.ai_domain).toBe('07_Community_NonProfit')
+
+    // Post-recheck changed twin stops MD5 trashing
+    let twinListCalls = 0
+    const twinChangedFile = {
+      getId: () => 'dup-race-1',
+      getName: () => 'dup.pdf',
+      setTrashed: jest.fn(),
+    }
+    expect(
+      mod.trashIfExactMd5DuplicateInFolder_(twinChangedFile, 'fld-race', {
+        Drive: {
+          Files: {
+            get: () => ({ id: 'dup-race-1', md5Checksum: md5Dry, size: '42' }),
+            list: () => {
+              twinListCalls++
+              return {
+                files:
+                  twinListCalls === 1
+                    ? [{ id: 'twin-other', md5Checksum: md5Dry, size: '42' }]
+                    : [],
+              }
+            },
+          },
+        },
+      })
+    ).toBe(false)
+    expect(twinChangedFile.setTrashed).not.toHaveBeenCalled()
+
+    // Loose upload slot reservation & same-folder 00_Inbox dedup
+    delete runnerProps.DRIVE_INGESTER_CONTINUATION_TOKEN
+    delete runnerProps.DRIVE_INGESTER_PENDING_TAGGING
+    global.getDriveIngesterConfig = () => ({
+      geminiApiKey: 'key-123',
+      geminiModels: ['gemini-3.1-flash-lite'],
+      canonicalDomains: ['02_Finance_Legal'],
+      inboxFolderName: '00_Inbox',
+      noteLogSharding: 'quarterly',
+      cleanupDryRun: false,
+      maxCleanupTrashPerRun: 10,
+      cleanupMinAgeMinutes: 2,
+      ingestTabularContent: false,
+    })
+    let rootParent = rootDir
+    const tenInboxPdfs = Array.from({ length: 10 }, (_, idx) => {
+      let curParent = inboxFolder
+      return {
+        getId: () => 'burst-inb-' + idx,
+        getName: () => 'burst_' + idx + '.pdf',
+        getMimeType: () => 'application/pdf',
+        getSize: () => 50,
+        getBlob: () => ({ getBytes: () => [idx] }),
+        getLastUpdated: () => oldDate,
+        getUrl: () => 'https://drive.google.com/file/d/burst-' + idx,
+        isTrashed: () => false,
+        getDescription: () => '',
+        setDescription: jest.fn(),
+        getParents: () => iter([curParent]),
+        moveTo: jest.fn((d) => {
+          curParent = d
+        }),
+        setName: jest.fn(),
+        setTrashed: jest.fn(),
+      }
+    })
+    const loosePriorityPdf = {
+      getId: () => 'loose-priority-1',
+      getName: () => 'loose_priority.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 50,
+      getBlob: () => ({ getBytes: () => [99] }),
+      getLastUpdated: () => oldDate,
+      getUrl: () => 'https://drive.google.com/file/d/loose-priority-1',
+      isTrashed: () => false,
+      getDescription: () => '',
+      setDescription: jest.fn(),
+      getParents: () => iter([rootParent]),
+      moveTo: jest.fn((d) => {
+        rootParent = d
+      }),
+      setName: jest.fn(),
+      setTrashed: jest.fn(),
+    }
+    const inboxDupTwinA = {
+      getId: () => 'inb-same-a',
+      getName: () => 'same_a.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 42,
+      getLastUpdated: () => oldDate,
+      getDescription: () => '',
+      getParents: () => iter([inboxFolder]),
+      setTrashed: jest.fn(),
+    }
+    global.Drive = {
+      Files: {
+        get: jest.fn((id) =>
+          id === 'inb-same-a'
+            ? { id, md5Checksum: md5Dry, size: '42' }
+            : { id, md5Checksum: '', size: '0' }
+        ),
+        list: jest.fn(({ q }) =>
+          String(q).includes("'inb-fld'")
+            ? { files: [{ id: 'inb-same-b', md5Checksum: md5Dry, size: '42' }] }
+            : { files: [] }
+        ),
+        update: jest.fn(),
+      },
+    }
+    inboxFolder.searchFiles = jest.fn(() =>
+      iter([inboxDupTwinA, ...tenInboxPdfs])
+    )
+    global.DriveApp.searchFiles = jest.fn((q) =>
+      String(q).includes("'root-fld'") ? iter([loosePriorityPdf]) : iter([])
+    )
+    processDriveFilesWithAiIngester()
+    expect(inboxDupTwinA.setTrashed).toHaveBeenCalledWith(true)
+    expect(loosePriorityPdf.moveTo).toHaveBeenCalled()
+    expect(tenInboxPdfs[8].moveTo).toHaveBeenCalled()
+    expect(tenInboxPdfs[9].moveTo).not.toHaveBeenCalled()
   })
 })

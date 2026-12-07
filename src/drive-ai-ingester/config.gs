@@ -55,24 +55,28 @@ function getDriveIngesterConfig() {
   }
 
   var rawExcluded = getProp('EXCLUDED_DRIVE_FOLDERS')
-  var excludedFolders = rawExcluded
+  var parsedExcluded = rawExcluded
     ? rawExcluded
         .split(',')
         .map(function (f) {
           return f.trim()
         })
         .filter(Boolean)
-    : [
-        'Device_Backups',
-        'Device-Backups',
-        'NAS_Backups',
-        'System_Archives',
-        'Hardware_Licenses',
-        'Tasker',
-        'Historical_Archives',
-        'Weekly_Dashboards',
-        'skill-source-md',
-      ]
+    : []
+  var excludedFolders =
+    parsedExcluded.length > 0
+      ? parsedExcluded
+      : [
+          'Device_Backups',
+          'Device-Backups',
+          'NAS_Backups',
+          'System_Archives',
+          'Hardware_Licenses',
+          'Tasker',
+          'Historical_Archives',
+          'Weekly_Dashboards',
+          'skill-source-md',
+        ]
   var protectedExcluded = ['Weekly_Dashboards', 'skill-source-md']
   var seenExcluded = {}
   excludedFolders.forEach(function (name) {
