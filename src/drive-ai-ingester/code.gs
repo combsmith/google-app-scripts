@@ -1257,13 +1257,16 @@ function processDriveFilesWithAiIngester() {
           )
         }
       }
-      if (ctx.processedCount < MAX_FILES_PER_RUN) {
+      if (
+        ctx.processedCount < MAX_FILES_PER_RUN &&
+        inboxInspectedCount < MAX_INSPECTED_PER_RUN
+      ) {
         looseInspectedCount = scanLooseRootAndDomainRootUploads_(
           query,
           config,
           services,
           ctx,
-          MAX_INSPECTED_PER_RUN
+          MAX_INSPECTED_PER_RUN - inboxInspectedCount
         )
       }
     }
@@ -1994,6 +1997,29 @@ function hasMatchingMd5Twin_(files, fileId, md5, size) {
   )
 }
 
+function findExactMd5TwinInFolder_(driveFiles, folderId, fileId, md5, size) {
+  let pageToken = ''
+  for (let page = 0; page < 20; page++) {
+    const req = {
+      q: "'" + folderId + "' in parents and trashed = false",
+      fields: 'nextPageToken,files(id,name,md5Checksum,size)',
+      pageSize: 100,
+      supportsAllDrives: true,
+      includeItemsFromAllDrives: true,
+    }
+    if (pageToken) {
+      req.pageToken = pageToken
+    }
+    const res = driveFiles.list(req)
+    if (hasMatchingMd5Twin_(res && res.files, fileId, md5, size)) {
+      return true
+    }
+    pageToken = String((res && res.nextPageToken) || '')
+    if (!pageToken) break
+  }
+  return false
+}
+
 function trashIfExactMd5DuplicateInFolder_(file, folderId, services) {
   const fileId = file && typeof file.getId === 'function' ? file.getId() : ''
   const driveFiles = services?.Drive?.Files
@@ -2015,19 +2041,9 @@ function trashIfExactMd5DuplicateInFolder_(file, folderId, services) {
     if (!/^[0-9a-f]{32}$/i.test(md5) || !(Number(meta && meta.size) > 0)) {
       return false
     }
-    const res = driveFiles.list({
-      q:
-        "'" +
-        folderId +
-        "' in parents and trashed = false and md5Checksum = '" +
-        md5 +
-        "'",
-      fields: 'files(id,name,md5Checksum,size)',
-      pageSize: 10,
-      supportsAllDrives: true,
-      includeItemsFromAllDrives: true,
-    })
-    if (!hasMatchingMd5Twin_(res && res.files, fileId, md5, meta.size)) {
+    if (
+      !findExactMd5TwinInFolder_(driveFiles, folderId, fileId, md5, meta.size)
+    ) {
       return false
     }
     file.setTrashed(true)

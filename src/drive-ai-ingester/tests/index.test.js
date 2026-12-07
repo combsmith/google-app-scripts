@@ -3952,6 +3952,19 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
       )
     ).toBe(true)
 
+    const zeroGdoc = {
+      getName: () => 'Living Notes',
+      getSize: () => 0,
+      setTrashed: jest.fn(),
+    }
+    expect(
+      mod.trashZeroByteCorruptBinary_(
+        zeroGdoc,
+        'application/vnd.google-apps.document'
+      )
+    ).toBe(false)
+    expect(zeroGdoc.setTrashed).not.toHaveBeenCalled()
+
     const scMime = 'application/vnd.google-apps.shortcut'
     expect(
       mod.trashIfBrokenShortcut_({ getMimeType: () => 'application/pdf' }, {})
@@ -4058,22 +4071,62 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
       getName: () => 'dup.pdf',
       setTrashed: jest.fn(),
     }
+    const dupListMock = jest.fn(() => ({
+      files: [
+        { id: 'f-dup', md5Checksum: md5, size: '512' },
+        { id: 'f-keep', md5Checksum: md5, size: '512' },
+      ],
+    }))
     expect(
       mod.trashIfExactMd5DuplicateInFolder_(dupFile, 'dir-1', {
         Drive: {
           Files: {
             get: () => ({ id: 'f-dup', md5Checksum: md5, size: '512' }),
-            list: () => ({
-              files: [
-                { id: 'f-dup', md5Checksum: md5, size: '512' },
-                { id: 'f-keep', md5Checksum: md5, size: '512' },
-              ],
-            }),
+            list: dupListMock,
           },
         },
       })
     ).toBe(true)
     expect(dupFile.setTrashed).toHaveBeenCalledWith(true)
+    expect(dupListMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        q: "'dir-1' in parents and trashed = false",
+        fields: 'nextPageToken,files(id,name,md5Checksum,size)',
+        pageSize: 100,
+      })
+    )
+    expect(dupListMock.mock.calls[0][0].q).not.toContain('md5Checksum')
+
+    // Pagination across nextPageToken
+    const pagedDupFile = {
+      getId: () => 'f-paged-dup',
+      getName: () => 'paged_dup.pdf',
+      setTrashed: jest.fn(),
+    }
+    const pagedListMock = jest.fn((req) => {
+      if (!req.pageToken) {
+        return {
+          files: [{ id: 'f-other', md5Checksum: 'b'.repeat(32), size: '512' }],
+          nextPageToken: 'tok-2',
+        }
+      }
+      expect(req.pageToken).toBe('tok-2')
+      return {
+        files: [{ id: 'f-keep-p2', md5Checksum: md5, size: '512' }],
+      }
+    })
+    expect(
+      mod.trashIfExactMd5DuplicateInFolder_(pagedDupFile, 'dir-p', {
+        Drive: {
+          Files: {
+            get: () => ({ id: 'f-paged-dup', md5Checksum: md5, size: '512' }),
+            list: pagedListMock,
+          },
+        },
+      })
+    ).toBe(true)
+    expect(pagedListMock).toHaveBeenCalledTimes(2)
+    expect(pagedDupFile.setTrashed).toHaveBeenCalledWith(true)
 
     const uniqueFile = {
       getId: () => 'f-uniq',
@@ -4677,6 +4730,21 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
       getParents: () => iter([taxesDir]),
     }
 
+    const weeklyDir = {
+      getId: () => 'weekly-id',
+      getName: () => 'Weekly_Dashboards',
+      getParents: () => iter([finDir]),
+    }
+    const zeroExcludedPdf = {
+      getId: () => 'excl-zero',
+      getName: () => 'dashboard_export.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 0,
+      getDescription: () => '',
+      getParents: () => iter([weeklyDir]),
+      setTrashed: jest.fn(),
+      setName: jest.fn(),
+    }
     const driveUpdates = []
     global.Drive = {
       Files: {
@@ -4691,17 +4759,15 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
           return { id, md5Checksum: '', size: '0' }
         }),
         list: jest.fn(({ q }) => {
-          if (
-            String(q).includes('bills-id') &&
-            String(q).includes(md5InboxDup)
-          ) {
+          expect(String(q)).not.toContain('md5Checksum')
+          if (String(q).includes('bills-id')) {
             return {
               files: [
                 { id: 'existing-bill', md5Checksum: md5InboxDup, size: '256' },
               ],
             }
           }
-          if (String(q).includes('taxes-id') && String(q).includes(md5SubDup)) {
+          if (String(q).includes('taxes-id')) {
             return {
               files: [
                 { id: 'existing-tax', md5Checksum: md5SubDup, size: '128' },
@@ -4721,7 +4787,7 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
       searchFiles: jest.fn((q) =>
         String(q).includes('work-id')
           ? iter([looseOffer])
-          : iter([zeroSubPdf, subDupPdf, manualUpload])
+          : iter([zeroExcludedPdf, zeroSubPdf, subDupPdf, manualUpload])
       ),
     }
 
@@ -4786,6 +4852,9 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
     expect(inboxDupPdf.setTrashed).toHaveBeenCalledWith(true)
     expect(zeroSubPdf.setTrashed).toHaveBeenCalledWith(true)
     expect(subDupPdf.setTrashed).toHaveBeenCalledWith(true)
+    // Excluded Weekly_Dashboards subtree is never trashed or renamed even at 0 bytes
+    expect(zeroExcludedPdf.setTrashed).not.toHaveBeenCalled()
+    expect(zeroExcludedPdf.setName).not.toHaveBeenCalled()
 
     // Loose file in 06_Work_Career respects folder domain, moves to Career_Search, and preserves canonical filename
     expect(looseParent).toBe(careerDir)
@@ -4806,6 +4875,22 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
     expect(
       driveUpdates.find((u) => u.id === 'man-up').body.properties.ai_orig_name
     ).toBe('scan99 (case conflict).pdf')
+
+    // Combined Pass 1 inspection cap: 50 inspected items in 00_Inbox leaves 0 budget for loose root/domain scan
+    const fiftyIndexedInbox = Array.from({ length: 50 }, (_, idx) => ({
+      getId: () => 'idx-' + idx,
+      getName: () => 'Already Indexed ' + idx,
+      getMimeType: () => 'application/pdf',
+      getDescription: () => '[AI_INDEXED]',
+      getParents: () => iter([inboxDir]),
+    }))
+    inboxDir.searchFiles = jest.fn(() => iter(fiftyIndexedInbox))
+    global.DriveApp.searchFiles = jest.fn(() => iter([]))
+    processDriveFilesWithAiIngester()
+    expect(global.DriveApp.searchFiles).toHaveBeenCalledTimes(1)
+    expect(global.DriveApp.searchFiles.mock.calls[0][0]).not.toContain(
+      "'root-id' in parents"
+    )
 
     // Error boundary on scanLooseRootAndDomainRootUploads_
     global.DriveApp.searchFiles = jest.fn(() => {
