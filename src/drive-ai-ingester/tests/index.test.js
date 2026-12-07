@@ -552,7 +552,12 @@ describe('config and gitHubSync validation', () => {
     expect(config.customSublabelFolderMap).toEqual({
       'Tech/Alerts': 'System_Archives',
     })
-    expect(config.excludedFolders).toEqual(['Device_Backups', 'Tasker'])
+    expect(config.excludedFolders).toEqual([
+      'Device_Backups',
+      'Tasker',
+      'Weekly_Dashboards',
+      'skill-source-md',
+    ])
 
     global.PropertiesService = {
       getScriptProperties: () => ({
@@ -3896,7 +3901,7 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
       )
     ).toBe('contract.docx')
 
-    expect(
+    expect(() =>
       mod.extractOoxmlText_(
         docxFile,
         {
@@ -3908,8 +3913,89 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
         },
         'contract.docx'
       )
-    ).toBe('contract.docx')
-    expect(console.warn).toHaveBeenCalled()
+    ).toThrow('corrupt zip')
+    expect(
+      mod.extractFileContentText(
+        docxFile,
+        {
+          MimeType,
+          Utilities: {
+            unzip: () => {
+              throw new Error('corrupt zip')
+            },
+          },
+        },
+        { withStatus: true }
+      )
+    ).toEqual({ text: 'contract.docx', extractionFailed: true })
+
+    // XLSX worksheets (shared strings + inline strings + numeric + formula stripping) and sharedStrings-only fallback
+    const xlsxFile = {
+      getName: () => 'budget.xlsx',
+      getMimeType: () =>
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      getBlob: () => ({ bytes: [] }),
+    }
+    const xlsxSharedXml =
+      '<sst><si><t>Vendor</t></si><si><t>Spire Energy</t></si></sst>'
+    const xlsxSheetXml =
+      '<worksheet><sheetData><row r="1">' +
+      '<c r="A1" t="s"><v>0</v></c>' +
+      '<c r="B1" t="s"><v>1</v></c>' +
+      '<c r="C1"/>' +
+      '<c r="D1" t="inlineStr"><is><t>March Bill</t></is></c>' +
+      '<c r="E1"><f>SUM(A1:D1)</f><v>145.67</v></c>' +
+      '</row></sheetData></worksheet>'
+    expect(
+      mod.extractFileContentText(xlsxFile, {
+        MimeType,
+        Utilities: {
+          unzip: () => [
+            {
+              getName: () => 'xl/sharedStrings.xml',
+              getDataAsString: () => xlsxSharedXml,
+            },
+            {
+              getName: () => 'xl/worksheets/sheet1.xml',
+              getDataAsString: () => xlsxSheetXml,
+            },
+          ],
+        },
+      })
+    ).toBe('Vendor Spire Energy March Bill 145.67')
+    expect(
+      mod.extractFileContentText(xlsxFile, {
+        MimeType,
+        Utilities: {
+          unzip: () => [
+            {
+              getName: () => 'xl/sharedStrings.xml',
+              getDataAsString: () => xlsxSharedXml,
+            },
+          ],
+        },
+      })
+    ).toBe('Vendor Spire Energy')
+    expect(
+      mod.extractFileContentText(xlsxFile, {
+        MimeType,
+        Utilities: {
+          unzip: () => [
+            {
+              getName: () => 'xl/worksheets/sheet1.xml',
+              getDataAsString: () =>
+                '<worksheet><sheetData><row><c r="A1" t="s"><v>99</v></c><c r="B1" t="s"></c></row></sheetData></worksheet>',
+            },
+          ],
+        },
+      })
+    ).toBe('budget.xlsx')
+    expect(mod.findXmlTagBlock_('<sheetData>', 'c', 0)).toBeNull()
+    expect(mod.findXmlTagBlock_('<cell><c r="A1">ok</c>', 'c', 0).inner).toBe(
+      'ok'
+    )
+    expect(mod.findXmlTagBlock_('<c r="A1">', 'c', 0)).toBeNull()
+    expect(mod.findXmlTagBlock_('<c r="A1" t="s"><v>0', 'v', 0)).toBeNull()
   })
 
   test('trashZeroByteCorruptBinary_, trashIfBrokenShortcut_, and trashIfExactMd5DuplicateInFolder_', () => {
@@ -3990,8 +4076,98 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
           },
         },
       })
+    ).toBe('skipped')
+    expect(broken404.setTrashed).not.toHaveBeenCalled()
+
+    // Resource-keyed shortcut: trashed=true target gets trashed; non-trashed/error skipped
+    const rkTrashedSc = {
+      getId: () => 'sc-rk',
+      getMimeType: () => scMime,
+      setTrashed: jest.fn(),
+    }
+    const rkFetch = jest.fn(() =>
+      makeResponse(200, JSON.stringify({ id: 't-rk', trashed: true }))
+    )
+    expect(
+      mod.trashIfBrokenShortcut_(rkTrashedSc, {
+        Drive: {
+          Files: {
+            get: (id) => {
+              if (id === 'sc-rk') {
+                return {
+                  shortcutDetails: {
+                    targetId: 't-rk',
+                    targetResourceKey: 'rk-1',
+                  },
+                }
+              }
+              throw new Error('404 Not found without resource key')
+            },
+          },
+        },
+        UrlFetchApp: { fetch: rkFetch },
+        ScriptApp: { getOAuthToken: () => 'tok-123' },
+      })
     ).toBe('trashed')
-    expect(broken404.setTrashed).toHaveBeenCalledWith(true)
+    expect(rkFetch).toHaveBeenCalledWith(
+      expect.stringContaining('t-rk'),
+      expect.objectContaining({
+        headers: expect.objectContaining({
+          'X-Goog-Drive-Resource-Keys': 't-rk/rk-1',
+        }),
+      })
+    )
+    expect(rkTrashedSc.setTrashed).toHaveBeenCalledWith(true)
+
+    const rkFetchErr = {
+      getId: () => 'sc-rk2',
+      getMimeType: () => scMime,
+      setTrashed: jest.fn(),
+    }
+    expect(
+      mod.trashIfBrokenShortcut_(rkFetchErr, {
+        Drive: {
+          Files: {
+            get: (id) => {
+              if (id === 'sc-rk2') {
+                return {
+                  shortcutDetails: {
+                    targetId: 't-rk2',
+                    targetResourceKey: 'rk-2',
+                  },
+                }
+              }
+              throw new Error('404')
+            },
+          },
+        },
+        UrlFetchApp: {
+          fetch: () => {
+            throw new Error('network error')
+          },
+        },
+        ScriptApp: { getOAuthToken: () => 'tok-123' },
+      })
+    ).toBe('skipped')
+    expect(
+      mod.trashIfBrokenShortcut_(rkFetchErr, {
+        Drive: {
+          Files: {
+            get: (id) => {
+              if (id === 'sc-rk2') {
+                return {
+                  shortcutDetails: {
+                    targetId: 't-rk2',
+                    targetResourceKey: 'rk-2',
+                  },
+                }
+              }
+              throw new Error('404')
+            },
+          },
+        },
+      })
+    ).toBe('skipped')
 
     const trashedTargetSc = {
       getId: () => 'sc-tr',
@@ -4128,6 +4304,34 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
     expect(pagedListMock).toHaveBeenCalledTimes(2)
     expect(pagedDupFile.setTrashed).toHaveBeenCalledWith(true)
 
+    // Re-read race check: skips trash if file checksum changes between match and trash
+    let raceGetCalls = 0
+    const racedDupFile = {
+      getId: () => 'f-race',
+      getName: () => 'edited_mid_sweep.pdf',
+      setTrashed: jest.fn(),
+    }
+    expect(
+      mod.trashIfExactMd5DuplicateInFolder_(racedDupFile, 'dir-r', {
+        Drive: {
+          Files: {
+            get: () => {
+              raceGetCalls++
+              return {
+                id: 'f-race',
+                md5Checksum: raceGetCalls === 1 ? md5 : 'c'.repeat(32),
+                size: '512',
+              }
+            },
+            list: () => ({
+              files: [{ id: 'f-twin', md5Checksum: md5, size: '512' }],
+            }),
+          },
+        },
+      })
+    ).toBe(false)
+    expect(racedDupFile.setTrashed).not.toHaveBeenCalled()
+
     const uniqueFile = {
       getId: () => 'f-uniq',
       setTrashed: jest.fn(),
@@ -4186,8 +4390,58 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
     expect(mod.isOpaqueStem_('')).toBe(true)
     expect(mod.isOpaqueStem_('scan')).toBe(true)
     expect(mod.isOpaqueStem_('scan_001')).toBe(true)
+    expect(mod.isOpaqueStem_('Document_001')).toBe(true)
+    expect(mod.isOpaqueStem_('Scan 123')).toBe(true)
     expect(mod.isOpaqueStem_('1234-abcd')).toBe(true)
+    expect(mod.isOpaqueStem_('Document Retention Policy')).toBe(false)
     expect(mod.isOpaqueStem_('My Test Doc')).toBe(false)
+
+    // Conflict marker placed after extension retains clean .pdf extension
+    expect(
+      mod.formatInboxCanonicalFilename(
+        'Receipt.pdf (Case Conflict)',
+        'application/pdf',
+        { docDate: '2026-12-06', organization: ['Acme'], title: 'Receipt' },
+        null,
+        {}
+      )
+    ).toBe('2026-12-06 - Acme - Receipt.pdf')
+
+    // Lossless sharded ai_orig_name for long filenames & oversized cap guard
+    const longOrig = 'Very_Long_Original_Upload_Name_'.repeat(5) + '.pdf'
+    const shardedProps = {}
+    expect(mod.assignOriginalNameProperties_(shardedProps, longOrig)).toBe(true)
+    expect(
+      shardedProps.ai_orig_name +
+        (shardedProps.ai_orig_name_1 || '') +
+        (shardedProps.ai_orig_name_2 || '')
+    ).toBe(longOrig)
+    const absurdOrig = 'x'.repeat(2200) + '.pdf'
+    expect(mod.canStoreFullOriginalName_(absurdOrig)).toBe(false)
+    expect(mod.assignOriginalNameProperties_({}, absurdOrig)).toBe(false)
+    expect(
+      mod.normalizeManualCanonicalFileInPlace_(
+        {
+          getName: () => absurdOrig,
+          getMimeType: () => 'application/pdf',
+          setName: jest.fn(),
+        },
+        { docDate: '2026-12-06', organization: ['IRS'], title: 'Short' },
+        {}
+      )
+    ).toEqual({ moved: false, renamed: false })
+    expect(
+      mod.applyDualLayerTagsToDriveFile(
+        {
+          getId: () => 'over-1',
+          getName: () => 'short.pdf',
+          getDescription: () => '[AI_INDEXED]',
+          setDescription: jest.fn(),
+        },
+        { canonicalDomain: '01_Household', originalName: absurdOrig },
+        { Drive: { Files: { update: jest.fn() } } }
+      )
+    ).toBe(false)
 
     expect(mod.isIsoCanonicalBinaryName_('noext')).toBe(false)
     expect(mod.isIsoCanonicalBinaryName_('file.weird_ext_toolong!')).toBe(false)
@@ -4208,6 +4462,12 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
     expect(
       mod.isAlreadyCanonicalDriveFilename_(
         'Report_12345.pdf',
+        'application/pdf'
+      )
+    ).toBe(true)
+    expect(
+      mod.isAlreadyCanonicalDriveFilename_(
+        'Report_12345 (v2).pdf',
         'application/pdf'
       )
     ).toBe(true)
@@ -4381,6 +4641,10 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
     expect(offerParent).toBe(careerSearchDir)
 
     // normalizeManualCanonicalFileInPlace_ branches
+    expect(mod.normalizeManualCanonicalFileInPlace_(null, {}, {})).toEqual({
+      moved: false,
+      renamed: false,
+    })
     expect(
       mod.normalizeManualCanonicalFileInPlace_(
         {
@@ -4408,6 +4672,7 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
     ).toEqual({ moved: false, renamed: false })
     const busySub = {
       getName: () => 'Taxes',
+      getParents: () => iter([canonDomForSub]),
       getFilesByName: () => ({ hasNext: () => true }),
     }
     const cappedManual = {
@@ -4480,11 +4745,48 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
         delete propsMap[k]
       },
     }
+    // Direct domain parent reconciles incompatible subLabel while preserving compatible ones
+    expect(
+      mod.reconcileMetadataWithDirectDomain_(
+        { canonicalDomain: '02_Finance_Legal', subLabel: 'Finance/Taxes' },
+        '06_Work_Career',
+        { canonicalDomains: ['02_Finance_Legal', '06_Work_Career'] }
+      )
+    ).toEqual({
+      canonicalDomain: '06_Work_Career',
+      subLabel: 'Work/Career',
+    })
+    expect(
+      mod.reconcileMetadataWithDirectDomain_(
+        { canonicalDomain: '06_Work_Career', subLabel: 'Work/Career' },
+        '06_Work_Career',
+        { canonicalDomains: ['06_Work_Career'] }
+      )
+    ).toEqual({
+      canonicalDomain: '06_Work_Career',
+      subLabel: 'Work/Career',
+    })
+    expect(
+      mod.reconcileMetadataWithDirectDomain_(
+        { canonicalDomain: '06_Work_Career', subLabel: 'custom/match' },
+        '06_Work_Career',
+        {
+          canonicalDomains: ['06_Work_Career'],
+          customSublabelFolderMap: { 'custom/match': 'Career_Search' },
+        }
+      ).subLabel
+    ).toBe('custom/match')
+
+    const canonDomForSub = {
+      getId: () => 'fin-dom-1',
+      getName: () => '02_Finance_Legal',
+      getParents: () => iter([]),
+    }
     const taxesSub = {
       getId: () => 'taxes-sub',
       getName: () => 'Taxes',
       getFilesByName: () => iter([]),
-      getParents: () => iter([]),
+      getParents: () => iter([canonDomForSub]),
     }
     let manualName = 'scan0001 (case conflict).pdf'
     let manualDesc = ''
@@ -4548,6 +4850,37 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
         props
       )
     ).toBe(false)
+
+    // Retry guard: if pending file was moved into an excluded folder like skill-source-md, skip in-place rename
+    const skillDir = {
+      getId: () => 'skill-dir',
+      getName: () => 'skill-source-md',
+      getParents: () => iter([canonDomForSub]),
+    }
+    const movedToSkillFile = {
+      getId: () => 'moved-skill-1',
+      getName: () => 'raw_skill_notes.md',
+      setName: jest.fn(),
+      getMimeType: () => 'text/markdown',
+      getLastUpdated: () => new Date('2026-12-06T12:00:00Z'),
+      getParents: () => iter([skillDir]),
+      getDescription: () => '',
+      setDescription: jest.fn(),
+    }
+    expect(
+      mod.completeFileFilingAndTagging_(
+        movedToSkillFile,
+        { canonicalDomain: '02_Finance_Legal', title: 'Moved' },
+        'raw_skill_notes.md',
+        { canonicalDomains: ['02_Finance_Legal'], inboxFolderName: '00_Inbox' },
+        {
+          DriveApp: { getRootFolder: () => rootFolder },
+          Drive: { Files: { update: jest.fn() } },
+        },
+        props
+      )
+    ).toBe(true)
+    expect(movedToSkillFile.setName).not.toHaveBeenCalled()
   })
 
   test('processDriveFilesWithAiIngester runner cleans shortcuts/0-byte/MD5-dups and auto-files loose domain-root + manual subfolder uploads', () => {
@@ -4751,7 +5084,7 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
         get: jest.fn((id) => {
           if (id === 'sc-broken')
             return { shortcutDetails: { targetId: 'missing' } }
-          if (id === 'missing') throw new Error('404 File not found')
+          if (id === 'missing') return { id: 'missing', trashed: true }
           if (id === 'inb-dup')
             return { id, md5Checksum: md5InboxDup, size: '256' }
           if (id === 'sub-dup')
@@ -4876,7 +5209,8 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
       driveUpdates.find((u) => u.id === 'man-up').body.properties.ai_orig_name
     ).toBe('scan99 (case conflict).pdf')
 
-    // Combined Pass 1 inspection cap: 50 inspected items in 00_Inbox leaves 0 budget for loose root/domain scan
+    // Reserve priority share: 50 indexed items in 00_Inbox stops at 35, leaving 15 slots for loose root/domain scan
+    let inboxReadCount = 0
     const fiftyIndexedInbox = Array.from({ length: 50 }, (_, idx) => ({
       getId: () => 'idx-' + idx,
       getName: () => 'Already Indexed ' + idx,
@@ -4884,13 +5218,38 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
       getDescription: () => '[AI_INDEXED]',
       getParents: () => iter([inboxDir]),
     }))
-    inboxDir.searchFiles = jest.fn(() => iter(fiftyIndexedInbox))
+    inboxDir.searchFiles = jest.fn(() => {
+      let i = 0
+      return {
+        hasNext: () => i < fiftyIndexedInbox.length,
+        next: () => {
+          inboxReadCount++
+          return fiftyIndexedInbox[i++]
+        },
+      }
+    })
     global.DriveApp.searchFiles = jest.fn(() => iter([]))
     processDriveFilesWithAiIngester()
-    expect(global.DriveApp.searchFiles).toHaveBeenCalledTimes(1)
-    expect(global.DriveApp.searchFiles.mock.calls[0][0]).not.toContain(
+    expect(inboxReadCount).toBe(35)
+    expect(global.DriveApp.searchFiles).toHaveBeenCalledTimes(2)
+    expect(global.DriveApp.searchFiles.mock.calls[0][0]).toContain(
       "'root-id' in parents"
     )
+
+    // Unreadable file.getDescription throws -> skipped safely before cleanup
+    const unreadableDescFile = {
+      getId: () => 'bad-desc-1',
+      getName: () => 'unreadable.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 0,
+      getDescription: () => {
+        throw new Error('desc read failed')
+      },
+      setTrashed: jest.fn(),
+    }
+    inboxDir.searchFiles = jest.fn(() => iter([unreadableDescFile]))
+    processDriveFilesWithAiIngester()
+    expect(unreadableDescFile.setTrashed).not.toHaveBeenCalled()
 
     // Error boundary on scanLooseRootAndDomainRootUploads_
     global.DriveApp.searchFiles = jest.fn(() => {

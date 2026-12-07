@@ -73,6 +73,16 @@ function getDriveIngesterConfig() {
         'Weekly_Dashboards',
         'skill-source-md',
       ]
+  var protectedExcluded = ['Weekly_Dashboards', 'skill-source-md']
+  var seenExcluded = {}
+  excludedFolders.forEach(function (name) {
+    seenExcluded[String(name).trim().toLowerCase()] = true
+  })
+  protectedExcluded.forEach(function (name) {
+    if (!seenExcluded[name.toLowerCase()]) {
+      excludedFolders.push(name)
+    }
+  })
 
   return {
     geminiApiKey: getProp('GEMINI_API_KEY') || '',
