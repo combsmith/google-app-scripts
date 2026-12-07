@@ -54,23 +54,71 @@ function getDriveIngesterConfig() {
     }
   }
 
-  var rawExcluded = getProp('EXCLUDED_DRIVE_FOLDERS')
-  var excludedFolders = rawExcluded
-    ? rawExcluded
-        .split(',')
-        .map(function (f) {
-          return f.trim()
-        })
-        .filter(Boolean)
-    : [
-        'Device_Backups',
-        'Device-Backups',
-        'NAS_Backups',
-        'System_Archives',
-        'Hardware_Licenses',
-        'Tasker',
-        'Historical_Archives',
-      ]
+  var parseCsvList = function (raw) {
+    return raw
+      ? String(raw)
+          .split(',')
+          .map(function (f) {
+            return f.trim()
+          })
+          .filter(Boolean)
+      : []
+  }
+  var parsedExcluded = parseCsvList(getProp('EXCLUDED_DRIVE_FOLDERS'))
+  var excludedFolders =
+    parsedExcluded.length > 0
+      ? parsedExcluded
+      : [
+          'Device_Backups',
+          'Device-Backups',
+          'System_Archives',
+          'Hardware_Licenses',
+          'Historical_Archives',
+        ]
+  var protectedExcluded = parseCsvList(getProp('PROTECTED_DRIVE_FOLDERS'))
+  var seenExcluded = {}
+  excludedFolders.forEach(function (name) {
+    seenExcluded[String(name).trim().toLowerCase()] = true
+  })
+  protectedExcluded.forEach(function (name) {
+    if (!seenExcluded[name.toLowerCase()]) {
+      excludedFolders.push(name)
+      seenExcluded[name.toLowerCase()] = true
+    }
+  })
+
+  var parseBoundedNumber = function (raw, fallback, minVal, maxVal, floorInt) {
+    var text = raw === null || raw === undefined ? '' : String(raw).trim()
+    if (!text) return fallback
+    var parsed = Number(text)
+    if (!isFinite(parsed)) return fallback
+    var normalized = floorInt ? Math.floor(parsed) : parsed
+    var bounded = Math.max(minVal, normalized)
+    return maxVal === null ? bounded : Math.min(maxVal, bounded)
+  }
+
+  var cleanupDryRun =
+    String(getProp('DRIVE_INGESTER_CLEANUP_DRY_RUN') || '')
+      .trim()
+      .toLowerCase() === 'true'
+  var maxCleanupTrashPerRun = parseBoundedNumber(
+    getProp('MAX_CLEANUP_TRASH_PER_RUN'),
+    10,
+    1,
+    50,
+    true
+  )
+  var cleanupMinAgeMinutes = parseBoundedNumber(
+    getProp('CLEANUP_MIN_AGE_MINUTES'),
+    2,
+    0,
+    null,
+    false
+  )
+  var ingestTabularContent =
+    String(getProp('INGEST_TABULAR_CONTENT') || '')
+      .trim()
+      .toLowerCase() === 'true'
 
   return {
     geminiApiKey: getProp('GEMINI_API_KEY') || '',
@@ -85,6 +133,11 @@ function getDriveIngesterConfig() {
     driveRootFolderId: getProp('DRIVE_ROOT_FOLDER_ID') || '',
     customSublabelFolderMap: customSublabelFolderMap,
     excludedFolders: excludedFolders,
+    protectedExcludedFolders: protectedExcluded,
+    cleanupDryRun: cleanupDryRun,
+    maxCleanupTrashPerRun: maxCleanupTrashPerRun,
+    cleanupMinAgeMinutes: cleanupMinAgeMinutes,
+    ingestTabularContent: ingestTabularContent,
 
     // 7 Canonical Domain Folders & Label Tree
     canonicalDomains: [
