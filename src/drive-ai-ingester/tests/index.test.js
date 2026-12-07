@@ -558,16 +558,56 @@ describe('config and gitHubSync validation', () => {
       'Weekly_Dashboards',
       'skill-source-md',
     ])
+    expect(config.cleanupDryRun).toBe(false)
+    expect(config.maxCleanupTrashPerRun).toBe(10)
+    expect(config.cleanupMinAgeMinutes).toBe(2)
+    expect(config.ingestTabularContent).toBe(true)
 
     global.PropertiesService = {
       getScriptProperties: () => ({
-        getProperty: (k) =>
-          k === 'CUSTOM_SUBLABEL_FOLDER_MAP' ? '{bad-json' : null,
+        getProperty: (k) => {
+          if (k === 'CUSTOM_SUBLABEL_FOLDER_MAP') return '{bad-json'
+          if (k === 'DRIVE_INGESTER_CLEANUP_DRY_RUN') return 'TRUE'
+          if (k === 'MAX_CLEANUP_TRASH_PER_RUN') return '99'
+          if (k === 'CLEANUP_MIN_AGE_MINUTES') return '0'
+          if (k === 'INGEST_TABULAR_CONTENT') return 'False'
+          return null
+        },
       }),
     }
-    const configDefaults = getDriveIngesterConfig()
-    expect(configDefaults.customSublabelFolderMap).toEqual({})
+    const configOverrides = getDriveIngesterConfig()
+    expect(configOverrides.customSublabelFolderMap).toEqual({})
+    expect(configOverrides.cleanupDryRun).toBe(true)
+    expect(configOverrides.maxCleanupTrashPerRun).toBe(50)
+    expect(configOverrides.cleanupMinAgeMinutes).toBe(0)
+    expect(configOverrides.ingestTabularContent).toBe(false)
     expect(console.warn).toHaveBeenCalled()
+
+    global.PropertiesService = {
+      getScriptProperties: () => ({
+        getProperty: (k) => {
+          if (k === 'MAX_CLEANUP_TRASH_PER_RUN') return '0'
+          if (k === 'CLEANUP_MIN_AGE_MINUTES') return '-3'
+          return null
+        },
+      }),
+    }
+    const configLowClamped = getDriveIngesterConfig()
+    expect(configLowClamped.maxCleanupTrashPerRun).toBe(1)
+    expect(configLowClamped.cleanupMinAgeMinutes).toBe(0)
+
+    global.PropertiesService = {
+      getScriptProperties: () => ({
+        getProperty: (k) => {
+          if (k === 'MAX_CLEANUP_TRASH_PER_RUN') return 'not-a-number'
+          if (k === 'CLEANUP_MIN_AGE_MINUTES') return 'nan'
+          return null
+        },
+      }),
+    }
+    const configNanDefaults = getDriveIngesterConfig()
+    expect(configNanDefaults.maxCleanupTrashPerRun).toBe(10)
+    expect(configNanDefaults.cleanupMinAgeMinutes).toBe(2)
   })
 
   test('gitHubSync initializes 404 quarterly shards with 3-layer header and inserts into </details>', () => {
@@ -5260,5 +5300,459 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
     expect(console.warn).toHaveBeenCalledWith(
       expect.stringContaining('Could not search loose root/domain uploads')
     )
+  })
+
+  test('safety guards enforce cleanup age threshold, dryRun mode, per-run trash cap, and tabular redaction/opt-out', () => {
+    const fixedNow = Date.parse('2026-12-06T12:10:00Z')
+    expect(mod.isFileOldEnoughForCleanup_(null, 2, fixedNow)).toBe(true)
+    expect(mod.isFileOldEnoughForCleanup_({}, undefined, fixedNow)).toBe(true)
+    expect(mod.isFileOldEnoughForCleanup_({}, Number.NaN, fixedNow)).toBe(true)
+    expect(
+      mod.isFileOldEnoughForCleanup_(
+        { getLastUpdated: () => new Date('invalid') },
+        2,
+        fixedNow
+      )
+    ).toBe(true)
+    expect(
+      mod.isFileOldEnoughForCleanup_(
+        { getLastUpdated: () => new Date(fixedNow - 60000) },
+        0,
+        fixedNow
+      )
+    ).toBe(true)
+    expect(
+      mod.isFileOldEnoughForCleanup_(
+        { getLastUpdated: () => new Date(fixedNow - 60000) },
+        2,
+        fixedNow
+      )
+    ).toBe(false)
+    expect(
+      mod.isFileOldEnoughForCleanup_(
+        { getLastUpdated: () => new Date(fixedNow - 120000) },
+        2,
+        fixedNow
+      )
+    ).toBe(true)
+    expect(
+      mod.isFileOldEnoughForCleanup_(
+        { getLastUpdated: () => new Date(Date.now() - 300000) },
+        2
+      )
+    ).toBe(true)
+
+    expect(mod.redactSensitiveTabularText_('')).toBe('')
+    const secretA = 'AIza' + 'FakeToken01234567890'
+    const secretB = 'ghp_' + 'FakeToken01234567890'
+    const secretC = 'sk-' + 'FakeToken01234567890'
+    const ssnVal = ['123', '45', '6789'].join('-')
+    const cardFour = ['4111', '2222', '3333', '4444'].join(' ')
+    const cardAmex = ['3782', '822463', '10005'].join('-')
+    const acctLong = '1234567890123456'
+    const redacted = mod.redactSensitiveTabularText_(
+      `k=${secretA} ${secretB} ${secretC} ssn=${ssnVal} c=${cardFour} ${cardAmex} a=${acctLong} inv=12345`
+    )
+    expect(redacted).not.toContain(secretA)
+    expect(redacted).not.toContain(secretB)
+    expect(redacted).not.toContain(secretC)
+    expect(redacted).not.toContain(ssnVal)
+    expect(redacted).not.toContain(cardFour)
+    expect(redacted).not.toContain(cardAmex)
+    expect(redacted).not.toContain(acctLong)
+    expect(redacted).toContain('[REDACTED_SECRET]')
+    expect(redacted).toContain('[REDACTED_SSN]')
+    expect(redacted).toContain('[REDACTED_CARD]')
+    expect(redacted).toContain('[REDACTED_NUMBER]')
+    expect(redacted).toContain('inv=12345')
+
+    const csvFile = {
+      getName: () => 'budget.csv',
+      getMimeType: () => 'text/csv',
+      getBlob: () => ({
+        getDataAsString: () => `ssn,${ssnVal}\n` + 'x'.repeat(2000),
+      }),
+    }
+    const optedOutCsv = mod.extractFileContentText(
+      csvFile,
+      { MimeType },
+      {
+        ingestTabularContent: false,
+      }
+    )
+    expect(optedOutCsv).toBe('budget.csv')
+    const redactedCsv = mod.extractFileContentText(csvFile, { MimeType })
+    expect(redactedCsv).toContain('[REDACTED_SSN]')
+    expect(redactedCsv).toHaveLength(1500)
+
+    const xlsxMime =
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    const xlsxUnzip = jest.fn(() => [
+      {
+        getName: () => 'xl/sharedStrings.xml',
+        getDataAsString: () => `<sst><si><t>${ssnVal}</t></si></sst>`,
+      },
+      {
+        getName: () => 'xl/worksheets/sheet1.xml',
+        getDataAsString: () =>
+          '<worksheet><sheetData><row><c r="A1" t="s"><v>0</v></c></row></sheetData></worksheet>',
+      },
+    ])
+    const xlsxFile = {
+      getName: () => 'ledger.xlsx',
+      getMimeType: () => xlsxMime,
+      getBlob: () => ({ type: 'xlsx' }),
+    }
+    expect(
+      mod.extractFileContentText(
+        xlsxFile,
+        { MimeType, Utilities: { unzip: xlsxUnzip } },
+        { ingestTabularContent: false }
+      )
+    ).toBe('ledger.xlsx')
+    expect(xlsxUnzip).not.toHaveBeenCalled()
+    expect(
+      mod.extractFileContentText(
+        xlsxFile,
+        { MimeType, Utilities: { unzip: xlsxUnzip } },
+        { ingestTabularContent: true }
+      )
+    ).toBe('[REDACTED_SSN]')
+
+    const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {})
+    expect(mod.isKnownZeroByteBinary_(null, 'application/pdf')).toBe(false)
+    expect(mod.isKnownZeroByteBinary_({}, 'application/pdf')).toBe(false)
+    expect(
+      mod.isKnownZeroByteBinary_({ getSize: () => '' }, 'application/pdf')
+    ).toBe(false)
+    const dryZero = {
+      getName: () => 'zero.pdf',
+      getSize: () => 0,
+      setTrashed: jest.fn(),
+    }
+    expect(
+      mod.trashZeroByteCorruptBinary_(dryZero, 'application/pdf', {
+        dryRun: true,
+      })
+    ).toBe(false)
+    expect(dryZero.setTrashed).not.toHaveBeenCalled()
+    expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('[DRY_RUN]'))
+
+    const dryShortcut = {
+      getId: () => 'sc-dry',
+      getMimeType: () => 'application/vnd.google-apps.shortcut',
+      setTrashed: jest.fn(),
+    }
+    expect(
+      mod.trashIfBrokenShortcut_(
+        dryShortcut,
+        {
+          Drive: {
+            Files: {
+              get: (id) =>
+                id === 'sc-dry'
+                  ? { shortcutDetails: { targetId: 'dead-target' } }
+                  : { id: 'dead-target', trashed: true },
+            },
+          },
+        },
+        { dryRun: true }
+      )
+    ).toBe('skipped')
+    expect(dryShortcut.setTrashed).not.toHaveBeenCalled()
+
+    const dryDup = {
+      getId: () => 'dup-dry',
+      getName: () => 'dup.pdf',
+      setTrashed: jest.fn(),
+    }
+    const md5Dry = 'd'.repeat(32)
+    expect(
+      mod.trashIfExactMd5DuplicateInFolder_(
+        dryDup,
+        'fld-1',
+        {
+          Drive: {
+            Files: {
+              get: () => ({ id: 'dup-dry', md5Checksum: md5Dry, size: '42' }),
+              list: () => ({
+                files: [{ id: 'twin', md5Checksum: md5Dry, size: '42' }],
+              }),
+            },
+          },
+        },
+        { dryRun: true }
+      )
+    ).toBe(false)
+    expect(dryDup.setTrashed).not.toHaveBeenCalled()
+
+    let rootDir
+    const taxFolder = {
+      getId: () => 'tax-fld',
+      getName: () => 'Taxes',
+      getFilesByName: () => iter([]),
+    }
+    const finFolder = {
+      getId: () => 'fin-fld',
+      getName: () => '02_Finance_Legal',
+      getParents: () => iter([rootDir]),
+    }
+    taxFolder.getParents = () => iter([finFolder])
+    const inboxFolder = {
+      getId: () => 'inb-fld',
+      getName: () => '00_Inbox',
+      getParents: () => iter([rootDir]),
+    }
+    rootDir = {
+      getId: () => 'root-fld',
+      getName: () => 'My Drive',
+      getFoldersByName: (n) => iter(n === '00_Inbox' ? [inboxFolder] : []),
+    }
+    const dryManual = {
+      getId: () => 'man-dry',
+      getName: () => 'scan (case conflict).pdf',
+      setName: jest.fn(),
+      getMimeType: () => 'application/pdf',
+      getLastUpdated: () => new Date('2026-12-06T12:00:00Z'),
+      getParents: () => iter([taxFolder]),
+      getDescription: () => '',
+      setDescription: jest.fn(),
+    }
+    const dryRenameRes = mod.normalizeManualCanonicalFileInPlace_(
+      dryManual,
+      { docDate: '2026-12-06', organization: ['IRS'], title: 'Form' },
+      {},
+      { dryRun: true }
+    )
+    expect(dryRenameRes).toEqual({
+      moved: false,
+      renamed: false,
+      dryRun: true,
+      wouldRenameTo: '2026-12-06 - IRS - Form.pdf',
+    })
+    expect(dryManual.setName).not.toHaveBeenCalled()
+
+    const propsStore = {}
+    const propsMock = {
+      getProperty: (k) => propsStore[k] || null,
+      setProperty: (k, v) => {
+        propsStore[k] = String(v)
+      },
+      deleteProperty: (k) => {
+        delete propsStore[k]
+      },
+    }
+    expect(
+      mod.completeFileFilingAndTagging_(
+        dryManual,
+        { docDate: '2026-12-06', organization: ['IRS'], title: 'Form' },
+        'scan (case conflict).pdf',
+        {
+          canonicalDomains: ['02_Finance_Legal'],
+          inboxFolderName: '00_Inbox',
+          cleanupDryRun: true,
+        },
+        {
+          DriveApp: { getRootFolder: () => rootDir },
+          Drive: { Files: { update: jest.fn() } },
+        },
+        propsMock
+      )
+    ).toBe(true)
+    expect(dryManual.setName).not.toHaveBeenCalled()
+
+    // Runner test: age threshold + trash cap + dryRun + ingestTabularContent opt-out
+    const runnerProps = {}
+    global.PropertiesService = {
+      getScriptProperties: () => ({
+        getProperty: (k) => runnerProps[k] || null,
+        setProperty: (k, v) => {
+          runnerProps[k] = String(v)
+        },
+        deleteProperty: (k) => {
+          delete runnerProps[k]
+        },
+      }),
+    }
+    global.LockService = {
+      getScriptLock: () => ({ tryLock: () => true, releaseLock: jest.fn() }),
+    }
+    global.MimeType = MimeType
+    global.DocumentApp = { openById: jest.fn() }
+    const freshNow = new Date()
+    const freshZero = {
+      getId: () => 'fresh-0',
+      getName: () => 'fresh_zero.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 0,
+      getLastUpdated: () => freshNow,
+      getDescription: () => '',
+      getParents: () => iter([taxFolder]),
+      setTrashed: jest.fn(),
+    }
+    const freshManual = {
+      getId: () => 'fresh-man',
+      getName: () => 'fresh_scan.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 100,
+      getLastUpdated: () => freshNow,
+      getDescription: () => '',
+      getParents: () => iter([taxFolder]),
+      setName: jest.fn(),
+      setTrashed: jest.fn(),
+    }
+    const freshShortcut = {
+      getId: () => 'fresh-sc',
+      getName: () => 'Fresh Shortcut',
+      getMimeType: () => 'application/vnd.google-apps.shortcut',
+      getLastUpdated: () => freshNow,
+      getDescription: () => '',
+      getParents: () => iter([inboxFolder]),
+      setTrashed: jest.fn(),
+    }
+    finFolder.getFoldersByName = (n) => iter(n === 'Taxes' ? [taxFolder] : [])
+    finFolder.createFolder = () => taxFolder
+    rootDir.getFoldersByName = (n) =>
+      iter(
+        n === '00_Inbox'
+          ? [inboxFolder]
+          : n === '02_Finance_Legal'
+            ? [finFolder]
+            : []
+      )
+    rootDir.createFolder = () => finFolder
+    let freshCsvParent = inboxFolder
+    const freshCsv = {
+      getId: () => 'fresh-csv',
+      getName: () => 'family_roster.csv',
+      getMimeType: () => 'text/csv',
+      getBlob: () => ({ getDataAsString: () => `secret,${ssnVal}` }),
+      getLastUpdated: () => freshNow,
+      getUrl: () => 'https://drive.google.com/file/d/fresh-csv',
+      isTrashed: () => false,
+      getDescription: () => '',
+      setDescription: jest.fn(),
+      getParents: () => iter([freshCsvParent]),
+      moveTo: jest.fn((dest) => {
+        freshCsvParent = dest
+      }),
+      setName: jest.fn(),
+    }
+    const geminiPayloads = []
+    global.UrlFetchApp = {
+      fetch: jest.fn((url, opts) => {
+        if (
+          String(url).startsWith('https://generativelanguage.googleapis.com/')
+        ) {
+          geminiPayloads.push(String(opts.payload || ''))
+          return makeResponse(
+            200,
+            geminiBody(
+              JSON.stringify({
+                canonicalDomain: '02_Finance_Legal',
+                subLabel: 'Finance/Taxes',
+                organization: ['IRS'],
+                title: 'Roster',
+                docDate: '2026-12-06',
+              })
+            )
+          )
+        }
+        return makeResponse(opts?.method === 'get' ? 404 : 201, '{}')
+      }),
+    }
+    global.Drive = {
+      Files: {
+        get: jest.fn((id) => {
+          if (id.startsWith('old-sc'))
+            return { shortcutDetails: { targetId: 'dead-tgt' } }
+          if (id === 'dead-tgt') return { id: 'dead-tgt', trashed: true }
+          return { id, md5Checksum: md5Dry, size: '100' }
+        }),
+        list: jest.fn(() => ({ files: [] })),
+        update: jest.fn(),
+      },
+    }
+    global.getDriveIngesterConfig = () => ({
+      geminiApiKey: 'key-123',
+      geminiModels: ['gemini-3.1-flash-lite'],
+      canonicalDomains: ['02_Finance_Legal'],
+      inboxFolderName: '00_Inbox',
+      noteLogSharding: 'quarterly',
+      cleanupDryRun: false,
+      maxCleanupTrashPerRun: 1,
+      cleanupMinAgeMinutes: 2,
+      ingestTabularContent: false,
+    })
+    inboxFolder.searchFiles = jest.fn(() => iter([freshShortcut, freshCsv]))
+    global.DriveApp = {
+      getRootFolder: () => rootDir,
+      getFileById: () => freshCsv,
+      searchFiles: jest.fn((q) =>
+        String(q).includes("'root-fld'")
+          ? iter([])
+          : iter([freshZero, freshManual])
+      ),
+    }
+    processDriveFilesWithAiIngester()
+    expect(freshZero.setTrashed).not.toHaveBeenCalled()
+    expect(freshShortcut.setTrashed).not.toHaveBeenCalled()
+    expect(freshManual.setName).not.toHaveBeenCalled()
+    expect(freshCsv.setDescription).toHaveBeenCalled()
+    expect(geminiPayloads).toHaveLength(1)
+    expect(geminiPayloads[0]).not.toContain(ssnVal)
+
+    // Cap at maxCleanupTrashPerRun: 1 when 2 old broken shortcuts exist
+    const oldDate = new Date('2026-12-06T12:00:00Z')
+    const oldSc1 = {
+      getId: () => 'old-sc-1',
+      getName: () => 'Old Broken 1',
+      getMimeType: () => 'application/vnd.google-apps.shortcut',
+      getLastUpdated: () => oldDate,
+      getDescription: () => '',
+      getParents: () => iter([inboxFolder]),
+      setTrashed: jest.fn(),
+    }
+    const oldSc2 = {
+      getId: () => 'old-sc-2',
+      getName: () => 'Old Broken 2',
+      getMimeType: () => 'application/vnd.google-apps.shortcut',
+      getLastUpdated: () => oldDate,
+      getDescription: () => '',
+      getParents: () => iter([inboxFolder]),
+      setTrashed: jest.fn(),
+    }
+    inboxFolder.searchFiles = jest.fn(() => iter([oldSc1, oldSc2]))
+    global.DriveApp.searchFiles = jest.fn(() => iter([]))
+    processDriveFilesWithAiIngester()
+    expect(oldSc1.setTrashed).toHaveBeenCalledWith(true)
+    expect(oldSc2.setTrashed).not.toHaveBeenCalled()
+
+    // dryRunCleanup: true skips trashing and in-place rename while logging [DRY_RUN]
+    const dryRunZero = {
+      getId: () => 'dry-zero-runner',
+      getName: () => 'dry_zero.pdf',
+      getMimeType: () => 'application/pdf',
+      getSize: () => 0,
+      getLastUpdated: () => oldDate,
+      getDescription: () => '',
+      getParents: () => iter([inboxFolder]),
+      setTrashed: jest.fn(),
+    }
+    global.getDriveIngesterConfig = () => ({
+      geminiApiKey: 'key-123',
+      geminiModels: ['gemini-3.1-flash-lite'],
+      canonicalDomains: ['02_Finance_Legal'],
+      inboxFolderName: '00_Inbox',
+      noteLogSharding: 'quarterly',
+      cleanupDryRun: true,
+      maxCleanupTrashPerRun: 10,
+      cleanupMinAgeMinutes: 2,
+      ingestTabularContent: true,
+    })
+    inboxFolder.searchFiles = jest.fn(() => iter([dryRunZero]))
+    processDriveFilesWithAiIngester()
+    expect(dryRunZero.setTrashed).not.toHaveBeenCalled()
+    expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('[DRY_RUN]'))
   })
 })

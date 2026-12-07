@@ -84,6 +84,39 @@ function getDriveIngesterConfig() {
     }
   })
 
+  var parseBoundedNumber = function (raw, fallback, minVal, maxVal, floorInt) {
+    var text = raw === null || raw === undefined ? '' : String(raw).trim()
+    if (!text) return fallback
+    var parsed = Number(text)
+    if (!isFinite(parsed)) return fallback
+    var normalized = floorInt ? Math.floor(parsed) : parsed
+    var bounded = Math.max(minVal, normalized)
+    return maxVal === null ? bounded : Math.min(maxVal, bounded)
+  }
+
+  var cleanupDryRun =
+    String(getProp('DRIVE_INGESTER_CLEANUP_DRY_RUN') || '')
+      .trim()
+      .toLowerCase() === 'true'
+  var maxCleanupTrashPerRun = parseBoundedNumber(
+    getProp('MAX_CLEANUP_TRASH_PER_RUN'),
+    10,
+    1,
+    50,
+    true
+  )
+  var cleanupMinAgeMinutes = parseBoundedNumber(
+    getProp('CLEANUP_MIN_AGE_MINUTES'),
+    2,
+    0,
+    null,
+    false
+  )
+  var ingestTabularContent =
+    String(getProp('INGEST_TABULAR_CONTENT') || '')
+      .trim()
+      .toLowerCase() !== 'false'
+
   return {
     geminiApiKey: getProp('GEMINI_API_KEY') || '',
     geminiModels: geminiModels,
@@ -97,6 +130,10 @@ function getDriveIngesterConfig() {
     driveRootFolderId: getProp('DRIVE_ROOT_FOLDER_ID') || '',
     customSublabelFolderMap: customSublabelFolderMap,
     excludedFolders: excludedFolders,
+    cleanupDryRun: cleanupDryRun,
+    maxCleanupTrashPerRun: maxCleanupTrashPerRun,
+    cleanupMinAgeMinutes: cleanupMinAgeMinutes,
+    ingestTabularContent: ingestTabularContent,
 
     // 7 Canonical Domain Folders & Label Tree
     canonicalDomains: [

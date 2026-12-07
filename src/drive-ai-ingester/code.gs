@@ -408,7 +408,9 @@ function executeDriveFilingOrInPlaceRename_(
         reason: 'ineligible-for-in-place-rename',
       }
     }
-    return normalizeManualCanonicalFileInPlace_(file, filingMeta, services)
+    return normalizeManualCanonicalFileInPlace_(file, filingMeta, services, {
+      dryRun: Boolean(config?.cleanupDryRun),
+    })
   }
   return result
 }
@@ -910,20 +912,48 @@ function processSingleDriveCandidate_(file, ctx) {
       return 'skipped'
     }
 
+    var oldEnoughForCleanup = isFileOldEnoughForCleanup_(
+      file,
+      config.cleanupMinAgeMinutes
+    )
+    var dryRunCleanup = Boolean(config.cleanupDryRun)
+    var maxTrash =
+      Number(config.maxCleanupTrashPerRun) > 0
+        ? config.maxCleanupTrashPerRun
+        : 10
+    var canTrashMore = (ctx.trashedCount || 0) < maxTrash
+
     if (mime === SHORTCUT_MIME_) {
-      return trashIfBrokenShortcut_(file, services)
+      if (!oldEnoughForCleanup || !canTrashMore) {
+        return 'skipped'
+      }
+      var shortcutOutcome = trashIfBrokenShortcut_(file, services, {
+        dryRun: dryRunCleanup,
+      })
+      if (shortcutOutcome === 'trashed') {
+        ctx.trashedCount = (ctx.trashedCount || 0) + 1
+      }
+      return shortcutOutcome
     }
 
     if (!isEligibleDocumentMime_(mime, services.MimeType)) {
       return 'skipped'
     }
 
-    if (trashZeroByteCorruptBinary_(file, mime)) {
-      return 'trashed'
+    if (isKnownZeroByteBinary_(file, mime)) {
+      if (
+        oldEnoughForCleanup &&
+        canTrashMore &&
+        trashZeroByteCorruptBinary_(file, mime, { dryRun: dryRunCleanup })
+      ) {
+        ctx.trashedCount = (ctx.trashedCount || 0) + 1
+        return 'trashed'
+      }
+      return 'skipped'
     }
 
     var needsAutoFile = isInboxFile || isRootFile || Boolean(directDomainParent)
-    if (!needsAutoFile) {
+    if (!needsAutoFile && oldEnoughForCleanup && canTrashMore) {
       var immediateParent = getImmediateParentFolder_(file)
       var immediateParentId =
         immediateParent && typeof immediateParent.getId === 'function'
@@ -931,10 +961,21 @@ function processSingleDriveCandidate_(file, ctx) {
           : ''
       if (
         immediateParentId &&
-        trashIfExactMd5DuplicateInFolder_(file, immediateParentId, services)
+        trashIfExactMd5DuplicateInFolder_(file, immediateParentId, services, {
+          dryRun: dryRunCleanup,
+        })
       ) {
+        ctx.trashedCount = (ctx.trashedCount || 0) + 1
         return 'trashed'
       }
+    }
+
+    if (
+      !needsAutoFile &&
+      !isAlreadyCanonicalDriveFilename_(fileName, mime) &&
+      !oldEnoughForCleanup
+    ) {
+      return 'skipped'
     }
 
     var folderPathParts = getFolderPathForFile(file)
@@ -956,6 +997,7 @@ function processSingleDriveCandidate_(file, ctx) {
 
     var extractedContent = extractFileContentText(file, services, {
       withStatus: true,
+      ingestTabularContent: config.ingestTabularContent !== false,
     })
     if (extractedContent && extractedContent.extractionFailed) {
       console.warn(
@@ -988,7 +1030,8 @@ function processSingleDriveCandidate_(file, ctx) {
         directDomainParent
       )
 
-      if (needsAutoFile) {
+      var refreshedCanTrashMore = (ctx.trashedCount || 0) < maxTrash
+      if (needsAutoFile && oldEnoughForCleanup && refreshedCanTrashMore) {
         var destFolderId = findAutoFileDestinationId_(
           metadata,
           directDomainParent,
@@ -997,8 +1040,11 @@ function processSingleDriveCandidate_(file, ctx) {
         )
         if (
           destFolderId &&
-          trashIfExactMd5DuplicateInFolder_(file, destFolderId, services)
+          trashIfExactMd5DuplicateInFolder_(file, destFolderId, services, {
+            dryRun: dryRunCleanup,
+          })
         ) {
+          ctx.trashedCount = (ctx.trashedCount || 0) + 1
           return 'trashed'
         }
       }
@@ -1007,6 +1053,7 @@ function processSingleDriveCandidate_(file, ctx) {
         ? resolveIngesterSubfolderName(targetDomain, metadata.subLabel, config)
         : ''
       var willRenameInPlace =
+        !dryRunCleanup &&
         !needsAutoFile &&
         !isAlreadyCanonicalDriveFilename_(originalNameBeforeMove, mime) &&
         typeof file.setName === 'function'
@@ -1252,6 +1299,7 @@ function processDriveFilesWithAiIngester() {
       seenFileIds: seenFileIds,
       maxFilesPerRun: MAX_FILES_PER_RUN,
       processedCount: processedCount,
+      trashedCount: 0,
     }
     var inboxInspectedCount = 0
     var looseInspectedCount = 0
@@ -2016,16 +2064,82 @@ function isExcludedDriveFile(file, config) {
   )
 }
 
+var TABULAR_REDACTION_RULES_ = [
+  {
+    pattern:
+      /\b(?:AIza[0-9A-Za-z_-]{20,}|ghp_[0-9A-Za-z]{20,}|gho_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,}|sk-[0-9A-Za-z_-]{20,})\b/g,
+    replacement: '[REDACTED_SECRET]',
+  },
+  {
+    pattern: /\b\d{3}[ -]\d{2}[ -]\d{4}\b/g,
+    replacement: '[REDACTED_SSN]',
+  },
+  {
+    pattern: /\b\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{1,7}\b/g,
+    replacement: '[REDACTED_CARD]',
+  },
+  {
+    pattern: /\b\d{4}[ -]\d{6}[ -]\d{5}\b/g,
+    replacement: '[REDACTED_CARD]',
+  },
+  {
+    pattern: /\b\d{13,19}\b/g,
+    replacement: '[REDACTED_NUMBER]',
+  },
+]
+
+function redactSensitiveTabularText_(text) {
+  let sanitized = String(text || '')
+  if (!sanitized) return ''
+  for (const rule of TABULAR_REDACTION_RULES_) {
+    sanitized = sanitized.replace(rule.pattern, rule.replacement)
+  }
+  return sanitized
+}
+
+function isFileOldEnoughForCleanup_(file, minAgeMinutes, nowMs) {
+  const rawMinutes =
+    minAgeMinutes === undefined || minAgeMinutes === null
+      ? 2
+      : Number(minAgeMinutes)
+  const effectiveMinutes = Number.isNaN(rawMinutes) ? 2 : rawMinutes
+  if (effectiveMinutes <= 0) return true
+  if (!file || typeof file.getLastUpdated !== 'function') return true
+  const updated = file.getLastUpdated()
+  if (!(updated instanceof Date) || Number.isNaN(updated.getTime())) {
+    return true
+  }
+  const refNowMs =
+    typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now()
+  return refNowMs - updated.getTime() >= effectiveMinutes * 60000
+}
+
+function extractTabularContentText_(
+  file,
+  mime,
+  services,
+  fallbackName,
+  ingestTabular
+) {
+  if (!ingestTabular) return fallbackName
+  const raw =
+    mime === OOXML_XLSX_MIME_
+      ? extractOoxmlText_(file, services, fallbackName)
+      : file.getBlob().getDataAsString()
+  return redactSensitiveTabularText_(raw).substring(0, 1500)
+}
+
 /**
  * Extracts plain text content from a Drive file up to 3000 characters.
  * @param {object} file - Drive file object (injected, can be mocked in tests)
  * @param {object} services - Object with DocumentApp and MimeType references
- * @param {object} [options] - Optional `{ withStatus: true }` to distinguish extraction errors
+ * @param {object} [options] - Optional `{ withStatus: true, ingestTabularContent: boolean }`
  * @returns {string|{text: string, extractionFailed: boolean}} Extracted text or status object
  */
 function extractFileContentText(file, services, options) {
   const { DocumentApp, MimeType } = services || {}
   const withStatus = Boolean(options && options.withStatus)
+  const ingestTabular = !options || options.ingestTabularContent !== false
   const fallbackName =
     file && typeof file.getName === 'function' ? file.getName() : ''
   let text = fallbackName
@@ -2037,12 +2151,16 @@ function extractFileContentText(file, services, options) {
         .getBody()
         .getText()
         .substring(0, 3000)
-    } else if (
-      mime === MimeType?.PLAIN_TEXT ||
-      mime === 'text/markdown' ||
-      mime === 'text/csv'
-    ) {
+    } else if (mime === MimeType?.PLAIN_TEXT || mime === 'text/markdown') {
       text = file.getBlob().getDataAsString().substring(0, 3000)
+    } else if (mime === 'text/csv' || mime === OOXML_XLSX_MIME_) {
+      text = extractTabularContentText_(
+        file,
+        mime,
+        services,
+        fallbackName,
+        ingestTabular
+      )
     } else if (isOoxmlMime_(mime)) {
       text = extractOoxmlText_(file, services, fallbackName)
     }
@@ -2058,21 +2176,32 @@ function extractFileContentText(file, services, options) {
   return withStatus ? { text: text, extractionFailed: extractionFailed } : text
 }
 
-function trashZeroByteCorruptBinary_(file, mime) {
+function isKnownZeroByteBinary_(file, mime) {
   if (!file || !isBinaryCorruptCheckMime_(mime)) return false
-  if (
-    typeof file.getSize !== 'function' ||
-    typeof file.setTrashed !== 'function'
-  ) {
-    return false
-  }
+  if (typeof file.getSize !== 'function') return false
   const rawSize = file.getSize()
   if (rawSize === null || rawSize === undefined || rawSize === '') {
     return false
   }
-  if (Number(rawSize) !== 0) return false
-  file.setTrashed(true)
+  return Number(rawSize) === 0
+}
+
+function trashZeroByteCorruptBinary_(file, mime, options) {
+  if (
+    !isKnownZeroByteBinary_(file, mime) ||
+    typeof file.setTrashed !== 'function'
+  ) {
+    return false
+  }
   const label = typeof file.getName === 'function' ? file.getName() : ''
+  if (options?.dryRun) {
+    console.log(
+      '[DRY_RUN] [processDriveFilesWithAiIngester] Would trash 0-byte corrupt binary upload: ' +
+        label
+    )
+    return false
+  }
+  file.setTrashed(true)
   console.log(
     '[processDriveFilesWithAiIngester] Trashed 0-byte corrupt binary upload: ' +
       label
@@ -2145,7 +2274,7 @@ function isShortcutTargetTrashed_(
   }
 }
 
-function trashIfBrokenShortcut_(file, services) {
+function trashIfBrokenShortcut_(file, services, options) {
   const mime =
     file && typeof file.getMimeType === 'function' ? file.getMimeType() : ''
   if (mime !== SHORTCUT_MIME_) return 'not-shortcut'
@@ -2163,9 +2292,8 @@ function trashIfBrokenShortcut_(file, services) {
       fields: 'id,shortcutDetails(targetId,targetResourceKey)',
       supportsAllDrives: true,
     })
-    const targetId = sc && sc.shortcutDetails && sc.shortcutDetails.targetId
-    const targetResourceKey =
-      (sc && sc.shortcutDetails && sc.shortcutDetails.targetResourceKey) || ''
+    const targetId = sc?.shortcutDetails?.targetId
+    const targetResourceKey = sc?.shortcutDetails?.targetResourceKey || ''
     if (
       !targetId ||
       !isShortcutTargetTrashed_(
@@ -2175,6 +2303,13 @@ function trashIfBrokenShortcut_(file, services) {
         services
       )
     ) {
+      return 'skipped'
+    }
+    if (options?.dryRun) {
+      console.log(
+        '[DRY_RUN] [trashIfBrokenShortcut_] Would trash broken shortcut: ' +
+          fileId
+      )
       return 'skipped'
     }
     file.setTrashed(true)
@@ -2238,7 +2373,7 @@ function findExactMd5TwinInFolder_(driveFiles, folderId, fileId, md5, size) {
   return false
 }
 
-function trashIfExactMd5DuplicateInFolder_(file, folderId, services) {
+function trashIfExactMd5DuplicateInFolder_(file, folderId, services, options) {
   const fileId = file && typeof file.getId === 'function' ? file.getId() : ''
   const driveFiles = services?.Drive?.Files
   if (
@@ -2255,8 +2390,8 @@ function trashIfExactMd5DuplicateInFolder_(file, folderId, services) {
       fields: 'id,md5Checksum,size',
       supportsAllDrives: true,
     })
-    const md5 = String((meta && meta.md5Checksum) || '')
-    if (!/^[0-9a-f]{32}$/i.test(md5) || !(Number(meta && meta.size) > 0)) {
+    const md5 = String(meta?.md5Checksum || '')
+    if (!/^[0-9a-f]{32}$/i.test(md5) || !(Number(meta?.size) > 0)) {
       return false
     }
     if (
@@ -2271,8 +2406,15 @@ function trashIfExactMd5DuplicateInFolder_(file, folderId, services) {
     ) {
       return false
     }
-    file.setTrashed(true)
     const label = typeof file.getName === 'function' ? file.getName() : fileId
+    if (options?.dryRun) {
+      console.log(
+        '[DRY_RUN] [processDriveFilesWithAiIngester] Would trash exact MD5 duplicate upload: ' +
+          label
+      )
+      return false
+    }
+    file.setTrashed(true)
     console.log(
       '[processDriveFilesWithAiIngester] Trashed exact MD5 duplicate upload: ' +
         label
@@ -3058,7 +3200,12 @@ function computeTargetDriveFilename_(file, baseInputName, metadata, services) {
   )
 }
 
-function normalizeManualCanonicalFileInPlace_(file, metadata, services) {
+function normalizeManualCanonicalFileInPlace_(
+  file,
+  metadata,
+  services,
+  options
+) {
   if (!file || typeof file.setName !== 'function') {
     return { moved: false, renamed: false }
   }
@@ -3067,7 +3214,7 @@ function normalizeManualCanonicalFileInPlace_(file, metadata, services) {
   if (isAlreadyCanonicalDriveFilename_(currentName, mime)) {
     return { moved: false, renamed: false }
   }
-  const baseInputName = (metadata && metadata.originalName) || currentName
+  const baseInputName = metadata?.originalName || currentName
   if (!canStoreFullOriginalName_(baseInputName)) {
     return { moved: false, renamed: false }
   }
@@ -3085,6 +3232,21 @@ function normalizeManualCanonicalFileInPlace_(file, metadata, services) {
   }
   if (finalName === currentName) {
     return { moved: false, renamed: false }
+  }
+  if (options?.dryRun) {
+    console.log(
+      '[DRY_RUN] [normalizeManualCanonicalFileInPlace_] Would rename "' +
+        currentName +
+        '" -> "' +
+        finalName +
+        '"'
+    )
+    return {
+      moved: false,
+      renamed: false,
+      dryRun: true,
+      wouldRenameTo: finalName,
+    }
   }
   file.setName(finalName)
   return { moved: false, renamed: true, fileName: finalName }
