@@ -390,22 +390,80 @@ function shouldCarryOriginalName_(file, filingResult, savedOriginalName) {
   )
 }
 
+function reconcilePendingMetadataBeforeMove_(file, metadata, config, services) {
+  const driveApp = services?.DriveApp
+  if (!file || !driveApp || isExcludedDriveFile(file, config)) {
+    return metadata
+  }
+  if (
+    isFileDirectlyInConfiguredInbox_(file, config, driveApp) ||
+    isFileDirectlyInConfiguredRoot_(file, config, driveApp, { rethrow: true })
+  ) {
+    return metadata
+  }
+  const directDomainParent = getDirectCanonicalDomainParent_(
+    file,
+    config,
+    driveApp,
+    { rethrow: true }
+  )
+  return reconcileMetadataWithDirectDomain_(
+    metadata,
+    directDomainParent,
+    config
+  )
+}
+
+function persistReconciledPendingIfChanged_(
+  props,
+  fileId,
+  savedOriginalName,
+  normalizedMeta,
+  effectiveMeta
+) {
+  const changed =
+    effectiveMeta &&
+    (effectiveMeta.canonicalDomain !== normalizedMeta?.canonicalDomain ||
+      effectiveMeta.subLabel !== normalizedMeta?.subLabel)
+  if (!changed) return true
+  const saved = recordPendingTagging_(
+    props,
+    fileId,
+    savedOriginalName,
+    effectiveMeta
+  )
+  if (!saved) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Skipping filing because reconciled pending state could not be persisted: ' +
+        savedOriginalName
+    )
+  }
+  return saved
+}
+
 function executeDriveFilingOrInPlaceRename_(
   file,
   filingMeta,
   config,
   services
 ) {
+  if (isExcludedDriveFile(file, config)) {
+    return {
+      moved: false,
+      renamed: false,
+      reason: 'ineligible-for-in-place-rename',
+    }
+  }
   const result = autoFileInboxItem(file, filingMeta, config, services)
   if (result && result.reason === 'not-in-inbox') {
     if (
-      isExcludedDriveFile(file, config) ||
       !isInCanonicalFolderTree_(
         file,
         config?.canonicalDomains,
         null,
         config,
-        services?.DriveApp
+        services?.DriveApp,
+        { rethrow: true }
       )
     ) {
       return {
@@ -506,11 +564,29 @@ function completeFileFilingAndTagging_(
     return false
   }
 
-  const filingMeta = savedOriginalName
-    ? Object.assign({}, normalizedMeta, { originalName: savedOriginalName })
-    : normalizedMeta
+  let effectiveMeta = normalizedMeta
   let filingResult = null
   try {
+    effectiveMeta = reconcilePendingMetadataBeforeMove_(
+      file,
+      normalizedMeta,
+      config,
+      services
+    )
+    if (
+      !persistReconciledPendingIfChanged_(
+        props,
+        fileId,
+        savedOriginalName,
+        normalizedMeta,
+        effectiveMeta
+      )
+    ) {
+      return false
+    }
+    const filingMeta = savedOriginalName
+      ? Object.assign({}, effectiveMeta, { originalName: savedOriginalName })
+      : effectiveMeta
     filingResult = executeDriveFilingOrInPlaceRename_(
       file,
       filingMeta,
@@ -535,7 +611,7 @@ function completeFileFilingAndTagging_(
     return false
   }
 
-  const tagBase = filingResult?.metadata || normalizedMeta
+  const tagBase = filingResult?.metadata || effectiveMeta
   const metadataForTag = shouldCarryOriginalName_(
     file,
     filingResult,
@@ -859,7 +935,6 @@ function processSingleDriveCandidate_(file, ctx) {
     services,
     props,
     runPendingMap,
-    canonicalFolderCache,
     seenFileIds,
     maxFilesPerRun,
   } = ctx
@@ -953,7 +1028,7 @@ function processSingleDriveCandidate_(file, ctx) {
       !isInCanonicalFolderTree_(
         file,
         config.canonicalDomains,
-        canonicalFolderCache,
+        {},
         config,
         services.DriveApp
       )
@@ -1011,7 +1086,11 @@ function processSingleDriveCandidate_(file, ctx) {
         ? immediateParent.getId()
         : ''
     if (oldEnoughForCleanup && canTrashMore && immediateParentId) {
-      var sameFolderDupOpts = { dryRun: dryRunCleanup }
+      var sameFolderDupOpts = {
+        dryRun: dryRunCleanup,
+        expectedParentId: immediateParentId,
+        config: config,
+      }
       if (
         trashIfExactMd5DuplicateInFolder_(
           file,
@@ -1096,7 +1175,11 @@ function processSingleDriveCandidate_(file, ctx) {
           config,
           services.DriveApp
         )
-        var destDupOpts = { dryRun: dryRunCleanup }
+        var destDupOpts = {
+          dryRun: dryRunCleanup,
+          expectedParentId: immediateParentId,
+          config: config,
+        }
         if (
           destFolderId &&
           destFolderId !== immediateParentId &&
@@ -1355,7 +1438,6 @@ function processDriveFilesWithAiIngester() {
   var MAX_FILES_PER_RUN = 10
   var MAX_INSPECTED_PER_RUN = 50
   var MAX_INBOX_PRIORITY_INSPECTED = 35
-  var canonicalFolderCache = {}
 
   // Injected services for extracted functions
   var services = {
@@ -1395,7 +1477,6 @@ function processDriveFilesWithAiIngester() {
       services: services,
       props: props,
       runPendingMap: runPendingMap,
-      canonicalFolderCache: canonicalFolderCache,
       seenFileIds: seenFileIds,
       maxFilesPerRun: MAX_FILES_PER_RUN,
       processedCount: processedCount,
@@ -1447,17 +1528,24 @@ function processDriveFilesWithAiIngester() {
         MAX_INSPECTED_PER_RUN - inboxInspectedCount
       )
     }
+    var priorityInspectedCount = inboxInspectedCount + looseInspectedCount
+    var maxInboxWithPriorityBudget = Math.min(
+      MAX_INBOX_PRIORITY_INSPECTED,
+      inboxState.inspected +
+        Math.max(0, MAX_INSPECTED_PER_RUN - priorityInspectedCount)
+    )
     if (
       inboxFiles &&
       ctx.processedCount < MAX_FILES_PER_RUN &&
-      inboxState.inspected < MAX_INBOX_PRIORITY_INSPECTED
+      priorityInspectedCount < MAX_INSPECTED_PER_RUN &&
+      inboxState.inspected < maxInboxWithPriorityBudget
     ) {
       try {
         runInboxBatch_(
           inboxFiles,
           ctx,
           MAX_FILES_PER_RUN,
-          MAX_INBOX_PRIORITY_INSPECTED,
+          maxInboxWithPriorityBudget,
           inboxState
         )
       } catch (inboxTailErr) {
@@ -1904,7 +1992,7 @@ function buildEligibleMimeQuery_() {
   )
 }
 
-function stripXmlTagsLinear_(xmlText) {
+function stripXmlTagsRaw_(xmlText, tagSep) {
   const s = String(xmlText || '')
   let out = ''
   let inTag = false
@@ -1912,14 +2000,18 @@ function stripXmlTagsLinear_(xmlText) {
     const ch = s.charAt(i)
     if (ch === '<') {
       inTag = true
-      out += ' '
+      out += tagSep
     } else if (ch === '>') {
       inTag = false
     } else if (!inTag) {
       out += ch
     }
   }
-  return out.replace(/\s+/g, ' ').trim()
+  return out
+}
+
+function stripXmlTagsLinear_(xmlText) {
+  return stripXmlTagsRaw_(xmlText, ' ').replace(/\s+/g, ' ').trim()
 }
 
 function decodeXmlCharacterReferences_(text) {
@@ -1970,6 +2062,24 @@ function matchOpenXmlTagAt_(xml, ltIdx, tagName) {
   return isXmlQNameMatch_(qName, tagName) ? { qName: qName, end: end } : null
 }
 
+function findXmlClosingTag_(xml, qName, fromPos) {
+  const closePrefix = '</' + qName
+  let searchPos = fromPos
+  while (searchPos < xml.length) {
+    const idx = xml.indexOf(closePrefix, searchPos)
+    if (idx === -1) return null
+    let p = idx + closePrefix.length
+    while (p < xml.length && ' \t\r\n'.includes(xml.charAt(p))) {
+      p++
+    }
+    if (p < xml.length && xml.charAt(p) === '>') {
+      return { start: idx, nextPos: p + 1 }
+    }
+    searchPos = idx + closePrefix.length
+  }
+  return null
+}
+
 function findXmlTagBlock_(xml, tagName, startPos) {
   let pos = startPos
   while (pos < xml.length) {
@@ -1990,14 +2100,13 @@ function findXmlTagBlock_(xml, tagName, startPos) {
         nextPos: openEnd + 1,
       }
     }
-    const closeTag = '</' + matched.qName + '>'
-    const end = xml.indexOf(closeTag, openEnd + 1)
-    if (end === -1) return null
+    const closeMatch = findXmlClosingTag_(xml, matched.qName, openEnd + 1)
+    if (!closeMatch) return null
     return {
       start: start,
       attrs: xml.slice(start, openEnd + 1),
-      inner: xml.slice(openEnd + 1, end),
-      nextPos: end + closeTag.length,
+      inner: xml.slice(openEnd + 1, closeMatch.start),
+      nextPos: closeMatch.nextPos,
     }
   }
   return null
@@ -2019,6 +2128,22 @@ function stripXmlElementLinear_(xmlText, tagName) {
   return out
 }
 
+function extractXmlRunTextLinear_(xmlText) {
+  const withoutPhonetic = stripXmlElementLinear_(String(xmlText || ''), 'rPh')
+  const runParts = []
+  let pos = 0
+  while (pos < withoutPhonetic.length) {
+    const tBlk = findXmlTagBlock_(withoutPhonetic, 't', pos)
+    if (!tBlk) break
+    runParts.push(stripXmlTagsRaw_(tBlk.inner, ''))
+    pos = tBlk.nextPos
+  }
+  if (runParts.length > 0) {
+    return runParts.join('').replace(/\s+/g, ' ').trim()
+  }
+  return stripXmlTagsLinear_(withoutPhonetic)
+}
+
 function parseXlsxSharedStrings_(xmlText) {
   const s = String(xmlText || '')
   const shared = []
@@ -2026,7 +2151,7 @@ function parseXlsxSharedStrings_(xmlText) {
   while (pos < s.length) {
     const blk = findXmlTagBlock_(s, 'si', pos)
     if (!blk) break
-    shared.push(stripXmlTagsLinear_(blk.inner))
+    shared.push(extractXmlRunTextLinear_(blk.inner))
     pos = blk.nextPos
   }
   return shared
@@ -2043,7 +2168,7 @@ function resolveSingleXlsxCellText_(cellBlock, sharedStrings) {
       ? sharedStrings[idx]
       : ''
   }
-  return stripXmlTagsLinear_(noFormula)
+  return extractXmlRunTextLinear_(noFormula)
 }
 
 function extractXlsxCellValues_(sheetXml, sharedStrings) {
@@ -2527,16 +2652,51 @@ function trashIfBrokenShortcut_(file, services, options) {
   }
 }
 
-function verifyFileChecksumUnchanged_(driveFiles, fileId, md5, size) {
+function verifyFileChecksumUnchanged_(driveFiles, fileId, md5, size, options) {
   const latestMeta = driveFiles.get(fileId, {
-    fields: 'id,md5Checksum,size',
+    fields: 'id,md5Checksum,size,parents,trashed',
     supportsAllDrives: true,
   })
-  return Boolean(
-    latestMeta &&
-    latestMeta.md5Checksum === md5 &&
-    String(latestMeta.size) === String(size)
-  )
+  if (
+    !latestMeta ||
+    latestMeta.trashed === true ||
+    latestMeta.md5Checksum !== md5 ||
+    String(latestMeta.size) !== String(size)
+  ) {
+    return false
+  }
+  if (
+    options?.expectedParentId &&
+    Array.isArray(latestMeta.parents) &&
+    !latestMeta.parents.includes(options.expectedParentId)
+  ) {
+    return false
+  }
+  return true
+}
+
+function isCandidateEligibleAtTrashBoundary_(
+  file,
+  driveFiles,
+  fileId,
+  md5,
+  size,
+  options
+) {
+  if (!verifyFileChecksumUnchanged_(driveFiles, fileId, md5, size, options)) {
+    return false
+  }
+  if (options?.expectedParentId) {
+    const liveParent = getImmediateParentFolder_(file)
+    const liveParentId =
+      liveParent && typeof liveParent.getId === 'function'
+        ? liveParent.getId()
+        : ''
+    if (!liveParentId || liveParentId !== options.expectedParentId) {
+      return false
+    }
+  }
+  return !(options?.config && isExcludedDriveFile(file, options.config))
 }
 
 function hasMatchingMd5Twin_(files, fileId, md5, size) {
@@ -2604,8 +2764,28 @@ function trashIfExactMd5DuplicateInFolder_(file, folderId, services, options) {
         md5,
         meta.size
       ) ||
-      !verifyFileChecksumUnchanged_(driveFiles, fileId, md5, meta.size) ||
-      !findExactMd5TwinInFolder_(driveFiles, folderId, fileId, md5, meta.size)
+      !verifyFileChecksumUnchanged_(
+        driveFiles,
+        fileId,
+        md5,
+        meta.size,
+        options
+      ) ||
+      !findExactMd5TwinInFolder_(
+        driveFiles,
+        folderId,
+        fileId,
+        md5,
+        meta.size
+      ) ||
+      !isCandidateEligibleAtTrashBoundary_(
+        file,
+        driveFiles,
+        fileId,
+        md5,
+        meta.size,
+        options
+      )
     ) {
       return false
     }
@@ -3558,6 +3738,9 @@ function autoFileInboxItem(file, metadata, config, services) {
   if (!file || !driveApp) {
     return { moved: false, reason: 'missing-drive-or-file' }
   }
+  if (isExcludedDriveFile(file, config)) {
+    return { moved: false, reason: 'excluded-folder' }
+  }
   const isInbox = isFileDirectlyInConfiguredInbox_(file, config, driveApp)
   const isRoot =
     !isInbox &&
@@ -3779,14 +3962,14 @@ function formatInlineCodeSpan_(raw) {
   return fence + pad + safe + pad + fence
 }
 
-function isDomainFolderUnderConfiguredRoot_(folder, config, driveApp) {
+function isDomainFolderUnderConfiguredRoot_(folder, config, driveApp, options) {
   if (!config?.driveRootFolderId && !config?.driveRootFolderName) {
     return true
   }
   const gp = getImmediateParentFolder_(folder)
   if (!gp) return false
   if (driveApp) {
-    const rootFolder = resolveConfiguredRootFolder_(config, driveApp)
+    const rootFolder = resolveConfiguredRootFolder_(config, driveApp, options)
     if (
       rootFolder &&
       typeof gp.getId === 'function' &&
@@ -3807,7 +3990,8 @@ function checkParentChainForCanonical_(
   names,
   memo,
   config,
-  driveApp
+  driveApp,
+  options
 ) {
   while (parents && parents.hasNext()) {
     if (
@@ -3817,7 +4001,8 @@ function checkParentChainForCanonical_(
         names,
         memo,
         config,
-        driveApp
+        driveApp,
+        options
       )
     ) {
       return true
@@ -3832,23 +4017,30 @@ function isCanonicalDomainOrAncestor_(
   names,
   memo,
   config,
-  driveApp
+  driveApp,
+  options
 ) {
   if (!folder || depth > 10) return false
   const id = typeof folder.getId === 'function' ? folder.getId() : ''
   if (id && Object.prototype.hasOwnProperty.call(memo, id)) return memo[id]
+  const folderName =
+    typeof folder.getName === 'function' ? folder.getName() : ''
   const direct =
-    names.indexOf(folder.getName()) !== -1 &&
-    isDomainFolderUnderConfiguredRoot_(folder, config, driveApp)
+    Boolean(folderName) &&
+    names.indexOf(folderName) !== -1 &&
+    isDomainFolderUnderConfiguredRoot_(folder, config, driveApp, options)
+  const nextParents =
+    typeof folder.getParents === 'function' ? folder.getParents() : null
   const result =
     direct ||
     checkParentChainForCanonical_(
-      folder.getParents(),
+      nextParents,
       depth + 1,
       names,
       memo,
       config,
-      driveApp
+      driveApp,
+      options
     )
   if (id) memo[id] = result
   return result
@@ -3863,6 +4055,7 @@ function isCanonicalDomainOrAncestor_(
  * @param {object} [cache] - Per-run map of folderId -> boolean
  * @param {object} [config] - Optional config with driveRootFolderId / driveRootFolderName
  * @param {object} [driveApp] - Optional DriveApp reference
+ * @param {object} [options] - Optional `{ rethrow: boolean }`
  * @returns {boolean}
  */
 function isInCanonicalFolderTree_(
@@ -3870,8 +4063,10 @@ function isInCanonicalFolderTree_(
   canonicalNames,
   cache,
   config,
-  driveApp
+  driveApp,
+  options
 ) {
+  if (!file || typeof file.getParents !== 'function') return false
   const memo = cache || {}
   const names = canonicalNames || []
   try {
@@ -3881,9 +4076,11 @@ function isInCanonicalFolderTree_(
       names,
       memo,
       config,
-      driveApp
+      driveApp,
+      options
     )
   } catch (e) {
+    if (options?.rethrow) throw e
     console.warn(
       '[isInCanonicalFolderTree_] Could not read parents: ' + e.message
     )
@@ -3997,6 +4194,7 @@ if (typeof module !== 'undefined' && module.exports) {
     writePendingTaggingMap_: writePendingTaggingMap_,
     recordPendingTagging_: recordPendingTagging_,
     clearPendingTagging_: clearPendingTagging_,
+    executeDriveFilingOrInPlaceRename_: executeDriveFilingOrInPlaceRename_,
     completeFileFilingAndTagging_: completeFileFilingAndTagging_,
     processPendingTagging_: processPendingTagging_,
     resumeQuarantinedPendingTagging: resumeQuarantinedPendingTagging,
