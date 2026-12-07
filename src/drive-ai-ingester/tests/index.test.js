@@ -552,67 +552,17 @@ describe('config and gitHubSync validation', () => {
     expect(config.customSublabelFolderMap).toEqual({
       'Tech/Alerts': 'System_Archives',
     })
-    expect(config.excludedFolders).toEqual([
-      'Device_Backups',
-      'Tasker',
-      'Weekly_Dashboards',
-      'skill-source-md',
-    ])
-    expect(config.cleanupDryRun).toBe(false)
-    expect(config.maxCleanupTrashPerRun).toBe(10)
-    expect(config.cleanupMinAgeMinutes).toBe(2)
-    expect(config.ingestTabularContent).toBe(false)
+    expect(config.excludedFolders).toEqual(['Device_Backups', 'Tasker'])
 
     global.PropertiesService = {
       getScriptProperties: () => ({
-        getProperty: (k) => {
-          if (k === 'CUSTOM_SUBLABEL_FOLDER_MAP') return '{bad-json'
-          if (k === 'DRIVE_INGESTER_CLEANUP_DRY_RUN') return 'TRUE'
-          if (k === 'MAX_CLEANUP_TRASH_PER_RUN') return '99'
-          if (k === 'CLEANUP_MIN_AGE_MINUTES') return '0'
-          if (k === 'INGEST_TABULAR_CONTENT') return 'TRUE'
-          return null
-        },
+        getProperty: (k) =>
+          k === 'CUSTOM_SUBLABEL_FOLDER_MAP' ? '{bad-json' : null,
       }),
     }
-    const configOverrides = getDriveIngesterConfig()
-    expect(configOverrides.customSublabelFolderMap).toEqual({})
-    expect(configOverrides.cleanupDryRun).toBe(true)
-    expect(configOverrides.maxCleanupTrashPerRun).toBe(50)
-    expect(configOverrides.cleanupMinAgeMinutes).toBe(0)
-    expect(configOverrides.ingestTabularContent).toBe(true)
+    const configDefaults = getDriveIngesterConfig()
+    expect(configDefaults.customSublabelFolderMap).toEqual({})
     expect(console.warn).toHaveBeenCalled()
-
-    global.PropertiesService = {
-      getScriptProperties: () => ({
-        getProperty: (k) => {
-          if (k === 'MAX_CLEANUP_TRASH_PER_RUN') return '0'
-          if (k === 'CLEANUP_MIN_AGE_MINUTES') return '-3'
-          if (k === 'INGEST_TABULAR_CONTENT') return 'false'
-          return null
-        },
-      }),
-    }
-    const configLowClamped = getDriveIngesterConfig()
-    expect(configLowClamped.maxCleanupTrashPerRun).toBe(1)
-    expect(configLowClamped.cleanupMinAgeMinutes).toBe(0)
-    expect(configLowClamped.ingestTabularContent).toBe(false)
-
-    global.PropertiesService = {
-      getScriptProperties: () => ({
-        getProperty: (k) => {
-          if (k === 'MAX_CLEANUP_TRASH_PER_RUN') return 'not-a-number'
-          if (k === 'CLEANUP_MIN_AGE_MINUTES') return 'nan'
-          if (k === 'EXCLUDED_DRIVE_FOLDERS') return ' , '
-          return null
-        },
-      }),
-    }
-    const configNanDefaults = getDriveIngesterConfig()
-    expect(configNanDefaults.maxCleanupTrashPerRun).toBe(10)
-    expect(configNanDefaults.cleanupMinAgeMinutes).toBe(2)
-    expect(configNanDefaults.excludedFolders).toContain('Device_Backups')
-    expect(configNanDefaults.excludedFolders).toContain('Weekly_Dashboards')
   })
 
   test('gitHubSync initializes 404 quarterly shards with 3-layer header and inserts into </details>', () => {
@@ -3842,6 +3792,93 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
   })
   afterEach(() => jest.restoreAllMocks())
 
+  test('getDriveIngesterConfig parses cleanup safety guards, empty exclusions, and PROTECTED_DRIVE_FOLDERS', () => {
+    const { getDriveIngesterConfig } = require('../config.gs')
+
+    global.PropertiesService = {
+      getScriptProperties: () => ({
+        getProperty: () => null,
+      }),
+    }
+    const defaults = getDriveIngesterConfig()
+    expect(defaults.excludedFolders).toEqual([
+      'Device_Backups',
+      'Device-Backups',
+      'System_Archives',
+      'Hardware_Licenses',
+      'Historical_Archives',
+    ])
+    expect(defaults.protectedExcludedFolders).toEqual([])
+    expect(defaults.cleanupDryRun).toBe(false)
+    expect(defaults.maxCleanupTrashPerRun).toBe(10)
+    expect(defaults.cleanupMinAgeMinutes).toBe(2)
+    expect(defaults.ingestTabularContent).toBe(false)
+
+    global.PropertiesService = {
+      getScriptProperties: () => ({
+        getProperty: (k) => {
+          if (k === 'EXCLUDED_DRIVE_FOLDERS')
+            return 'Device_Backups, Custom_Dir'
+          if (k === 'PROTECTED_DRIVE_FOLDERS')
+            return 'Generated_Reports, custom_dir, Synced_Templates'
+          if (k === 'DRIVE_INGESTER_CLEANUP_DRY_RUN') return 'TRUE'
+          if (k === 'MAX_CLEANUP_TRASH_PER_RUN') return '99'
+          if (k === 'CLEANUP_MIN_AGE_MINUTES') return '0'
+          if (k === 'INGEST_TABULAR_CONTENT') return 'TRUE'
+          return null
+        },
+      }),
+    }
+    const overrides = getDriveIngesterConfig()
+    expect(overrides.excludedFolders).toEqual([
+      'Device_Backups',
+      'Custom_Dir',
+      'Generated_Reports',
+      'Synced_Templates',
+    ])
+    expect(overrides.protectedExcludedFolders).toEqual([
+      'Generated_Reports',
+      'custom_dir',
+      'Synced_Templates',
+    ])
+    expect(overrides.cleanupDryRun).toBe(true)
+    expect(overrides.maxCleanupTrashPerRun).toBe(50)
+    expect(overrides.cleanupMinAgeMinutes).toBe(0)
+    expect(overrides.ingestTabularContent).toBe(true)
+
+    global.PropertiesService = {
+      getScriptProperties: () => ({
+        getProperty: (k) => {
+          if (k === 'MAX_CLEANUP_TRASH_PER_RUN') return '0'
+          if (k === 'CLEANUP_MIN_AGE_MINUTES') return '-3'
+          if (k === 'INGEST_TABULAR_CONTENT') return 'false'
+          return null
+        },
+      }),
+    }
+    const lowClamped = getDriveIngesterConfig()
+    expect(lowClamped.maxCleanupTrashPerRun).toBe(1)
+    expect(lowClamped.cleanupMinAgeMinutes).toBe(0)
+    expect(lowClamped.ingestTabularContent).toBe(false)
+
+    global.PropertiesService = {
+      getScriptProperties: () => ({
+        getProperty: (k) => {
+          if (k === 'MAX_CLEANUP_TRASH_PER_RUN') return 'not-a-number'
+          if (k === 'CLEANUP_MIN_AGE_MINUTES') return 'nan'
+          if (k === 'EXCLUDED_DRIVE_FOLDERS') return ' , '
+          if (k === 'PROTECTED_DRIVE_FOLDERS') return ' , '
+          return null
+        },
+      }),
+    }
+    const nanDefaults = getDriveIngesterConfig()
+    expect(nanDefaults.maxCleanupTrashPerRun).toBe(10)
+    expect(nanDefaults.cleanupMinAgeMinutes).toBe(2)
+    expect(nanDefaults.excludedFolders).toContain('Device_Backups')
+    expect(nanDefaults.protectedExcludedFolders).toEqual([])
+  })
+
   test('MIME helpers, buildEligibleMimeQuery_, and OOXML/markdown/csv extraction', () => {
     const docx =
       'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
@@ -3993,7 +4030,7 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
       getBlob: () => ({ bytes: [] }),
     }
     const xlsxSharedXml =
-      '<sst><si><t>Vendor</t></si><si><t>Spire Energy</t></si></sst>'
+      '<sst><si><t>Vendor</t></si><si><t>Acme Utility</t></si></sst>'
     const xlsxSheetXml =
       '<worksheet><sheetData><row r="1">' +
       '<c r="A1" t="s"><v>0</v></c>' +
@@ -4022,7 +4059,7 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
         },
         { ingestTabularContent: true }
       )
-    ).toBe('Vendor Spire Energy March Bill 145.67')
+    ).toBe('Vendor Acme Utility March Bill 145.67')
     expect(
       mod.extractFileContentText(
         xlsxFile,
@@ -4039,7 +4076,7 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
         },
         { ingestTabularContent: true }
       )
-    ).toBe('Vendor Spire Energy')
+    ).toBe('Vendor Acme Utility')
     expect(
       mod.extractFileContentText(
         xlsxFile,
@@ -4937,28 +4974,32 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
       )
     ).toBe(false)
 
-    // Retry guard: if pending file was moved into an excluded folder like skill-source-md, skip in-place rename
-    const skillDir = {
-      getId: () => 'skill-dir',
-      getName: () => 'skill-source-md',
+    // Retry guard: if pending file was moved into a protected excluded folder, skip in-place rename
+    const templateDir = {
+      getId: () => 'template-dir',
+      getName: () => 'Synced_Templates',
       getParents: () => iter([canonDomForSub]),
     }
-    const movedToSkillFile = {
-      getId: () => 'moved-skill-1',
-      getName: () => 'raw_skill_notes.md',
+    const movedToTemplateFile = {
+      getId: () => 'moved-template-1',
+      getName: () => 'raw_template_notes.md',
       setName: jest.fn(),
       getMimeType: () => 'text/markdown',
       getLastUpdated: () => new Date('2026-12-06T12:00:00Z'),
-      getParents: () => iter([skillDir]),
+      getParents: () => iter([templateDir]),
       getDescription: () => '',
       setDescription: jest.fn(),
     }
     expect(
       mod.completeFileFilingAndTagging_(
-        movedToSkillFile,
+        movedToTemplateFile,
         { canonicalDomain: '02_Finance_Legal', title: 'Moved' },
-        'raw_skill_notes.md',
-        { canonicalDomains: ['02_Finance_Legal'], inboxFolderName: '00_Inbox' },
+        'raw_template_notes.md',
+        {
+          canonicalDomains: ['02_Finance_Legal'],
+          inboxFolderName: '00_Inbox',
+          protectedExcludedFolders: ['Synced_Templates'],
+        },
         {
           DriveApp: { getRootFolder: () => rootFolder },
           Drive: { Files: { update: jest.fn() } },
@@ -4966,7 +5007,7 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
         props
       )
     ).toBe(true)
-    expect(movedToSkillFile.setName).not.toHaveBeenCalled()
+    expect(movedToTemplateFile.setName).not.toHaveBeenCalled()
   })
 
   test('processDriveFilesWithAiIngester runner cleans shortcuts/0-byte/MD5-dups and auto-files loose domain-root + manual subfolder uploads', () => {
@@ -5008,6 +5049,7 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
       canonicalDomains: ['02_Finance_Legal', '06_Work_Career'],
       inboxFolderName: '00_Inbox',
       noteLogSharding: 'quarterly',
+      protectedExcludedFolders: ['Generated_Reports'],
     })
 
     let rootDir
@@ -5153,9 +5195,9 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
       getParents: () => iter([taxesDir]),
     }
 
-    const weeklyDir = {
-      getId: () => 'weekly-id',
-      getName: () => 'Weekly_Dashboards',
+    const reportsDir = {
+      getId: () => 'reports-id',
+      getName: () => 'Generated_Reports',
       getParents: () => iter([finDir]),
     }
     const zeroExcludedPdf = {
@@ -5164,7 +5206,7 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
       getMimeType: () => 'application/pdf',
       getSize: () => 0,
       getDescription: () => '',
-      getParents: () => iter([weeklyDir]),
+      getParents: () => iter([reportsDir]),
       setTrashed: jest.fn(),
       setName: jest.fn(),
     }
@@ -5275,7 +5317,7 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
     expect(inboxDupPdf.setTrashed).toHaveBeenCalledWith(true)
     expect(zeroSubPdf.setTrashed).toHaveBeenCalledWith(true)
     expect(subDupPdf.setTrashed).toHaveBeenCalledWith(true)
-    // Excluded Weekly_Dashboards subtree is never trashed or renamed even at 0 bytes
+    // Excluded Generated_Reports subtree is never trashed or renamed even at 0 bytes
     expect(zeroExcludedPdf.setTrashed).not.toHaveBeenCalled()
     expect(zeroExcludedPdf.setName).not.toHaveBeenCalled()
 
@@ -6238,18 +6280,39 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
       )
     ).toBe(false)
 
-    // Weekly_Dashboards remains protected even if configured as driveRootFolderId
-    const weeklyRootDir = {
-      getId: () => 'weekly-root-id',
-      getName: () => 'Weekly_Dashboards',
+    // Protected folders remain excluded even if configured as driveRootFolderId
+    const protectedRootDir = {
+      getId: () => 'protected-root-id',
+      getName: () => 'Protected_Exports',
       getParents: () => iter([]),
     }
     expect(
       mod.isExcludedDriveFile(
-        { getParents: () => iter([weeklyRootDir]) },
-        { driveRootFolderId: 'weekly-root-id' }
+        { getParents: () => iter([protectedRootDir]) },
+        {
+          driveRootFolderId: 'protected-root-id',
+          protectedExcludedFolders: ['Protected_Exports', ''],
+        }
       )
     ).toBe(true)
+    expect(
+      mod.isExcludedDriveFile(
+        { getParents: () => iter([protectedRootDir]) },
+        {
+          driveRootFolderId: 'protected-root-id',
+          excludedFolders: ['Protected_Exports'],
+        }
+      )
+    ).toBe(false)
+    expect(
+      mod.isExcludedDriveFile(
+        {
+          getParents: () =>
+            iter([{ getId: () => 'nameless', getParents: () => iter([]) }]),
+        },
+        { excludedFolders: ['Device_Backups'] }
+      )
+    ).toBe(false)
 
     // Root Workspace docs skipped; root shortcuts eligible
     const rootDoc = {

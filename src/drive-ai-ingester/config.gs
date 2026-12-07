@@ -54,30 +54,28 @@ function getDriveIngesterConfig() {
     }
   }
 
-  var rawExcluded = getProp('EXCLUDED_DRIVE_FOLDERS')
-  var parsedExcluded = rawExcluded
-    ? rawExcluded
-        .split(',')
-        .map(function (f) {
-          return f.trim()
-        })
-        .filter(Boolean)
-    : []
+  var parseCsvList = function (raw) {
+    return raw
+      ? String(raw)
+          .split(',')
+          .map(function (f) {
+            return f.trim()
+          })
+          .filter(Boolean)
+      : []
+  }
+  var parsedExcluded = parseCsvList(getProp('EXCLUDED_DRIVE_FOLDERS'))
   var excludedFolders =
     parsedExcluded.length > 0
       ? parsedExcluded
       : [
           'Device_Backups',
           'Device-Backups',
-          'NAS_Backups',
           'System_Archives',
           'Hardware_Licenses',
-          'Tasker',
           'Historical_Archives',
-          'Weekly_Dashboards',
-          'skill-source-md',
         ]
-  var protectedExcluded = ['Weekly_Dashboards', 'skill-source-md']
+  var protectedExcluded = parseCsvList(getProp('PROTECTED_DRIVE_FOLDERS'))
   var seenExcluded = {}
   excludedFolders.forEach(function (name) {
     seenExcluded[String(name).trim().toLowerCase()] = true
@@ -85,6 +83,7 @@ function getDriveIngesterConfig() {
   protectedExcluded.forEach(function (name) {
     if (!seenExcluded[name.toLowerCase()]) {
       excludedFolders.push(name)
+      seenExcluded[name.toLowerCase()] = true
     }
   })
 
@@ -134,6 +133,7 @@ function getDriveIngesterConfig() {
     driveRootFolderId: getProp('DRIVE_ROOT_FOLDER_ID') || '',
     customSublabelFolderMap: customSublabelFolderMap,
     excludedFolders: excludedFolders,
+    protectedExcludedFolders: protectedExcluded,
     cleanupDryRun: cleanupDryRun,
     maxCleanupTrashPerRun: maxCleanupTrashPerRun,
     cleanupMinAgeMinutes: cleanupMinAgeMinutes,

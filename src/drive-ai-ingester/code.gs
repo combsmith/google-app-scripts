@@ -1835,13 +1835,9 @@ const INGESTER_SUBLABEL_FOLDER_MAP = {
 const DEFAULT_EXCLUDED_FOLDERS = [
   'Device_Backups',
   'Device-Backups',
-  'NAS_Backups',
   'System_Archives',
   'Hardware_Licenses',
-  'Tasker',
   'Historical_Archives',
-  'Weekly_Dashboards',
-  'skill-source-md',
 ]
 
 const OOXML_DOCX_MIME_ =
@@ -2161,7 +2157,30 @@ function getFolderPathForFile(file) {
   return parts
 }
 
-function hasExcludedAncestor_(file, excludedSet, rootId) {
+function toNormalizedFolderSet_(items) {
+  const out = new Set()
+  if (!Array.isArray(items)) return out
+  for (const item of items) {
+    const norm = String(item || '')
+      .trim()
+      .toLowerCase()
+    if (norm) out.add(norm)
+  }
+  return out
+}
+
+function isExcludedFolderNode_(folder, excludedSet, rootId, protectedSet) {
+  const folderId =
+    typeof folder.getId === 'function' ? String(folder.getId() || '') : ''
+  const name = typeof folder.getName === 'function' ? folder.getName() : ''
+  const normalizedName = String(name || '')
+    .trim()
+    .toLowerCase()
+  if (!normalizedName || !excludedSet.has(normalizedName)) return false
+  return !rootId || folderId !== rootId || protectedSet.has(normalizedName)
+}
+
+function hasExcludedAncestor_(file, excludedSet, rootId, protectedSet) {
   if (!file || typeof file.getParents !== 'function') return false
   const queue = []
   const visitedIds = new Set()
@@ -2190,20 +2209,7 @@ function hasExcludedAncestor_(file, excludedSet, rootId) {
   enqueueParents(file)
   while (queue.length > 0) {
     const folder = queue.shift()
-    const folderId =
-      typeof folder.getId === 'function' ? String(folder.getId() || '') : ''
-    const name = typeof folder.getName === 'function' ? folder.getName() : ''
-    const normalizedName = String(name || '')
-      .trim()
-      .toLowerCase()
-    const isAlwaysExcluded = ['weekly_dashboards', 'skill-source-md'].includes(
-      normalizedName
-    )
-    if (
-      normalizedName &&
-      excludedSet.has(normalizedName) &&
-      (!rootId || folderId !== rootId || isAlwaysExcluded)
-    ) {
+    if (isExcludedFolderNode_(folder, excludedSet, rootId, protectedSet)) {
       return true
     }
     enqueueParents(folder)
@@ -2223,15 +2229,16 @@ function isExcludedDriveFile(file, config) {
     Array.isArray(config?.excludedFolders) && config.excludedFolders.length > 0
       ? config.excludedFolders
       : DEFAULT_EXCLUDED_FOLDERS
-  const excludedSet = new Set(
-    excludedList.map((f) => String(f).trim().toLowerCase())
-  )
-  excludedSet.add('weekly_dashboards')
-  excludedSet.add('skill-source-md')
+  const excludedSet = toNormalizedFolderSet_(excludedList)
+  const protectedSet = toNormalizedFolderSet_(config?.protectedExcludedFolders)
+  for (const p of protectedSet) {
+    excludedSet.add(p)
+  }
   return hasExcludedAncestor_(
     file,
     excludedSet,
-    config?.driveRootFolderId || ''
+    config?.driveRootFolderId || '',
+    protectedSet
   )
 }
 
