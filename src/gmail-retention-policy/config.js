@@ -3,7 +3,7 @@
 /**
  * Configuration schema for Tag-Based Gmail Retention & Taxonomy Automation
  * Sanitized Open-Source Template (100% PII Redacted)
- * NOSONAR — query strings contain intentional exclusion-pattern duplication for categorization rules
+ * Note: query strings contain intentional exclusion-pattern duplication for categorization rules
  */
 
 function getRetentionConfig() {
@@ -124,7 +124,7 @@ function getRetentionConfig() {
   }
 }
 
-// NOSONAR — Jest interop guard for test environment, not executed in GAS runtime
+// Jest interop guard for test environment, not executed in GAS runtime
 /* istanbul ignore if */
 if (typeof module !== 'undefined' && module.exports) {
   /* istanbul ignore next */
