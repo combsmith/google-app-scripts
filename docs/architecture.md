@@ -100,6 +100,12 @@ OrganizerBot (formerly the Google Apps Script Productivity Suite) is a collectio
 
 **Example:** A single gmail-to-drive deployment can process multiple Gmail labels, each archiving to different Google Docs and Drive folders.
 
+### 6. Domain-Profile Registry (drive-ai-ingester)
+
+**Decision:** The drive-ai-ingester taxonomy (domain folders, descriptions, sub-label tables, sub-folder routing, prompt guidance and note-log paths) moves into a pure-data `domain-profiles.gs` registry that both `code.gs` and `src/index.js` derive from. Profiles bind per root, and `household` stays the default.
+
+**Record:** [ADR 0001: Domain-profile registry contract](adr/0001-domain-profile-registry.md). It records the registry data shape, the purity constraints, the hard-coded sites each field replaces, and what is cut from the MVP.
+
 ## Script Architecture Details
 
 ### gmail-to-drive-by-labels
