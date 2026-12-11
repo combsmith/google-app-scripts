@@ -1219,10 +1219,27 @@ describe('v2 ingester helpers: sanitization, Drive properties, inline binary, fo
       setName: jest.fn(),
       moveTo: jest.fn(),
     }
+    // #728: an off-list domain no longer falls back to 01_Household.
+    expect(
+      autoFileInboxItem(
+        inboxFile2,
+        { canonicalDomain: 'unknown', organization: ['Acme'], title: 'plain' },
+        { driveRootFolderId: 'shared-root-id' },
+        { DriveApp: { getFolderById: () => folderByIdRoot } }
+      )
+    ).toEqual({ moved: false, reason: 'invalid-domain' })
+    expect(inboxFile2.moveTo).not.toHaveBeenCalled()
     const res2 = autoFileInboxItem(
       inboxFile2,
-      { canonicalDomain: 'unknown', organization: ['Acme'], title: 'plain' },
-      { driveRootFolderId: 'shared-root-id' },
+      {
+        canonicalDomain: '01_Household',
+        organization: ['Acme'],
+        title: 'plain',
+      },
+      {
+        driveRootFolderId: 'shared-root-id',
+        canonicalDomains: ['01_Household'],
+      },
       { DriveApp: { getFolderById: () => folderByIdRoot } }
     )
     expect(res2.moved).toBe(true)
@@ -7125,4 +7142,399 @@ describe('manual-upload cleanup, MD5 deduplication, in-place ISO naming, and roo
     processDriveFilesWithAiIngester()
     expect(cand2.setTrashed).not.toHaveBeenCalled()
   })
+})
+
+describe('off-list canonicalDomain fails closed (#728)', () => {
+  const impls = {
+    'src/index.js': require('../src/index'),
+    'code.gs': require('../code.gs'),
+  }
+  const HOUSEHOLD = [
+    '01_Household',
+    '02_Finance_Legal',
+    '03_Vehicles',
+    '04_Family_Health',
+    '05_Tech_Infrastructure',
+    '06_Work_Career',
+    '07_Community_NonProfit',
+  ]
+  const mkIter = (list) => {
+    let i = 0
+    return { hasNext: () => i < list.length, next: () => list[i++] }
+  }
+  const invalidWarnings = () =>
+    console.warn.mock.calls
+      .map((c) => String(c[0]))
+      .filter((m) => m.startsWith('[invalid-domain]'))
+
+  beforeEach(() => {
+    jest.spyOn(console, 'warn').mockImplementation(() => {})
+    jest.spyOn(console, 'log').mockImplementation(() => {})
+  })
+  afterEach(() => jest.restoreAllMocks())
+
+  describe.each(Object.keys(impls))('%s', (name) => {
+    const {
+      resolveTargetDomainForFiling_,
+      reconcileMetadataWithDirectDomain_,
+      findAutoFileDestinationId_,
+      autoFileInboxItem: autoFile,
+      getNotePathForDomain: notePath,
+    } = impls[name]
+
+    test('off-list domain resolves to empty string and warns with raw domain and file', () => {
+      const res = resolveTargetDomainForFiling_(
+        { canonicalDomain: '99_Unknown', originalName: 'scan-001.pdf' },
+        { canonicalDomains: ['02_Finance_Legal', '01_Household'] },
+        '',
+        'scan-001.pdf'
+      )
+      expect(res).toBe('')
+      expect(res).not.toBe('02_Finance_Legal')
+      expect(res).not.toBe('01_Household')
+      const warnings = invalidWarnings()
+      expect(warnings).toHaveLength(1)
+      expect(warnings[0]).toContain('"99_Unknown"')
+      expect(warnings[0]).toContain('scan-001.pdf')
+    })
+
+    test('off-list domain with no config never falls back to 01_Household', () => {
+      expect(
+        resolveTargetDomainForFiling_({ canonicalDomain: 'nope' }, {}, '')
+      ).toBe('')
+      expect(resolveTargetDomainForFiling_(null, undefined)).toBe('')
+      expect(invalidWarnings()).toHaveLength(2)
+      expect(invalidWarnings()[1]).toContain('(unknown file)')
+    })
+
+    test('file label falls back to metadata originalName then title', () => {
+      const cfg = { canonicalDomains: ['01_Household'] }
+      resolveTargetDomainForFiling_(
+        { canonicalDomain: 'x', originalName: 'orig.txt' },
+        cfg
+      )
+      resolveTargetDomainForFiling_({ canonicalDomain: 'x', title: 'T1' }, cfg)
+      expect(invalidWarnings()[0]).toContain('orig.txt')
+      expect(invalidWarnings()[1]).toContain('T1')
+    })
+
+    test('valid directDomainParent still takes precedence over an off-list domain', () => {
+      expect(
+        resolveTargetDomainForFiling_(
+          { canonicalDomain: '99_Unknown' },
+          { canonicalDomains: ['01_Household', '03_Vehicles'] },
+          '03_Vehicles'
+        )
+      ).toBe('03_Vehicles')
+      expect(invalidWarnings()).toHaveLength(0)
+    })
+
+    test('in-list domain resolves unchanged without a warning', () => {
+      expect(
+        resolveTargetDomainForFiling_(
+          { canonicalDomain: '03_Vehicles' },
+          { canonicalDomains: HOUSEHOLD },
+          ''
+        )
+      ).toBe('03_Vehicles')
+      expect(invalidWarnings()).toHaveLength(0)
+    })
+
+    test('reconcile leaves metadata untouched when no valid domain resolves', () => {
+      const meta = { canonicalDomain: '99_Unknown', subLabel: 'Misc' }
+      expect(
+        reconcileMetadataWithDirectDomain_(meta, 'NotAllowed', {
+          canonicalDomains: ['01_Household'],
+        })
+      ).toBe(meta)
+    })
+
+    test('findAutoFileDestinationId_ returns empty and skips Drive lookups for an off-list domain', () => {
+      const driveApp = {
+        getRootFolder: jest.fn(),
+        getFolderById: jest.fn(),
+      }
+      expect(
+        findAutoFileDestinationId_(
+          { canonicalDomain: '99_Unknown', subLabel: 'X' },
+          '',
+          { canonicalDomains: ['01_Household'] },
+          driveApp
+        )
+      ).toBe('')
+      expect(driveApp.getRootFolder).not.toHaveBeenCalled()
+      expect(driveApp.getFolderById).not.toHaveBeenCalled()
+    })
+
+    test('autoFileInboxItem leaves an off-list inbox file in place without renaming', () => {
+      const householdDir = {
+        getName: () => '01_Household',
+        getFoldersByName: jest.fn(() => mkIter([])),
+        createFolder: jest.fn(),
+      }
+      const getRootFolder = jest.fn(() => ({
+        getFoldersByName: () => mkIter([householdDir]),
+        createFolder: jest.fn(() => householdDir),
+      }))
+      const file = {
+        getName: () => 'scan-002.txt',
+        getMimeType: () => 'text/plain',
+        getLastUpdated: () => new Date('2026-10-10T12:00:00Z'),
+        getParents: () => mkIter([{ getName: () => '00_Inbox' }]),
+        setName: jest.fn(),
+        moveTo: jest.fn(),
+      }
+      const res = autoFile(
+        file,
+        { canonicalDomain: '99_Unknown', title: 'Scan', organization: ['Org'] },
+        { canonicalDomains: ['01_Household'] },
+        { DriveApp: { getRootFolder } }
+      )
+      expect(res).toEqual({ moved: false, reason: 'invalid-domain' })
+      expect(file.moveTo).not.toHaveBeenCalled()
+      expect(file.setName).not.toHaveBeenCalled()
+      expect(householdDir.createFolder).not.toHaveBeenCalled()
+      const warnings = invalidWarnings()
+      expect(warnings).toHaveLength(1)
+      expect(warnings[0]).toContain('"99_Unknown"')
+      expect(warnings[0]).toContain('scan-002.txt')
+    })
+
+    test('getNotePathForDomain warns for an unknown domain and returns no path', () => {
+      expect(notePath('99_Unknown', '', '2026-10-15', 'quarterly')).toBeNull()
+      const warnings = console.warn.mock.calls
+        .map((c) => String(c[0]))
+        .filter((m) => m.startsWith('[getNotePathForDomain]'))
+      expect(warnings).toHaveLength(1)
+      expect(warnings[0]).toContain('"99_Unknown"')
+      expect(invalidWarnings()).toHaveLength(0)
+    })
+
+    test('household note paths are unchanged in index, quarterly and monthly modes', () => {
+      HOUSEHOLD.forEach((d) => {
+        expect(notePath(d, '', '2026-10-15', 'index')).toBe(d + '/index.md')
+        expect(notePath(d, '', '2026-10-15', 'quarterly')).toBe(
+          d + '/activity/2026-Q4.md'
+        )
+        expect(notePath(d, '', '2026-10-15', 'monthly')).toBe(
+          d + '/activity/2026-10.md'
+        )
+      })
+      expect(invalidWarnings()).toHaveLength(0)
+    })
+  })
+
+  test('completeFileFilingAndTagging_ does not tag a stale pending entry with an off-list domain', () => {
+    const { completeFileFilingAndTagging_ } = require('../code.gs')
+    const propStore = {}
+    const props = {
+      getProperty: (k) => propStore[k] || null,
+      setProperty: (k, v) => {
+        propStore[k] = String(v)
+      },
+      deleteProperty: (k) => {
+        delete propStore[k]
+      },
+    }
+    const file = {
+      getId: () => 'stale-1',
+      getName: () => 'stale.txt',
+      getMimeType: () => 'text/plain',
+      getLastUpdated: () => new Date('2026-10-10T12:00:00Z'),
+      getParents: () => mkIter([{ getName: () => '00_Inbox' }]),
+      setName: jest.fn(),
+      moveTo: jest.fn(),
+      setDescription: jest.fn(),
+      getDescription: () => '',
+    }
+    impls['code.gs'].writePendingTaggingMap_(props, {
+      'stale-1': {
+        originalName: 'stale.txt',
+        metadata: { canonicalDomain: '99_Unknown', title: 'Stale' },
+      },
+    })
+    expect(
+      impls['code.gs'].readPendingTaggingMap_(props)['stale-1']
+    ).toBeDefined()
+    const res = completeFileFilingAndTagging_(
+      file,
+      { canonicalDomain: '99_Unknown', title: 'Stale' },
+      'stale.txt',
+      { canonicalDomains: ['01_Household'] },
+      {
+        DriveApp: { getRootFolder: jest.fn() },
+        Utilities: { formatDate: () => '2026-10-10' },
+      },
+      props
+    )
+    expect(res).toBe(false)
+    expect(file.moveTo).not.toHaveBeenCalled()
+    expect(file.setName).not.toHaveBeenCalled()
+    expect(file.setDescription).not.toHaveBeenCalled()
+    expect(
+      impls['code.gs'].readPendingTaggingMap_(props)['stale-1']
+    ).toBeUndefined()
+  })
+
+  test('processDriveFilesWithAiIngester leaves an off-list answer in 00_Inbox without GitHub append', () => {
+    const { processDriveFilesWithAiIngester } = require('../code.gs')
+    const propStore = {}
+    global.getDriveIngesterConfig = () => ({
+      geminiApiKey: 'test-key',
+      githubToken: 'tok',
+      canonicalDomains: HOUSEHOLD,
+      inboxFolderName: '00_Inbox',
+    })
+    global.appendMarkdownEntryToGitHubRepo = jest.fn(() => true)
+    global.LockService = {
+      getScriptLock: () => ({ tryLock: () => true, releaseLock: jest.fn() }),
+    }
+    global.PropertiesService = {
+      getScriptProperties: () => ({
+        getProperty: (k) => propStore[k] || null,
+        setProperty: (k, v) => {
+          propStore[k] = v
+        },
+        deleteProperty: (k) => {
+          delete propStore[k]
+        },
+      }),
+    }
+    global.MimeType = { GOOGLE_DOCS: 'gdoc', PLAIN_TEXT: 'text/plain' }
+    global.Utilities = {
+      sleep: jest.fn(),
+      formatDate: jest.fn(() => '2026-10-15'),
+    }
+    global.UrlFetchApp = {
+      fetch: jest.fn(() =>
+        makeResponse(
+          200,
+          geminiBody(
+            JSON.stringify({
+              canonicalDomain: '99_Unknown',
+              subLabel: 'Misc',
+              docDate: '2026-10-15',
+              organization: ['Org'],
+              title: 'Mystery',
+              tags: ['misc'],
+              people: [],
+              summary: 'Synthetic summary',
+            })
+          )
+        )
+      ),
+    }
+    const inboxDir = { getId: () => 'inbox-id', getName: () => '00_Inbox' }
+    const householdDir = {
+      getId: () => 'house-id',
+      getName: () => '01_Household',
+      getFoldersByName: () => mkIter([]),
+      createFolder: jest.fn(),
+      getParents: () => mkIter([]),
+    }
+    const rootDir = {
+      getFoldersByName: (n) =>
+        mkIter(
+          n === '00_Inbox'
+            ? [inboxDir]
+            : n === '01_Household'
+              ? [householdDir]
+              : []
+        ),
+      createFolder: jest.fn(),
+    }
+    const file = {
+      getId: () => 'mystery-1',
+      getName: () => 'raw_mystery.txt',
+      setName: jest.fn(),
+      moveTo: jest.fn(),
+      getParents: () => mkIter([inboxDir]),
+      getMimeType: () => 'text/plain',
+      getBlob: () => ({ getDataAsString: () => 'synthetic text' }),
+      getLastUpdated: () => new Date('2026-10-15T12:00:00Z'),
+      getUrl: () => 'https://drive.google.com/file/d/mystery-1',
+      isTrashed: () => false,
+      getDescription: () => '',
+      setDescription: jest.fn(),
+    }
+    global.Drive = { Files: { update: jest.fn() } }
+    let searchCount = 0
+    global.DriveApp = {
+      getRootFolder: () => rootDir,
+      getFileById: (id) => (id === 'mystery-1' ? file : null),
+      searchFiles: () => {
+        searchCount++
+        return searchCount === 1 ? mkIter([file]) : mkIter([])
+      },
+    }
+
+    processDriveFilesWithAiIngester()
+
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalled()
+    expect(file.moveTo).not.toHaveBeenCalled()
+    expect(file.setName).not.toHaveBeenCalled()
+    expect(file.setDescription).not.toHaveBeenCalled()
+    expect(global.Drive.Files.update).not.toHaveBeenCalled()
+    expect(householdDir.createFolder).not.toHaveBeenCalled()
+    expect(global.appendMarkdownEntryToGitHubRepo).not.toHaveBeenCalled()
+    const warnings = invalidWarnings()
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).toContain('"99_Unknown"')
+    expect(warnings[0]).toContain('raw_mystery.txt')
+    delete global.appendMarkdownEntryToGitHubRepo
+  })
+})
+
+describe('off-list domain on in-place rename path fails closed (#728 review)', () => {
+  const mkIter = (list) => {
+    let i = 0
+    return { hasNext: () => i < list.length, next: () => list[i++] }
+  }
+  beforeEach(() => {
+    jest.spyOn(console, 'warn').mockImplementation(() => {})
+    jest.spyOn(console, 'log').mockImplementation(() => {})
+  })
+  afterEach(() => jest.restoreAllMocks())
+
+  for (const [label, mod] of [
+    ['src/index.js', require('../src/index')],
+    ['code.gs', require('../code.gs')],
+  ]) {
+    it(`${label}: file under a domain subfolder with off-list metadata returns invalid-domain`, () => {
+      const root = {
+        getId: () => 'root',
+        getName: () => 'House',
+        getParents: () => mkIter([]),
+      }
+      const domainDir = {
+        getId: () => 'd',
+        getName: () => '07_Community_NonProfit',
+        getParents: () => mkIter([root]),
+      }
+      const subDir = {
+        getId: () => 's',
+        getName: () => 'Taxes',
+        getParents: () => mkIter([domainDir]),
+      }
+      const file = {
+        getId: () => 'f1',
+        getName: () => 'raw.pdf',
+        getMimeType: () => 'application/pdf',
+        getLastUpdated: () => new Date('2026-12-06'),
+        getParents: () => mkIter([subDir]),
+        setName: jest.fn(),
+      }
+      const result = mod.executeDriveFilingOrInPlaceRename_(
+        file,
+        { canonicalDomain: '99_Unknown', title: 'X', docDate: '2026-12-06' },
+        {
+          canonicalDomains: ['07_Community_NonProfit'],
+          driveRootFolderId: 'root',
+        },
+        { DriveApp: { getFolderById: () => root } }
+      )
+      expect(result.reason).toBe('invalid-domain')
+      expect(file.setName).not.toHaveBeenCalled()
+    })
+  }
 })
