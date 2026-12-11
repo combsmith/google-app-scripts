@@ -2117,7 +2117,7 @@ function noteLogShardSuffix_(entryDate, mode) {
  * @param {string} [_subLabel] - Sub-label for additional context (unused)
  * @param {string|Date} [dateStr] - YYYY-MM-DD date string or Date for sharding
  * @param {string} [shardingMode] - Explicit 'quarterly', 'monthly', or 'index'
- * @returns {string|null} Path to markdown file, or null (with an `[invalid-domain]` warning) if domain not found
+ * @returns {string|null} Path to markdown file, or null (with an `[getNotePathForDomain]` warning) if domain not found
  */
 function getNotePathForDomain(domain, _subLabel, dateStr, shardingMode) {
   const map = {
@@ -2132,7 +2132,7 @@ function getNotePathForDomain(domain, _subLabel, dateStr, shardingMode) {
   const base = map[domain] || null
   if (!base) {
     console.warn(
-      INVALID_DOMAIN_LOG_PREFIX_ +
+      '[getNotePathForDomain]' +
         ' No GitHub note path for domain "' +
         domain +
         '"; skipping note append.'

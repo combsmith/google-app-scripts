@@ -7302,9 +7302,12 @@ describe('off-list canonicalDomain fails closed (#728)', () => {
 
     test('getNotePathForDomain warns for an unknown domain and returns no path', () => {
       expect(notePath('99_Unknown', '', '2026-10-15', 'quarterly')).toBeNull()
-      const warnings = invalidWarnings()
+      const warnings = console.warn.mock.calls
+        .map((c) => String(c[0]))
+        .filter((m) => m.startsWith('[getNotePathForDomain]'))
       expect(warnings).toHaveLength(1)
       expect(warnings[0]).toContain('"99_Unknown"')
+      expect(invalidWarnings()).toHaveLength(0)
     })
 
     test('household note paths are unchanged in index, quarterly and monthly modes', () => {
