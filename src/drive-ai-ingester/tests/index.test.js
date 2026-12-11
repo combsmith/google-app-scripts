@@ -7344,6 +7344,15 @@ describe('off-list canonicalDomain fails closed (#728)', () => {
       setDescription: jest.fn(),
       getDescription: () => '',
     }
+    impls['code.gs'].writePendingTaggingMap_(props, {
+      'stale-1': {
+        originalName: 'stale.txt',
+        metadata: { canonicalDomain: '99_Unknown', title: 'Stale' },
+      },
+    })
+    expect(
+      impls['code.gs'].readPendingTaggingMap_(props)['stale-1']
+    ).toBeDefined()
     const res = completeFileFilingAndTagging_(
       file,
       { canonicalDomain: '99_Unknown', title: 'Stale' },
