@@ -7472,3 +7472,57 @@ describe('off-list canonicalDomain fails closed (#728)', () => {
     delete global.appendMarkdownEntryToGitHubRepo
   })
 })
+
+describe('off-list domain on in-place rename path fails closed (#728 review)', () => {
+  const mkIter = (list) => {
+    let i = 0
+    return { hasNext: () => i < list.length, next: () => list[i++] }
+  }
+  beforeEach(() => {
+    jest.spyOn(console, 'warn').mockImplementation(() => {})
+    jest.spyOn(console, 'log').mockImplementation(() => {})
+  })
+  afterEach(() => jest.restoreAllMocks())
+
+  for (const [label, mod] of [
+    ['src/index.js', require('../src/index')],
+    ['code.gs', require('../code.gs')],
+  ]) {
+    it(`${label}: file under a domain subfolder with off-list metadata returns invalid-domain`, () => {
+      const root = {
+        getId: () => 'root',
+        getName: () => 'House',
+        getParents: () => mkIter([]),
+      }
+      const domainDir = {
+        getId: () => 'd',
+        getName: () => '07_Community_NonProfit',
+        getParents: () => mkIter([root]),
+      }
+      const subDir = {
+        getId: () => 's',
+        getName: () => 'Taxes',
+        getParents: () => mkIter([domainDir]),
+      }
+      const file = {
+        getId: () => 'f1',
+        getName: () => 'raw.pdf',
+        getMimeType: () => 'application/pdf',
+        getLastUpdated: () => new Date('2026-12-06'),
+        getParents: () => mkIter([subDir]),
+        setName: jest.fn(),
+      }
+      const result = mod.executeDriveFilingOrInPlaceRename_(
+        file,
+        { canonicalDomain: '99_Unknown', title: 'X', docDate: '2026-12-06' },
+        {
+          canonicalDomains: ['07_Community_NonProfit'],
+          driveRootFolderId: 'root',
+        },
+        { DriveApp: { getFolderById: () => root } }
+      )
+      expect(result.reason).toBe('invalid-domain')
+      expect(file.setName).not.toHaveBeenCalled()
+    })
+  }
+})

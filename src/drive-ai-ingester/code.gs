@@ -472,6 +472,18 @@ function executeDriveFilingOrInPlaceRename_(
         reason: 'ineligible-for-in-place-rename',
       }
     }
+    // Fail closed on an off-list domain, same as the inbox path.
+    if (
+      !resolveTargetDomainForFiling_(
+        filingMeta,
+        config,
+        '',
+        filingMeta?.originalName ||
+          (typeof file.getName === 'function' ? file.getName() : '')
+      )
+    ) {
+      return { moved: false, renamed: false, reason: 'invalid-domain' }
+    }
     return normalizeManualCanonicalFileInPlace_(file, filingMeta, services, {
       dryRun: Boolean(config?.cleanupDryRun),
     })
