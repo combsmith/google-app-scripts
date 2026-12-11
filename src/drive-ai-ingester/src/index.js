@@ -1722,6 +1722,10 @@ function isSubLabelCompatibleWithDomain_(domain, subLabel, config) {
   return prefixes.some((p) => norm.startsWith(p))
 }
 
+// Stable, greppable prefix for invalid-domain warnings; count it in execution
+// logs to measure the invalid-classification rate.
+const INVALID_DOMAIN_LOG_PREFIX_ = '[invalid-domain]'
+
 function reconcileMetadataWithDirectDomain_(
   metadata,
   directDomainParent,
@@ -1733,6 +1737,7 @@ function reconcileMetadataWithDirectDomain_(
     config,
     directDomainParent
   )
+  if (!targetDomain) return metadata
   const subLabel = metadata?.subLabel || ''
   const nextSubLabel = isSubLabelCompatibleWithDomain_(
     targetDomain,
@@ -1750,7 +1755,25 @@ function reconcileMetadataWithDirectDomain_(
   })
 }
 
-function resolveTargetDomainForFiling_(metadata, config, directDomainParent) {
+/**
+ * Resolves the canonical domain folder a file should be filed into.
+ * A valid `directDomainParent` wins; otherwise the model's `canonicalDomain` is
+ * used only when it is in the active `canonicalDomains` list. An off-list domain
+ * fails closed: it returns `''` (do-not-file) and logs an `[invalid-domain]`
+ * warning so the file stays safely in `00_Inbox` instead of being misfiled.
+ *
+ * @param {object} metadata - AI classification metadata
+ * @param {object} config - Ingester config (`canonicalDomains`)
+ * @param {string} [directDomainParent] - Canonical domain the file already sits in
+ * @param {string} [fileLabel] - File name used in the warning
+ * @returns {string} Canonical domain, or `''` when no valid domain resolves
+ */
+function resolveTargetDomainForFiling_(
+  metadata,
+  config,
+  directDomainParent,
+  fileLabel
+) {
   const allowedDomains = Array.isArray(config?.canonicalDomains)
     ? config.canonicalDomains
     : []
@@ -1758,9 +1781,21 @@ function resolveTargetDomainForFiling_(metadata, config, directDomainParent) {
     return directDomainParent
   }
   const rawDomain = metadata?.canonicalDomain || ''
-  return allowedDomains.indexOf(rawDomain) !== -1
-    ? rawDomain
-    : allowedDomains[0] || '01_Household'
+  if (allowedDomains.indexOf(rawDomain) !== -1) {
+    return rawDomain
+  }
+  console.warn(
+    INVALID_DOMAIN_LOG_PREFIX_ +
+      ' Off-list canonicalDomain "' +
+      rawDomain +
+      '" (file: ' +
+      (fileLabel ||
+        metadata?.originalName ||
+        metadata?.title ||
+        '(unknown file)') +
+      '); leaving file in 00_Inbox unfiled.'
+  )
+  return ''
 }
 
 function findAutoFileDestinationId_(
@@ -1779,6 +1814,7 @@ function findAutoFileDestinationId_(
     config,
     directDomainParent
   )
+  if (!targetDomain) return ''
   const targetSubfolder = resolveIngesterSubfolderName(
     targetDomain,
     effectiveMeta?.subLabel || '',
@@ -1968,8 +2004,13 @@ function autoFileInboxItem(file, metadata, config, services) {
   const targetDomain = resolveTargetDomainForFiling_(
     effectiveMeta,
     config,
-    directDomainParent
+    directDomainParent,
+    metadata?.originalName ||
+      (typeof file.getName === 'function' ? file.getName() : '')
   )
+  if (!targetDomain) {
+    return { moved: false, reason: 'invalid-domain' }
+  }
   const targetSubfolder = resolveIngesterSubfolderName(
     targetDomain,
     effectiveMeta?.subLabel || '',
@@ -2076,7 +2117,7 @@ function noteLogShardSuffix_(entryDate, mode) {
  * @param {string} [_subLabel] - Sub-label for additional context (unused)
  * @param {string|Date} [dateStr] - YYYY-MM-DD date string or Date for sharding
  * @param {string} [shardingMode] - Explicit 'quarterly', 'monthly', or 'index'
- * @returns {string|null} Path to markdown file or null if domain not found
+ * @returns {string|null} Path to markdown file, or null (with an `[invalid-domain]` warning) if domain not found
  */
 function getNotePathForDomain(domain, _subLabel, dateStr, shardingMode) {
   const map = {
@@ -2089,7 +2130,15 @@ function getNotePathForDomain(domain, _subLabel, dateStr, shardingMode) {
     '07_Community_NonProfit': '07_Community_NonProfit/index.md',
   }
   const base = map[domain] || null
-  if (!base) return null
+  if (!base) {
+    console.warn(
+      INVALID_DOMAIN_LOG_PREFIX_ +
+        ' No GitHub note path for domain "' +
+        domain +
+        '"; skipping note append.'
+    )
+    return null
+  }
   let mode = shardingMode ? String(shardingMode).trim().toLowerCase() : ''
   if (!mode) {
     try {
@@ -2850,6 +2899,12 @@ function completeFileFilingAndTagging_(
     )
     return false
   }
+  if (filingResult && filingResult.reason === 'invalid-domain') {
+    // Fail closed: never tag an unfiled file as indexed. Clearing the pending
+    // entry lets the next run re-classify it from 00_Inbox.
+    clearPendingTagging_(props, fileId)
+    return false
+  }
   if (filingResult && filingResult.reason === 'collision-cap-exhausted') {
     console.warn(
       '[processDriveFilesWithAiIngester] Collision cap exhausted during filing; skipping tagging for retry: ' +
@@ -3178,6 +3233,7 @@ if (typeof module !== 'undefined' && module.exports) {
     canStoreFullOriginalName_,
     assignOriginalNameProperties_,
     reconcileMetadataWithDirectDomain_,
+    resolveTargetDomainForFiling_,
     stripSyncConflictSuffix_,
     hasReservedOrConflictName_,
     isOpaqueStem_,
