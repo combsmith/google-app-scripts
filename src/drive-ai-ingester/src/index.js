@@ -3274,5 +3274,16 @@ if (typeof module !== 'undefined' && module.exports) {
     normalizeIngestionMetadata_,
     noteLogShardSuffix_,
     isInCanonicalFolderTree_,
+    // Read-only (frozen deep-copy) table exports for the household golden
+    // snapshot oracle (#730); mutating them cannot affect resolver behaviour.
+    INGESTER_SUBLABEL_FOLDER_MAP: Object.freeze(
+      JSON.parse(JSON.stringify(INGESTER_SUBLABEL_FOLDER_MAP))
+    ),
+    DOMAIN_COMPATIBLE_SUBLABEL_PREFIXES_: Object.freeze(
+      JSON.parse(JSON.stringify(DOMAIN_COMPATIBLE_SUBLABEL_PREFIXES_))
+    ),
+    DOMAIN_DEFAULT_SUBLABEL_: Object.freeze(
+      JSON.parse(JSON.stringify(DOMAIN_DEFAULT_SUBLABEL_))
+    ),
   }
 }
