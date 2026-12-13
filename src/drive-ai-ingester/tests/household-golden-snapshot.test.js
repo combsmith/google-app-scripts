@@ -150,6 +150,11 @@ describe.each(TARGETS)('household golden snapshot against %s', (_, load) => {
     const mod = load()
     expect(Object.isFrozen(mod.INGESTER_SUBLABEL_FOLDER_MAP)).toBe(true)
     expect(Object.isFrozen(mod.DOMAIN_COMPATIBLE_SUBLABEL_PREFIXES_)).toBe(true)
+    Object.keys(mod.DOMAIN_COMPATIBLE_SUBLABEL_PREFIXES_).forEach((key) => {
+      expect(
+        Object.isFrozen(mod.DOMAIN_COMPATIBLE_SUBLABEL_PREFIXES_[key])
+      ).toBe(true)
+    })
     expect(Object.isFrozen(mod.DOMAIN_DEFAULT_SUBLABEL_)).toBe(true)
   })
 })
