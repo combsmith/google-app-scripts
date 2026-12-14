@@ -1937,18 +1937,18 @@ function getDomainProfileRegistry_() {
  * @returns {boolean} True when the run must stop
  */
 function rejectInvalidDomainProfile_(config, caller) {
-  if (!config || !config.domainProfileInvalid) {
-    return false
+  if (!config || config.domainProfileInvalid) {
+    const profileName = (config && config.domainProfile) || '[unknown]'
+    console.error(
+      '[invalid-profile] [' +
+        caller +
+        '] Unknown DOMAIN_PROFILE "' +
+        profileName +
+        '"; filing nothing.'
+    )
+    return true
   }
-  const profileName = config.domainProfile || '[unknown]'
-  console.error(
-    '[invalid-profile] [' +
-      caller +
-      '] Unknown DOMAIN_PROFILE "' +
-      profileName +
-      '"; filing nothing.'
-  )
-  return true
+  return false
 }
 
 /**
@@ -2954,7 +2954,11 @@ function isSchemaEnforcedModel_(modelName, config) {
 function analyzeDocumentWithAi(fileName, fileText, config, services) {
   const { UrlFetchApp, Utilities } = services
   const folderPath = services?.folderPath || ''
-  const promptGuidance = getActiveDomainProfile_().promptGuidance
+  const registry = getDomainProfileRegistry_()
+  const profile = registry.getDomainProfile(config.domainProfile)
+  const promptGuidance = (
+    profile || registry.getDomainProfile(registry.DEFAULT_DOMAIN_PROFILE)
+  ).promptGuidance
   const prompt =
     'Analyze this document and determine its canonical domain out of: ' +
     JSON.stringify(config.canonicalDomains) +
@@ -3213,7 +3217,9 @@ function applyDualLayerTagsToDriveFile(file, metadata, services) {
  */
 function resolveIngesterSubfolderName(canonicalDomain, subLabel, config) {
   const registry = getDomainProfileRegistry_()
-  const profile = getActiveDomainProfile_()
+  const profile =
+    registry.getDomainProfile(config.domainProfile) ||
+    registry.getDomainProfile(registry.DEFAULT_DOMAIN_PROFILE)
   if (subLabel && typeof subLabel === 'string') {
     const normalized = subLabel.trim().toLowerCase()
     const customMatch = matchCustomSublabelFolderMap(
