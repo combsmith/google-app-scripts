@@ -52,3 +52,8 @@
 # fails `prettier --check` on main and makes the CI autofix job's push get
 # rejected (no `workflows` permission), so it must not reformat this file.
 .github/workflows/nosonar-marker-gate.yml
+# initiative-planner is a standards-owned caller stub copied VERBATIM from
+# combsmith/.github/standards/workflows/initiative-planner.yml. Its exact bytes
+# (including the `# NOSONAR` marker spacing) are enforced by the central
+# byte-identity stub-drift guard, so Prettier must not reformat this file.
+.github/workflows/initiative-planner.yml
