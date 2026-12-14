@@ -2156,9 +2156,13 @@ function getNotePathForDomain(
         ? registry.getDomainProfile(profile)
         : profile
   if (!activeProfile) {
+    const profileDesc =
+      typeof profile === 'object' && profile !== null
+        ? profile.name || '[invalid profile object]'
+        : String(profile)
     console.warn(
       '[invalid-profile] [getNotePathForDomain] Unknown domain profile "' +
-        profile +
+        profileDesc +
         '"; skipping note append.'
     )
     return null

@@ -1937,12 +1937,15 @@ function getDomainProfileRegistry_() {
  * @returns {boolean} True when the run must stop
  */
 function rejectInvalidDomainProfile_(config, caller) {
-  if (!config || !config.domainProfileInvalid) return false
+  if (!config || !config.domainProfileInvalid) {
+    return false
+  }
+  const profileName = config.domainProfile || '[unknown]'
   console.error(
     '[invalid-profile] [' +
       caller +
       '] Unknown DOMAIN_PROFILE "' +
-      config.domainProfile +
+      profileName +
       '"; filing nothing.'
   )
   return true
@@ -4054,9 +4057,13 @@ function getNotePathForDomain(
         ? registry.getDomainProfile(profile)
         : profile
   if (!activeProfile) {
+    const profileDesc =
+      typeof profile === 'object' && profile !== null
+        ? profile.name || '[invalid profile object]'
+        : String(profile)
     console.warn(
       '[invalid-profile] [getNotePathForDomain] Unknown domain profile "' +
-        profile +
+        profileDesc +
         '"; skipping note append.'
     )
     return null
