@@ -1,0 +1,604 @@
+{
+  "_comment": "FROZEN household golden-snapshot oracle (issue #730). Captured from post-Phase-1 main (a9c243a, after #728). Do NOT regenerate to make a diff pass; see tests/household-golden-snapshot.test.js.",
+  "inputs": {
+    "canonicalDomains": [
+      "01_Household",
+      "02_Finance_Legal",
+      "03_Vehicles",
+      "04_Family_Health",
+      "05_Tech_Infrastructure",
+      "06_Work_Career",
+      "07_Community_NonProfit"
+    ],
+    "prompt": {
+      "fileName": "Fixture_Hotel_Reservation_2026-05-15.pdf",
+      "fileText": "Synthetic fixture text: hotel reservation confirmation for a fictional stay. Confirmation FIXTURE-0001.",
+      "folderPath": "00_Inbox/Fixture_Travel"
+    },
+    "noteDate": "2026-05-15",
+    "noteModes": ["index", "quarterly", "monthly"],
+    "subfolderDefaultDomains": [
+      "01_Household",
+      "02_Finance_Legal",
+      "03_Vehicles",
+      "04_Family_Health",
+      "05_Tech_Infrastructure",
+      "06_Work_Career",
+      "07_Community_NonProfit",
+      "99_Fixture_Unknown",
+      ""
+    ],
+    "destinationPairs": [
+      ["01_Household", "household/general"],
+      ["01_Household", "household/property"],
+      ["01_Household", "household/primary-property"],
+      ["01_Household", "household/home-maintenance"],
+      ["01_Household", "household/maintenance"],
+      ["01_Household", "household/utilities"],
+      ["01_Household", "household/bills"],
+      ["01_Household", "household/shop"],
+      ["01_Household", "household/travel"],
+      ["01_Household", "household/reference"],
+      ["02_Finance_Legal", "finance/banking"],
+      ["02_Finance_Legal", "finance/bills"],
+      ["02_Finance_Legal", "finance/taxes"],
+      ["02_Finance_Legal", "finance/insurance"],
+      ["02_Finance_Legal", "finance/eob"],
+      ["02_Finance_Legal", "finance/purchases"],
+      ["02_Finance_Legal", "finance/legal"],
+      ["02_Finance_Legal", "finance/charitable-donations"],
+      ["02_Finance_Legal", "finance/estate-planning"],
+      ["03_Vehicles", "vehicles/general"],
+      ["03_Vehicles", "vehicles/maintenance"],
+      ["03_Vehicles", "vehicles/insurance"],
+      ["03_Vehicles", "vehicles/fleet"],
+      ["03_Vehicles", "vehicles/car-hunt"],
+      ["04_Family_Health", "family/general"],
+      ["04_Family_Health", "family/medical"],
+      ["04_Family_Health", "family/medical-student"],
+      ["04_Family_Health", "family/eob"],
+      ["04_Family_Health", "family/school-student"],
+      ["04_Family_Health", "family/kids"],
+      ["04_Family_Health", "family/activities"],
+      ["05_Tech_Infrastructure", "tech/alerts"],
+      ["05_Tech_Infrastructure", "tech/cloud"],
+      ["05_Tech_Infrastructure", "tech/backups"],
+      ["05_Tech_Infrastructure", "tech/hardware"],
+      ["06_Work_Career", "work/general"],
+      ["06_Work_Career", "work/career"],
+      ["06_Work_Career", "work/interviews"],
+      ["06_Work_Career", "work/employer"],
+      ["06_Work_Career", "work/expenses"],
+      ["07_Community_NonProfit", "community/nonprofit"],
+      ["07_Community_NonProfit", "community/volunteering"],
+      ["07_Community_NonProfit", "projects/telemetry"],
+      ["07_Community_NonProfit", "projects/business"],
+      ["01_Household", "Household/Fixture-Unmapped"],
+      ["02_Finance_Legal", "Finance/Fixture-Unmapped"],
+      ["03_Vehicles", "Vehicles/Fixture-Unmapped"],
+      ["04_Family_Health", "Family/Fixture-Unmapped"],
+      ["05_Tech_Infrastructure", "Tech/Fixture-Unmapped"],
+      ["06_Work_Career", "Work/Fixture-Unmapped"],
+      ["07_Community_NonProfit", "Community/Fixture-Unmapped"],
+      ["01_Household", "  Household/Travel  "],
+      ["02_Finance_Legal", ""],
+      ["99_Fixture_Unknown", "Fixture/Unmapped"],
+      ["", ""]
+    ]
+  },
+  "expected": {
+    "prompt": "Analyze this document and determine its canonical domain out of: [\"01_Household\",\"02_Finance_Legal\",\"03_Vehicles\",\"04_Family_Health\",\"05_Tech_Infrastructure\",\"06_Work_Career\",\"07_Community_NonProfit\"].\n\nMANDATORY HYBRID TAG DECOMPOSITION RULE:\nFor every compound/hyphenated tag (e.g. 'smart-home', 'service-receipt', 'credit-card', 'cloud-server'), you MUST also include each individual word component ('smart', 'home', 'service', 'receipt', 'credit', 'card', 'cloud', 'server') in the tags array.\n\nRULE 15 - SMALL BUSINESS, ARTISANAL CRAFT & HOBBY SALES:\nClassify small business and artisanal craft vendor inventories, wholesale price lists, invoices, and sales receipts under '07_Community_NonProfit' (sub-label 'Projects/Business') or '02_Finance_Legal' (sub-label 'Finance/Purchases' if pure purchase receipt/invoice).\n\nRULE 16 - TAX FORMS, CHARITABLE DONATIONS & COURT ORDERS:\nClassify tax forms (1095-C, 1098, W2, tax returns), charitable donation receipts, court orders, and legal work orders under '02_Finance_Legal' (sub-labels 'Finance/Taxes', 'Finance/Charitable-Donations', or 'Finance/Legal').\n\nRULE 18 - CAR RENTALS & TRAVEL RESERVATION CONFIRMATIONS:\nClassify car rental agreements, Hertz/Avis/Enterprise check-ins, airline tickets, hotel reservations, and travel itineraries under '01_Household' (sub-label 'Household/Travel') or '03_Vehicles' (sub-label 'Vehicles/General').\n\nFOLDER PATH: 00_Inbox/Fixture_Travel\nDOCUMENT FILE NAME: Fixture_Hotel_Reservation_2026-05-15.pdf\nDOCUMENT TEXT SNIPPET: Synthetic fixture text: hotel reservation confirmation for a fictional stay. Confirmation FIXTURE-0001.\n\nReturn JSON ONLY:\n{\n  \"canonicalDomain\": \"01_Household\",\n  \"subLabel\": \"Household/Travel\",\n  \"title\": \"Short Concise Subject Title\",\n  \"docDate\": \"YYYY-MM-DD or empty string if undated evergreen\",\n  \"docKind\": \"record or evergreen\",\n  \"people\": [\"Full Name 1\", \"Full Name 2\"],\n  \"organization\": [\"Org / Institution Name\"],\n  \"tags\": [\"compound-tag\", \"compound\", \"tag\", \"person-name\", \"person\", \"name\"],\n  \"summary\": \"2 sentence executive summary of document contents.\"\n}",
+    "tables": {
+      "INGESTER_SUBLABEL_FOLDER_MAP": {
+        "household/general": "Primary_House",
+        "household/property": "Primary_House",
+        "household/primary-property": "Primary_House",
+        "household/home-maintenance": "Maintenance",
+        "household/maintenance": "Maintenance",
+        "household/utilities": "Bills",
+        "household/bills": "Bills",
+        "household/shop": "Shop_Build",
+        "household/travel": "Primary_House",
+        "household/reference": "Reference_Library",
+        "finance/banking": "Banking",
+        "finance/bills": "Bills",
+        "finance/taxes": "Taxes",
+        "finance/insurance": "Insurance",
+        "finance/eob": "Insurance_EOBs",
+        "finance/purchases": "Purchases",
+        "finance/legal": "Legal_Court",
+        "finance/charitable-donations": "Taxes",
+        "finance/estate-planning": "Estate_Planning",
+        "vehicles/general": "Maintenance",
+        "vehicles/maintenance": "Maintenance",
+        "vehicles/insurance": "Insurance",
+        "vehicles/fleet": "Vehicle_Fleet",
+        "vehicles/car-hunt": "Car_Hunt",
+        "family/general": "Family_General",
+        "family/medical": "Medical_Records",
+        "family/medical-student": "Medical_Records",
+        "family/eob": "Insurance_EOBs",
+        "family/school-student": "Students",
+        "family/kids": "Students",
+        "family/activities": "Activities_Camps",
+        "tech/alerts": "System_Archives",
+        "tech/cloud": "System_Archives",
+        "tech/backups": "Device_Backups",
+        "tech/hardware": "Hardware_Licenses",
+        "work/general": "Career_Search",
+        "work/career": "Career_Search",
+        "work/interviews": "Career_Interviews",
+        "work/employer": "Employer",
+        "work/expenses": "Expenses_Admin",
+        "community/nonprofit": "Community_BOD",
+        "community/volunteering": "Volunteering",
+        "projects/telemetry": "Projects_Telemetry",
+        "projects/business": "Projects_Telemetry"
+      },
+      "DOMAIN_COMPATIBLE_SUBLABEL_PREFIXES_": {
+        "01_Household": ["household/", "home/"],
+        "02_Finance_Legal": ["finance/", "legal/", "tax/"],
+        "03_Vehicles": ["vehicles/", "vehicle/", "auto/"],
+        "04_Family_Health": [
+          "family/",
+          "health/",
+          "medical/",
+          "kids/",
+          "school/"
+        ],
+        "05_Tech_Infrastructure": ["tech/", "infra/", "system/"],
+        "06_Work_Career": ["work/", "career/"],
+        "07_Community_NonProfit": [
+          "community/",
+          "nonprofit/",
+          "charity/",
+          "projects/business"
+        ]
+      },
+      "DOMAIN_DEFAULT_SUBLABEL_": {
+        "01_Household": "Household/General",
+        "02_Finance_Legal": "Finance/Banking",
+        "03_Vehicles": "Vehicles/Maintenance",
+        "04_Family_Health": "Family/Medical",
+        "05_Tech_Infrastructure": "Tech/Systems",
+        "06_Work_Career": "Work/Career",
+        "07_Community_NonProfit": "Community/General"
+      }
+    },
+    "subfolderDefaults": {
+      "01_Household": "Primary_House",
+      "02_Finance_Legal": "Banking",
+      "03_Vehicles": "Maintenance",
+      "04_Family_Health": "Medical_Records",
+      "05_Tech_Infrastructure": "System_Archives",
+      "06_Work_Career": "Career_Search",
+      "07_Community_NonProfit": "Community_BOD",
+      "99_Fixture_Unknown": "Primary_House",
+      "": "Primary_House"
+    },
+    "notePaths": {
+      "01_Household": {
+        "index": "01_Household/index.md",
+        "quarterly": "01_Household/activity/2026-Q2.md",
+        "monthly": "01_Household/activity/2026-05.md"
+      },
+      "02_Finance_Legal": {
+        "index": "02_Finance_Legal/index.md",
+        "quarterly": "02_Finance_Legal/activity/2026-Q2.md",
+        "monthly": "02_Finance_Legal/activity/2026-05.md"
+      },
+      "03_Vehicles": {
+        "index": "03_Vehicles/index.md",
+        "quarterly": "03_Vehicles/activity/2026-Q2.md",
+        "monthly": "03_Vehicles/activity/2026-05.md"
+      },
+      "04_Family_Health": {
+        "index": "04_Family_Health/index.md",
+        "quarterly": "04_Family_Health/activity/2026-Q2.md",
+        "monthly": "04_Family_Health/activity/2026-05.md"
+      },
+      "05_Tech_Infrastructure": {
+        "index": "05_Tech_Infrastructure/index.md",
+        "quarterly": "05_Tech_Infrastructure/activity/2026-Q2.md",
+        "monthly": "05_Tech_Infrastructure/activity/2026-05.md"
+      },
+      "06_Work_Career": {
+        "index": "06_Work_Career/index.md",
+        "quarterly": "06_Work_Career/activity/2026-Q2.md",
+        "monthly": "06_Work_Career/activity/2026-05.md"
+      },
+      "07_Community_NonProfit": {
+        "index": "07_Community_NonProfit/index.md",
+        "quarterly": "07_Community_NonProfit/activity/2026-Q2.md",
+        "monthly": "07_Community_NonProfit/activity/2026-05.md"
+      }
+    },
+    "destinations": [
+      {
+        "domain": "01_Household",
+        "subLabel": "household/general",
+        "targetDomain": "01_Household",
+        "subfolder": "Primary_House",
+        "destinationId": "ROOT/01_Household/Primary_House"
+      },
+      {
+        "domain": "01_Household",
+        "subLabel": "household/property",
+        "targetDomain": "01_Household",
+        "subfolder": "Primary_House",
+        "destinationId": "ROOT/01_Household/Primary_House"
+      },
+      {
+        "domain": "01_Household",
+        "subLabel": "household/primary-property",
+        "targetDomain": "01_Household",
+        "subfolder": "Primary_House",
+        "destinationId": "ROOT/01_Household/Primary_House"
+      },
+      {
+        "domain": "01_Household",
+        "subLabel": "household/home-maintenance",
+        "targetDomain": "01_Household",
+        "subfolder": "Maintenance",
+        "destinationId": "ROOT/01_Household/Maintenance"
+      },
+      {
+        "domain": "01_Household",
+        "subLabel": "household/maintenance",
+        "targetDomain": "01_Household",
+        "subfolder": "Maintenance",
+        "destinationId": "ROOT/01_Household/Maintenance"
+      },
+      {
+        "domain": "01_Household",
+        "subLabel": "household/utilities",
+        "targetDomain": "01_Household",
+        "subfolder": "Bills",
+        "destinationId": "ROOT/01_Household/Bills"
+      },
+      {
+        "domain": "01_Household",
+        "subLabel": "household/bills",
+        "targetDomain": "01_Household",
+        "subfolder": "Bills",
+        "destinationId": "ROOT/01_Household/Bills"
+      },
+      {
+        "domain": "01_Household",
+        "subLabel": "household/shop",
+        "targetDomain": "01_Household",
+        "subfolder": "Shop_Build",
+        "destinationId": "ROOT/01_Household/Shop_Build"
+      },
+      {
+        "domain": "01_Household",
+        "subLabel": "household/travel",
+        "targetDomain": "01_Household",
+        "subfolder": "Primary_House",
+        "destinationId": "ROOT/01_Household/Primary_House"
+      },
+      {
+        "domain": "01_Household",
+        "subLabel": "household/reference",
+        "targetDomain": "01_Household",
+        "subfolder": "Reference_Library",
+        "destinationId": "ROOT/01_Household/Reference_Library"
+      },
+      {
+        "domain": "02_Finance_Legal",
+        "subLabel": "finance/banking",
+        "targetDomain": "02_Finance_Legal",
+        "subfolder": "Banking",
+        "destinationId": "ROOT/02_Finance_Legal/Banking"
+      },
+      {
+        "domain": "02_Finance_Legal",
+        "subLabel": "finance/bills",
+        "targetDomain": "02_Finance_Legal",
+        "subfolder": "Bills",
+        "destinationId": "ROOT/02_Finance_Legal/Bills"
+      },
+      {
+        "domain": "02_Finance_Legal",
+        "subLabel": "finance/taxes",
+        "targetDomain": "02_Finance_Legal",
+        "subfolder": "Taxes",
+        "destinationId": "ROOT/02_Finance_Legal/Taxes"
+      },
+      {
+        "domain": "02_Finance_Legal",
+        "subLabel": "finance/insurance",
+        "targetDomain": "02_Finance_Legal",
+        "subfolder": "Insurance",
+        "destinationId": "ROOT/02_Finance_Legal/Insurance"
+      },
+      {
+        "domain": "02_Finance_Legal",
+        "subLabel": "finance/eob",
+        "targetDomain": "02_Finance_Legal",
+        "subfolder": "Insurance_EOBs",
+        "destinationId": "ROOT/02_Finance_Legal/Insurance_EOBs"
+      },
+      {
+        "domain": "02_Finance_Legal",
+        "subLabel": "finance/purchases",
+        "targetDomain": "02_Finance_Legal",
+        "subfolder": "Purchases",
+        "destinationId": "ROOT/02_Finance_Legal/Purchases"
+      },
+      {
+        "domain": "02_Finance_Legal",
+        "subLabel": "finance/legal",
+        "targetDomain": "02_Finance_Legal",
+        "subfolder": "Legal_Court",
+        "destinationId": "ROOT/02_Finance_Legal/Legal_Court"
+      },
+      {
+        "domain": "02_Finance_Legal",
+        "subLabel": "finance/charitable-donations",
+        "targetDomain": "02_Finance_Legal",
+        "subfolder": "Taxes",
+        "destinationId": "ROOT/02_Finance_Legal/Taxes"
+      },
+      {
+        "domain": "02_Finance_Legal",
+        "subLabel": "finance/estate-planning",
+        "targetDomain": "02_Finance_Legal",
+        "subfolder": "Estate_Planning",
+        "destinationId": "ROOT/02_Finance_Legal/Estate_Planning"
+      },
+      {
+        "domain": "03_Vehicles",
+        "subLabel": "vehicles/general",
+        "targetDomain": "03_Vehicles",
+        "subfolder": "Maintenance",
+        "destinationId": "ROOT/03_Vehicles/Maintenance"
+      },
+      {
+        "domain": "03_Vehicles",
+        "subLabel": "vehicles/maintenance",
+        "targetDomain": "03_Vehicles",
+        "subfolder": "Maintenance",
+        "destinationId": "ROOT/03_Vehicles/Maintenance"
+      },
+      {
+        "domain": "03_Vehicles",
+        "subLabel": "vehicles/insurance",
+        "targetDomain": "03_Vehicles",
+        "subfolder": "Insurance",
+        "destinationId": "ROOT/03_Vehicles/Insurance"
+      },
+      {
+        "domain": "03_Vehicles",
+        "subLabel": "vehicles/fleet",
+        "targetDomain": "03_Vehicles",
+        "subfolder": "Vehicle_Fleet",
+        "destinationId": "ROOT/03_Vehicles/Vehicle_Fleet"
+      },
+      {
+        "domain": "03_Vehicles",
+        "subLabel": "vehicles/car-hunt",
+        "targetDomain": "03_Vehicles",
+        "subfolder": "Car_Hunt",
+        "destinationId": "ROOT/03_Vehicles/Car_Hunt"
+      },
+      {
+        "domain": "04_Family_Health",
+        "subLabel": "family/general",
+        "targetDomain": "04_Family_Health",
+        "subfolder": "Family_General",
+        "destinationId": "ROOT/04_Family_Health/Family_General"
+      },
+      {
+        "domain": "04_Family_Health",
+        "subLabel": "family/medical",
+        "targetDomain": "04_Family_Health",
+        "subfolder": "Medical_Records",
+        "destinationId": "ROOT/04_Family_Health/Medical_Records"
+      },
+      {
+        "domain": "04_Family_Health",
+        "subLabel": "family/medical-student",
+        "targetDomain": "04_Family_Health",
+        "subfolder": "Medical_Records",
+        "destinationId": "ROOT/04_Family_Health/Medical_Records"
+      },
+      {
+        "domain": "04_Family_Health",
+        "subLabel": "family/eob",
+        "targetDomain": "04_Family_Health",
+        "subfolder": "Insurance_EOBs",
+        "destinationId": "ROOT/04_Family_Health/Insurance_EOBs"
+      },
+      {
+        "domain": "04_Family_Health",
+        "subLabel": "family/school-student",
+        "targetDomain": "04_Family_Health",
+        "subfolder": "Students",
+        "destinationId": "ROOT/04_Family_Health/Students"
+      },
+      {
+        "domain": "04_Family_Health",
+        "subLabel": "family/kids",
+        "targetDomain": "04_Family_Health",
+        "subfolder": "Students",
+        "destinationId": "ROOT/04_Family_Health/Students"
+      },
+      {
+        "domain": "04_Family_Health",
+        "subLabel": "family/activities",
+        "targetDomain": "04_Family_Health",
+        "subfolder": "Activities_Camps",
+        "destinationId": "ROOT/04_Family_Health/Activities_Camps"
+      },
+      {
+        "domain": "05_Tech_Infrastructure",
+        "subLabel": "tech/alerts",
+        "targetDomain": "05_Tech_Infrastructure",
+        "subfolder": "System_Archives",
+        "destinationId": "ROOT/05_Tech_Infrastructure/System_Archives"
+      },
+      {
+        "domain": "05_Tech_Infrastructure",
+        "subLabel": "tech/cloud",
+        "targetDomain": "05_Tech_Infrastructure",
+        "subfolder": "System_Archives",
+        "destinationId": "ROOT/05_Tech_Infrastructure/System_Archives"
+      },
+      {
+        "domain": "05_Tech_Infrastructure",
+        "subLabel": "tech/backups",
+        "targetDomain": "05_Tech_Infrastructure",
+        "subfolder": "Device_Backups",
+        "destinationId": "ROOT/05_Tech_Infrastructure/Device_Backups"
+      },
+      {
+        "domain": "05_Tech_Infrastructure",
+        "subLabel": "tech/hardware",
+        "targetDomain": "05_Tech_Infrastructure",
+        "subfolder": "Hardware_Licenses",
+        "destinationId": "ROOT/05_Tech_Infrastructure/Hardware_Licenses"
+      },
+      {
+        "domain": "06_Work_Career",
+        "subLabel": "work/general",
+        "targetDomain": "06_Work_Career",
+        "subfolder": "Career_Search",
+        "destinationId": "ROOT/06_Work_Career/Career_Search"
+      },
+      {
+        "domain": "06_Work_Career",
+        "subLabel": "work/career",
+        "targetDomain": "06_Work_Career",
+        "subfolder": "Career_Search",
+        "destinationId": "ROOT/06_Work_Career/Career_Search"
+      },
+      {
+        "domain": "06_Work_Career",
+        "subLabel": "work/interviews",
+        "targetDomain": "06_Work_Career",
+        "subfolder": "Career_Interviews",
+        "destinationId": "ROOT/06_Work_Career/Career_Interviews"
+      },
+      {
+        "domain": "06_Work_Career",
+        "subLabel": "work/employer",
+        "targetDomain": "06_Work_Career",
+        "subfolder": "Employer",
+        "destinationId": "ROOT/06_Work_Career/Employer"
+      },
+      {
+        "domain": "06_Work_Career",
+        "subLabel": "work/expenses",
+        "targetDomain": "06_Work_Career",
+        "subfolder": "Expenses_Admin",
+        "destinationId": "ROOT/06_Work_Career/Expenses_Admin"
+      },
+      {
+        "domain": "07_Community_NonProfit",
+        "subLabel": "community/nonprofit",
+        "targetDomain": "07_Community_NonProfit",
+        "subfolder": "Community_BOD",
+        "destinationId": "ROOT/07_Community_NonProfit/Community_BOD"
+      },
+      {
+        "domain": "07_Community_NonProfit",
+        "subLabel": "community/volunteering",
+        "targetDomain": "07_Community_NonProfit",
+        "subfolder": "Volunteering",
+        "destinationId": "ROOT/07_Community_NonProfit/Volunteering"
+      },
+      {
+        "domain": "07_Community_NonProfit",
+        "subLabel": "projects/telemetry",
+        "targetDomain": "07_Community_NonProfit",
+        "subfolder": "Projects_Telemetry",
+        "destinationId": "ROOT/07_Community_NonProfit/Projects_Telemetry"
+      },
+      {
+        "domain": "07_Community_NonProfit",
+        "subLabel": "projects/business",
+        "targetDomain": "07_Community_NonProfit",
+        "subfolder": "Projects_Telemetry",
+        "destinationId": "ROOT/07_Community_NonProfit/Projects_Telemetry"
+      },
+      {
+        "domain": "01_Household",
+        "subLabel": "Household/Fixture-Unmapped",
+        "targetDomain": "01_Household",
+        "subfolder": "Primary_House",
+        "destinationId": "ROOT/01_Household/Primary_House"
+      },
+      {
+        "domain": "02_Finance_Legal",
+        "subLabel": "Finance/Fixture-Unmapped",
+        "targetDomain": "02_Finance_Legal",
+        "subfolder": "Banking",
+        "destinationId": "ROOT/02_Finance_Legal/Banking"
+      },
+      {
+        "domain": "03_Vehicles",
+        "subLabel": "Vehicles/Fixture-Unmapped",
+        "targetDomain": "03_Vehicles",
+        "subfolder": "Maintenance",
+        "destinationId": "ROOT/03_Vehicles/Maintenance"
+      },
+      {
+        "domain": "04_Family_Health",
+        "subLabel": "Family/Fixture-Unmapped",
+        "targetDomain": "04_Family_Health",
+        "subfolder": "Medical_Records",
+        "destinationId": "ROOT/04_Family_Health/Medical_Records"
+      },
+      {
+        "domain": "05_Tech_Infrastructure",
+        "subLabel": "Tech/Fixture-Unmapped",
+        "targetDomain": "05_Tech_Infrastructure",
+        "subfolder": "System_Archives",
+        "destinationId": "ROOT/05_Tech_Infrastructure/System_Archives"
+      },
+      {
+        "domain": "06_Work_Career",
+        "subLabel": "Work/Fixture-Unmapped",
+        "targetDomain": "06_Work_Career",
+        "subfolder": "Career_Search",
+        "destinationId": "ROOT/06_Work_Career/Career_Search"
+      },
+      {
+        "domain": "07_Community_NonProfit",
+        "subLabel": "Community/Fixture-Unmapped",
+        "targetDomain": "07_Community_NonProfit",
+        "subfolder": "Community_BOD",
+        "destinationId": "ROOT/07_Community_NonProfit/Community_BOD"
+      },
+      {
+        "domain": "01_Household",
+        "subLabel": "  Household/Travel  ",
+        "targetDomain": "01_Household",
+        "subfolder": "Primary_House",
+        "destinationId": "ROOT/01_Household/Primary_House"
+      },
+      {
+        "domain": "02_Finance_Legal",
+        "subLabel": "",
+        "targetDomain": "02_Finance_Legal",
+        "subfolder": "Banking",
+        "destinationId": "ROOT/02_Finance_Legal/Banking"
+      },
+      {
+        "domain": "99_Fixture_Unknown",
+        "subLabel": "Fixture/Unmapped",
+        "targetDomain": "",
+        "subfolder": "Primary_House",
+        "destinationId": ""
+      },
+      {
+        "domain": "",
+        "subLabel": "",
+        "targetDomain": "",
+        "subfolder": "Primary_House",
+        "destinationId": ""
+      }
+    ]
+  }
+}

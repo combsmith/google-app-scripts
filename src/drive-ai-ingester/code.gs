@@ -8,6 +8,17 @@
 
 var DRIVE_AI_INGESTER_VERSION = 'v2.0.0-drive-continuous'
 
+function deepFreezeGas_(obj) {
+  if (obj === null || typeof obj !== 'object') return obj
+  Object.freeze(obj)
+  for (var key in obj) {
+    if (Object.prototype.hasOwnProperty.call(obj, key)) {
+      deepFreezeGas_(obj[key])
+    }
+  }
+  return obj
+}
+
 var DRIVE_INGESTER_PENDING_KEY_ = 'DRIVE_INGESTER_PENDING_TAGGING'
 var DRIVE_INGESTER_PENDING_GEN_KEY_ = 'DRIVE_INGESTER_PENDING_TAGGING_GEN'
 var DRIVE_INGESTER_PENDING_CURSOR_KEY_ = 'DRIVE_INGESTER_PENDING_CURSOR'
@@ -4277,5 +4288,16 @@ if (typeof module !== 'undefined' && module.exports) {
     normalizeIngestionMetadata_: normalizeIngestionMetadata_,
     noteLogShardSuffix_: noteLogShardSuffix_,
     isInCanonicalFolderTree_: isInCanonicalFolderTree_,
+    // Read-only (frozen deep-copy) table exports for the household golden
+    // snapshot oracle (#730); mutating them cannot affect resolver behaviour.
+    INGESTER_SUBLABEL_FOLDER_MAP: deepFreezeGas_(
+      JSON.parse(JSON.stringify(INGESTER_SUBLABEL_FOLDER_MAP))
+    ),
+    DOMAIN_COMPATIBLE_SUBLABEL_PREFIXES_: deepFreezeGas_(
+      JSON.parse(JSON.stringify(DOMAIN_COMPATIBLE_SUBLABEL_PREFIXES_))
+    ),
+    DOMAIN_DEFAULT_SUBLABEL_: deepFreezeGas_(
+      JSON.parse(JSON.stringify(DOMAIN_DEFAULT_SUBLABEL_))
+    ),
   }
 }
