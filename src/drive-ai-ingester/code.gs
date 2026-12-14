@@ -1186,181 +1186,182 @@ function processSingleDriveCandidate_(file, ctx) {
     })
     var metadata = analyzeDocumentWithAi(fileName, fileText, config, aiServices)
 
-    if (metadata) {
-      metadata = normalizeIngestionMetadata_(metadata, file, mime, services)
-      metadata = reconcileMetadataWithDirectDomain_(
+    if (!metadata) {
+      return 'skipped'
+    }
+    metadata = normalizeIngestionMetadata_(metadata, file, mime, services)
+    metadata = reconcileMetadataWithDirectDomain_(
+      metadata,
+      directDomainParent,
+      config
+    )
+    var originalNameBeforeMove = fileName
+    var targetDomain = resolveTargetDomainForFiling_(
+      metadata,
+      config,
+      directDomainParent,
+      originalNameBeforeMove
+    )
+    if (!targetDomain) {
+      // Fail closed: an off-list domain is never moved, renamed, tagged or
+      // logged to GitHub; the file stays in 00_Inbox for a later re-classify.
+      return 'skipped'
+    }
+
+    var refreshedCanTrashMore = (ctx.trashedCount || 0) < maxTrash
+    if (needsAutoFile && oldEnoughForCleanup && refreshedCanTrashMore) {
+      var destFolderId = findAutoFileDestinationId_(
         metadata,
         directDomainParent,
-        config
-      )
-      var originalNameBeforeMove = fileName
-      var targetDomain = resolveTargetDomainForFiling_(
-        metadata,
         config,
-        directDomainParent,
-        originalNameBeforeMove
+        services.DriveApp
       )
-      if (!targetDomain) {
-        // Fail closed: an off-list domain is never moved, renamed, tagged or
-        // logged to GitHub; the file stays in 00_Inbox for a later re-classify.
+      var destDupOpts = {
+        dryRun: dryRunCleanup,
+        expectedParentId: immediateParentId,
+        config: config,
+      }
+      if (
+        destFolderId &&
+        destFolderId !== immediateParentId &&
+        trashIfExactMd5DuplicateInFolder_(
+          file,
+          destFolderId,
+          services,
+          destDupOpts
+        )
+      ) {
+        ctx.trashedCount = (ctx.trashedCount || 0) + 1
+        return 'trashed'
+      }
+      if (destDupOpts.wouldTrash) {
         return 'skipped'
       }
+    }
 
-      var refreshedCanTrashMore = (ctx.trashedCount || 0) < maxTrash
-      if (needsAutoFile && oldEnoughForCleanup && refreshedCanTrashMore) {
-        var destFolderId = findAutoFileDestinationId_(
+    if (dryRunCleanup) {
+      if (
+        needsAutoFile ||
+        !isAlreadyCanonicalDriveFilename_(originalNameBeforeMove, mime)
+      ) {
+        runDryRunFilingPreview_(
+          file,
           metadata,
-          directDomainParent,
+          originalNameBeforeMove,
           config,
-          services.DriveApp
+          services
         )
-        var destDupOpts = {
-          dryRun: dryRunCleanup,
-          expectedParentId: immediateParentId,
-          config: config,
-        }
-        if (
-          destFolderId &&
-          destFolderId !== immediateParentId &&
-          trashIfExactMd5DuplicateInFolder_(
-            file,
-            destFolderId,
-            services,
-            destDupOpts
-          )
-        ) {
-          ctx.trashedCount = (ctx.trashedCount || 0) + 1
-          return 'trashed'
-        }
-        if (destDupOpts.wouldTrash) {
-          return 'skipped'
-        }
+      } else {
+        console.log(
+          '[DRY_RUN] [processDriveFilesWithAiIngester] Would tag "' +
+            originalNameBeforeMove +
+            '" in place'
+        )
       }
+      return 'skipped'
+    }
 
-      if (dryRunCleanup) {
-        if (
-          needsAutoFile ||
-          !isAlreadyCanonicalDriveFilename_(originalNameBeforeMove, mime)
-        ) {
-          runDryRunFilingPreview_(
+    var predictedSubfolder = needsAutoFile
+      ? resolveIngesterSubfolderName(targetDomain, metadata.subLabel, config)
+      : ''
+    var willRenameInPlace =
+      !dryRunCleanup &&
+      !needsAutoFile &&
+      !isAlreadyCanonicalDriveFilename_(originalNameBeforeMove, mime) &&
+      typeof file.setName === 'function'
+    var predictedTitle =
+      needsAutoFile || willRenameInPlace
+        ? computeTargetDriveFilename_(
             file,
-            metadata,
             originalNameBeforeMove,
-            config,
+            metadata,
             services
           )
-        } else {
-          console.log(
-            '[DRY_RUN] [processDriveFilesWithAiIngester] Would tag "' +
-              originalNameBeforeMove +
-              '" in place'
-          )
-        }
-        return 'skipped'
-      }
+        : metadata.title || originalNameBeforeMove
 
-      var predictedSubfolder = needsAutoFile
-        ? resolveIngesterSubfolderName(targetDomain, metadata.subLabel, config)
-        : ''
-      var willRenameInPlace =
-        !dryRunCleanup &&
-        !needsAutoFile &&
-        !isAlreadyCanonicalDriveFilename_(originalNameBeforeMove, mime) &&
-        typeof file.setName === 'function'
-      var predictedTitle =
-        needsAutoFile || willRenameInPlace
-          ? computeTargetDriveFilename_(
-              file,
-              originalNameBeforeMove,
-              metadata,
-              services
+    // 5. Sync Executive Summary & Drive Link to GitHub self-private FIRST.
+    // If GitHub sync fails, leave file untouched in 00_Inbox for subsequent retries.
+    var githubSuccess = true
+    if (config.githubToken) {
+      var docDateStr =
+        metadata.docDate &&
+        /^\d{4}-\d{2}-\d{2}$/.test(String(metadata.docDate).trim())
+          ? String(metadata.docDate).trim()
+          : Utilities.formatDate(
+              file.getLastUpdated(),
+              'America/Chicago',
+              'yyyy-MM-dd'
             )
-          : metadata.title || originalNameBeforeMove
-
-      // 5. Sync Executive Summary & Drive Link to GitHub self-private FIRST.
-      // If GitHub sync fails, leave file untouched in 00_Inbox for subsequent retries.
-      var githubSuccess = true
-      if (config.githubToken) {
-        var docDateStr =
-          metadata.docDate &&
-          /^\d{4}-\d{2}-\d{2}$/.test(String(metadata.docDate).trim())
-            ? String(metadata.docDate).trim()
-            : Utilities.formatDate(
-                file.getLastUpdated(),
-                'America/Chicago',
-                'yyyy-MM-dd'
-              )
-        var notePath = getNotePathForDomain(
-          targetDomain,
-          predictedSubfolder || metadata.subLabel,
+      var notePath = getNotePathForDomain(
+        targetDomain,
+        predictedSubfolder || metadata.subLabel,
+        docDateStr,
+        config.noteLogSharding || 'quarterly',
+        config.domainProfile
+      )
+      if (notePath) {
+        var entryMd = formatDriveIngestionEntry(
           docDateStr,
-          config.noteLogSharding || 'quarterly',
-          config.domainProfile
+          predictedTitle,
+          file.getUrl(),
+          metadata.summary,
+          metadata.tags,
+          metadata.people,
+          config.userAccountEmail,
+          currentFileId ||
+            (typeof file.getId === 'function' ? file.getId() : '')
         )
-        if (notePath) {
-          var entryMd = formatDriveIngestionEntry(
-            docDateStr,
-            predictedTitle,
-            file.getUrl(),
-            metadata.summary,
-            metadata.tags,
-            metadata.people,
-            config.userAccountEmail,
-            currentFileId ||
-              (typeof file.getId === 'function' ? file.getId() : '')
-          )
-          githubSuccess = appendMarkdownEntryToGitHubRepo(
-            notePath,
-            entryMd,
-            'feat(drive-ingest): ' + originalNameBeforeMove
-          )
-        } else {
-          console.warn(
-            '[processDriveFilesWithAiIngester] No GitHub note path for canonicalDomain "' +
-              targetDomain +
-              '" (file: ' +
-              originalNameBeforeMove +
-              '); skipping indexing so it can be retried.'
-          )
-          githubSuccess = false
-        }
-      }
-
-      if (!githubSuccess) {
+        githubSuccess = appendMarkdownEntryToGitHubRepo(
+          notePath,
+          entryMd,
+          'feat(drive-ingest): ' + originalNameBeforeMove
+        )
+      } else {
         console.warn(
-          '[processDriveFilesWithAiIngester] GitHub sync failed; skipping auto-filing and tagging for retry: ' +
-            originalNameBeforeMove
+          '[processDriveFilesWithAiIngester] No GitHub note path for canonicalDomain "' +
+            targetDomain +
+            '" (file: ' +
+            originalNameBeforeMove +
+            '); skipping indexing so it can be retried.'
         )
-        Utilities.sleep(2000)
-        return 'retry'
+        githubSuccess = false
       }
-
-      // 6. Auto-file if inside 00_Inbox & apply AI_INDEXED:v2 metadata tags (retry-safe)
-      var completed = completeFileFilingAndTagging_(
-        file,
-        metadata,
-        originalNameBeforeMove,
-        config,
-        services,
-        props
-      )
-      if (!completed) {
-        if (currentFileId) {
-          runPendingMap[currentFileId] = true
-        }
-        Utilities.sleep(2000)
-        return 'retry'
-      }
-      if (currentFileId) {
-        delete runPendingMap[currentFileId]
-      }
-
-      console.log(
-        '[processDriveFilesWithAiIngester] Successfully tagged & indexed file: ' +
-          fileName
-      )
-      ctx.processedCount++
     }
+
+    if (!githubSuccess) {
+      console.warn(
+        '[processDriveFilesWithAiIngester] GitHub sync failed; skipping auto-filing and tagging for retry: ' +
+          originalNameBeforeMove
+      )
+      Utilities.sleep(2000)
+      return 'retry'
+    }
+
+    // 6. Auto-file if inside 00_Inbox & apply AI_INDEXED:v2 metadata tags (retry-safe)
+    var completed = completeFileFilingAndTagging_(
+      file,
+      metadata,
+      originalNameBeforeMove,
+      config,
+      services,
+      props
+    )
+    if (!completed) {
+      if (currentFileId) {
+        runPendingMap[currentFileId] = true
+      }
+      Utilities.sleep(2000)
+      return 'retry'
+    }
+    if (currentFileId) {
+      delete runPendingMap[currentFileId]
+    }
+
+    console.log(
+      '[processDriveFilesWithAiIngester] Successfully tagged & indexed file: ' +
+        fileName
+    )
+    ctx.processedCount++
   } catch (fileErr) {
     console.warn(
       '[processDriveFilesWithAiIngester] Failed processing file "' +
