@@ -2956,9 +2956,15 @@ function analyzeDocumentWithAi(fileName, fileText, config, services) {
   const folderPath = services?.folderPath || ''
   const registry = getDomainProfileRegistry_()
   const profile = registry.getDomainProfile(config.domainProfile)
-  const promptGuidance = (
+  const activeProfile =
     profile || registry.getDomainProfile(registry.DEFAULT_DOMAIN_PROFILE)
-  ).promptGuidance
+  if (!activeProfile) {
+    console.error(
+      '[analyzeDocumentWithAi] No valid profile found; cannot determine prompt guidance'
+    )
+    return null
+  }
+  const promptGuidance = activeProfile.promptGuidance
   const prompt =
     'Analyze this document and determine its canonical domain out of: ' +
     JSON.stringify(config.canonicalDomains) +
@@ -3218,8 +3224,14 @@ function applyDualLayerTagsToDriveFile(file, metadata, services) {
 function resolveIngesterSubfolderName(canonicalDomain, subLabel, config) {
   const registry = getDomainProfileRegistry_()
   const profile =
-    registry.getDomainProfile(config.domainProfile) ||
+    (config && registry.getDomainProfile(config.domainProfile)) ||
     registry.getDomainProfile(registry.DEFAULT_DOMAIN_PROFILE)
+  if (!profile) {
+    console.error(
+      '[resolveIngesterSubfolderName] No valid profile found; cannot resolve subfolder'
+    )
+    return ''
+  }
   if (subLabel && typeof subLabel === 'string') {
     const normalized = subLabel.trim().toLowerCase()
     const customMatch = matchCustomSublabelFolderMap(
