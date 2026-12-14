@@ -7,6 +7,7 @@ const {
   nextVersionedDriveFilename,
   resolveNoteLogShardSuffix,
   sanitizeHtmlCommentPayload,
+  deepFreeze,
 } = require('../../gas-utils')
 
 const DRIVE_INGESTER_PENDING_KEY_ = 'DRIVE_INGESTER_PENDING_TAGGING'
@@ -3274,5 +3275,16 @@ if (typeof module !== 'undefined' && module.exports) {
     normalizeIngestionMetadata_,
     noteLogShardSuffix_,
     isInCanonicalFolderTree_,
+    // Read-only (frozen deep-copy) table exports for the household golden
+    // snapshot oracle (#730); mutating them cannot affect resolver behaviour.
+    INGESTER_SUBLABEL_FOLDER_MAP: deepFreeze(
+      JSON.parse(JSON.stringify(INGESTER_SUBLABEL_FOLDER_MAP))
+    ),
+    DOMAIN_COMPATIBLE_SUBLABEL_PREFIXES_: deepFreeze(
+      JSON.parse(JSON.stringify(DOMAIN_COMPATIBLE_SUBLABEL_PREFIXES_))
+    ),
+    DOMAIN_DEFAULT_SUBLABEL_: deepFreeze(
+      JSON.parse(JSON.stringify(DOMAIN_DEFAULT_SUBLABEL_))
+    ),
   }
 }
