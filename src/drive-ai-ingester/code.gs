@@ -4086,7 +4086,7 @@ function getNotePathForDomain(
         : profile
   if (!activeProfile) {
     const profileDesc =
-      typeof profile === 'object' && profile !== null
+      typeof profile === 'object'
         ? profile.name || '[invalid profile object]'
         : String(profile)
     console.warn(
