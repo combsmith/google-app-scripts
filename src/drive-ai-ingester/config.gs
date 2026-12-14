@@ -1,6 +1,7 @@
 /**
  * Configuration schema for Google Drive AI Ingestion Engine
- * Monitors 7 Canonical Folders, applies Dual-Layer Hybrid Tags, and syncs to GitHub.
+ * Monitors the default domain profile's canonical folders (domain-profiles.gs),
+ * applies Dual-Layer Hybrid Tags, and syncs to GitHub.
  */
 
 function getDriveIngesterConfig() {
@@ -120,6 +121,12 @@ function getDriveIngesterConfig() {
       .trim()
       .toLowerCase() === 'true'
 
+  // GAS shares one global scope across .gs files; Node needs an explicit require.
+  var profiles =
+    typeof module !== 'undefined' && typeof require === 'function'
+      ? require('./domain-profiles.gs')
+      : DomainProfileRegistry
+
   return {
     geminiApiKey: getProp('GEMINI_API_KEY') || '',
     geminiModels: geminiModels,
@@ -139,16 +146,11 @@ function getDriveIngesterConfig() {
     cleanupMinAgeMinutes: cleanupMinAgeMinutes,
     ingestTabularContent: ingestTabularContent,
 
-    // 7 Canonical Domain Folders & Label Tree
-    canonicalDomains: [
-      '01_Household',
-      '02_Finance_Legal',
-      '03_Vehicles',
-      '04_Family_Health',
-      '05_Tech_Infrastructure',
-      '06_Work_Career',
-      '07_Community_NonProfit',
-    ],
+    // Canonical domain folders come from the default domain profile
+    // (domain-profiles.gs); household users need no configuration for this.
+    canonicalDomains: profiles.getDomainProfileFolders(
+      profiles.DEFAULT_DOMAIN_PROFILE
+    ),
   }
 }
 
