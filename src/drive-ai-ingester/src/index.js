@@ -85,6 +85,15 @@ function getDomainProfileRegistry_() {
   return DOMAIN_PROFILE_REGISTRY_NODE_
 }
 
+/** Profile for `config.domainProfile`, else the registry default. */
+function resolveConfigDomainProfile_(config) {
+  return (
+    (config &&
+      getDomainProfileRegistry_().getDomainProfile(config.domainProfile)) ||
+    getActiveDomainProfile_()
+  )
+}
+
 /**
  * The registry default taxonomy profile (`household`). Callers that hold a
  * config pass its resolved `domainProfile` explicitly where supported (e.g.
@@ -1749,7 +1758,7 @@ function isSubLabelCompatibleWithDomain_(domain, subLabel, config) {
   }
   const prefixes =
     getDomainProfileRegistry_().getDomainProfileCompatiblePrefixes(
-      getActiveDomainProfile_()
+      resolveConfigDomainProfile_(config)
     )[domain] || []
   return prefixes.some((p) => norm.startsWith(p))
 }
@@ -1778,7 +1787,7 @@ function reconcileMetadataWithDirectDomain_(
   )
     ? subLabel
     : getDomainProfileRegistry_().getDomainProfileDefaultSubLabels(
-        getActiveDomainProfile_()
+        resolveConfigDomainProfile_(config)
       )[targetDomain] || subLabel
   if (metadata?.canonicalDomain === targetDomain && nextSubLabel === subLabel) {
     return metadata
