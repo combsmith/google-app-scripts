@@ -394,6 +394,25 @@ function assertNoAsciiReplacement_(source, rendered) {
   }
 }
 
+/**
+ * Recursively deep-freezes an object and all nested objects/arrays to prevent mutation.
+ *
+ * @param {*} obj - Value to freeze
+ * @returns {*} The frozen object
+ */
+function deepFreeze(obj) {
+  if (obj === null || typeof obj !== 'object') {
+    return obj
+  }
+  Object.freeze(obj)
+  for (const key in obj) {
+    if (Object.prototype.hasOwnProperty.call(obj, key)) {
+      deepFreeze(obj[key])
+    }
+  }
+  return obj
+}
+
 module.exports = {
   getCleanBody,
   getFileHash,
@@ -410,4 +429,5 @@ module.exports = {
   RULE6_PATTERNS,
   assertClean_,
   assertNoAsciiReplacement_,
+  deepFreeze,
 }
