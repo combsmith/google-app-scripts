@@ -930,6 +930,9 @@ function resumeQuarantinedPendingTagging(props, config, services, options) {
 
 function resumeQuarantinedDriveTagging(fileId) {
   var config = getDriveIngesterConfig()
+  if (rejectInvalidDomainProfile_(config, 'resumeQuarantinedDriveTagging')) {
+    return 0
+  }
   var lock = LockService.getScriptLock()
   if (!lock.tryLock(5000)) {
     console.log(
@@ -1291,7 +1294,8 @@ function processSingleDriveCandidate_(file, ctx) {
           targetDomain,
           predictedSubfolder || metadata.subLabel,
           docDateStr,
-          config.noteLogSharding || 'quarterly'
+          config.noteLogSharding || 'quarterly',
+          config.domainProfile
         )
         if (notePath) {
           var entryMd = formatDriveIngestionEntry(
@@ -1452,6 +1456,9 @@ function processDriveFilesWithAiIngester() {
     '[processDriveFilesWithAiIngester] Starting AI tagging & 00_Inbox auto-filing for owned documents in canonical tree...'
   )
   var config = getDriveIngesterConfig()
+  if (rejectInvalidDomainProfile_(config, 'processDriveFilesWithAiIngester')) {
+    return
+  }
 
   if (!config.geminiApiKey) {
     console.error(
@@ -1923,8 +1930,28 @@ function getDomainProfileRegistry_() {
 }
 
 /**
- * The taxonomy profile the ingester runs with. Always the registry default
- * (`household`) until per-root profile binding lands.
+ * Fail-closed guard for entry points: an unknown `DOMAIN_PROFILE` (resolved in
+ * config.gs) must file nothing (epic #727).
+ * @param {object} config - Ingester config from getDriveIngesterConfig()
+ * @param {string} caller - Entry-point name for the log line
+ * @returns {boolean} True when the run must stop
+ */
+function rejectInvalidDomainProfile_(config, caller) {
+  if (!config || !config.domainProfileInvalid) return false
+  console.error(
+    '[invalid-profile] [' +
+      caller +
+      '] Unknown DOMAIN_PROFILE "' +
+      config.domainProfile +
+      '"; filing nothing.'
+  )
+  return true
+}
+
+/**
+ * The registry default taxonomy profile (`household`). Callers that hold a
+ * config pass its resolved `domainProfile` explicitly where supported (e.g.
+ * `getNotePathForDomain`).
  * @returns {object} Frozen domain profile from domain-profiles.gs
  */
 function getActiveDomainProfile_() {
@@ -4000,18 +4027,41 @@ function sanitizeHtmlCommentPayload(value) {
  * base path comes from the active domain profile (domain-profiles.gs).
  * Supports explicit `shardingMode` ('quarterly'/'monthly') or the `NOTE_LOG_SHARDING`
  * Script Property so entries route to `<domain>/activity/<shard>.md`.
+ * Paths carry the profile's `notePathPrefix`: `''` for `household` (bare
+ * `<domain>/...`), `'<profile>/'` for any other profile (ADR 0001 decision 4).
  *
  * @param {string} domain - Canonical domain identifier (e.g., '01_Household')
  * @param {string} [_subLabel] - Sub-label for additional context (unused)
  * @param {string|Date} [dateStr] - YYYY-MM-DD date string or Date for sharding
  * @param {string} [shardingMode] - Explicit 'quarterly', 'monthly', or 'index'
- * @returns {string|null} Path to markdown file, or null (with an `[getNotePathForDomain]` warning) if domain not found
+ * @param {string|object} [profile] - Active profile name or object (config
+ *   `domainProfile`); defaults to the registry default (`household`)
+ * @returns {string|null} Path to markdown file, or null (with a warning) if the
+ *   domain is not in the profile or the profile name is unknown
  */
-function getNotePathForDomain(domain, _subLabel, dateStr, shardingMode) {
-  const base = getDomainProfileRegistry_().getDomainProfileNotePathBase(
-    getActiveDomainProfile_(),
-    domain
-  )
+function getNotePathForDomain(
+  domain,
+  _subLabel,
+  dateStr,
+  shardingMode,
+  profile
+) {
+  const registry = getDomainProfileRegistry_()
+  const activeProfile =
+    profile === undefined || profile === null
+      ? getActiveDomainProfile_()
+      : typeof profile === 'string'
+        ? registry.getDomainProfile(profile)
+        : profile
+  if (!activeProfile) {
+    console.warn(
+      '[invalid-profile] [getNotePathForDomain] Unknown domain profile "' +
+        profile +
+        '"; skipping note append.'
+    )
+    return null
+  }
+  const base = registry.getDomainProfileNotePathBase(activeProfile, domain)
   if (!base) {
     console.warn(
       '[getNotePathForDomain]' +
@@ -4039,7 +4089,15 @@ function getNotePathForDomain(domain, _subLabel, dateStr, shardingMode) {
   }
   if (mode === 'quarterly' || mode === 'monthly') {
     const suffix = noteLogShardSuffix_(dateStr, mode)
-    if (suffix) return domain + '/activity/' + suffix + '.md'
+    if (suffix) {
+      return (
+        (activeProfile.notePathPrefix || '') +
+        domain +
+        '/activity/' +
+        suffix +
+        '.md'
+      )
+    }
   }
   return base
 }

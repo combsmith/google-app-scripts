@@ -7758,3 +7758,190 @@ describe('optional responseSchema for allowlisted models (#736)', () => {
     })
   })
 })
+
+describe('domain profile binding (issue #732)', () => {
+  const { getDriveIngesterConfig } = require('../config.gs')
+  const registry = require('../domain-profiles.gs')
+  const HOUSEHOLD_DOMAINS = registry.getDomainProfileFolders('household')
+  const originalProps = global.PropertiesService
+  const withProps = (values) => {
+    global.PropertiesService = {
+      getScriptProperties: () => ({
+        getProperty: (k) =>
+          Object.prototype.hasOwnProperty.call(values, k) ? values[k] : null,
+      }),
+    }
+  }
+  const BUSINESS = {
+    name: 'business',
+    domains: [{ folder: 'A_Ops' }, { folder: 'B_Sales' }],
+    notePathPrefix: 'business/',
+  }
+
+  beforeEach(() => {
+    jest.spyOn(console, 'warn').mockImplementation(() => {})
+    jest.spyOn(console, 'error').mockImplementation(() => {})
+  })
+  afterEach(() => {
+    jest.restoreAllMocks()
+    global.PropertiesService = originalProps
+  })
+
+  describe('config.gs profile resolution', () => {
+    test('defaults to household when DOMAIN_PROFILE is unset or blank', () => {
+      for (const value of [null, '', '   ']) {
+        withProps({ DOMAIN_PROFILE: value })
+        const config = getDriveIngesterConfig()
+        expect(config.domainProfile).toBe('household')
+        expect(config.domainProfileInvalid).toBe(false)
+        expect(config.canonicalDomains).toStrictEqual(HOUSEHOLD_DOMAINS)
+      }
+      expect(console.error).not.toHaveBeenCalled()
+    })
+
+    test('DOMAIN_PROFILE property selects the profile (trimmed)', () => {
+      withProps({ DOMAIN_PROFILE: '  household ' })
+      const config = getDriveIngesterConfig()
+      expect(config.domainProfile).toBe('household')
+      expect(config.domainProfileInvalid).toBe(false)
+      expect(config.canonicalDomains).toStrictEqual(HOUSEHOLD_DOMAINS)
+    })
+
+    test('unknown DOMAIN_PROFILE fails closed with [invalid-profile]', () => {
+      withProps({ DOMAIN_PROFILE: 'no-such-profile' })
+      const config = getDriveIngesterConfig()
+      expect(config.domainProfile).toBe('no-such-profile')
+      expect(config.domainProfileInvalid).toBe(true)
+      expect(config.canonicalDomains).toStrictEqual([])
+      expect(console.error).toHaveBeenCalledWith(
+        expect.stringContaining('[invalid-profile]')
+      )
+    })
+  })
+
+  for (const [label, load] of [
+    ['src/index.js', () => require('../src/index')],
+    ['code.gs', () => require('../code.gs')],
+  ]) {
+    describe(label + ' getNotePathForDomain profile namespacing', () => {
+      const { getNotePathForDomain } = load()
+
+      test('household paths are unchanged with no, named, or object profile', () => {
+        for (const profile of [
+          undefined,
+          null,
+          'household',
+          registry.getDomainProfile('household'),
+        ]) {
+          expect(
+            getNotePathForDomain(
+              '03_Vehicles',
+              '',
+              '2026-10-15',
+              'index',
+              profile
+            )
+          ).toBe('03_Vehicles/index.md')
+          expect(
+            getNotePathForDomain(
+              '03_Vehicles',
+              '',
+              '2026-10-15',
+              'quarterly',
+              profile
+            )
+          ).toBe('03_Vehicles/activity/2026-Q4.md')
+          expect(
+            getNotePathForDomain(
+              '03_Vehicles',
+              '',
+              '2026-10-15',
+              'monthly',
+              profile
+            )
+          ).toBe('03_Vehicles/activity/2026-10.md')
+        }
+      })
+
+      test('non-household profile namespaces index and shard paths', () => {
+        expect(
+          getNotePathForDomain('A_Ops', '', '2026-10-15', 'index', BUSINESS)
+        ).toBe('business/A_Ops/index.md')
+        expect(
+          getNotePathForDomain('A_Ops', '', '2026-10-15', 'quarterly', BUSINESS)
+        ).toBe('business/A_Ops/activity/2026-Q4.md')
+        expect(
+          getNotePathForDomain('B_Sales', '', '2026-10-15', 'monthly', BUSINESS)
+        ).toBe('business/B_Sales/activity/2026-10.md')
+        expect(
+          getNotePathForDomain('A_Ops', '', 'bad-date', 'quarterly', BUSINESS)
+        ).toBe('business/A_Ops/index.md')
+        expect(
+          getNotePathForDomain(
+            '03_Vehicles',
+            '',
+            '2026-10-15',
+            'index',
+            BUSINESS
+          )
+        ).toBeNull()
+      })
+
+      test('unknown profile name fails closed with [invalid-profile]', () => {
+        expect(
+          getNotePathForDomain(
+            '03_Vehicles',
+            '',
+            '2026-10-15',
+            'quarterly',
+            'no-such-profile'
+          )
+        ).toBeNull()
+        expect(console.warn).toHaveBeenCalledWith(
+          expect.stringContaining('[invalid-profile]')
+        )
+      })
+    })
+  }
+
+  describe('code.gs entry points fail closed on an invalid profile', () => {
+    const gas = require('../code.gs')
+    const invalidConfig = {
+      geminiApiKey: 'key',
+      domainProfile: 'no-such-profile',
+      domainProfileInvalid: true,
+      canonicalDomains: [],
+    }
+    const originalConfig = global.getDriveIngesterConfig
+    const originalLock = global.LockService
+    let tryLock
+    beforeEach(() => {
+      jest.spyOn(console, 'log').mockImplementation(() => {})
+      tryLock = jest.fn(() => true)
+      global.LockService = {
+        getScriptLock: () => ({ tryLock, releaseLock: jest.fn() }),
+      }
+      global.getDriveIngesterConfig = () => invalidConfig
+    })
+    afterEach(() => {
+      global.getDriveIngesterConfig = originalConfig
+      global.LockService = originalLock
+    })
+
+    test('processDriveFilesWithAiIngester files nothing', () => {
+      expect(gas.processDriveFilesWithAiIngester()).toBeUndefined()
+      expect(tryLock).not.toHaveBeenCalled()
+      expect(console.error).toHaveBeenCalledWith(
+        expect.stringContaining('[invalid-profile]')
+      )
+    })
+
+    test('resumeQuarantinedDriveTagging files nothing', () => {
+      expect(gas.resumeQuarantinedDriveTagging('g-1')).toBe(0)
+      expect(tryLock).not.toHaveBeenCalled()
+      expect(console.error).toHaveBeenCalledWith(
+        expect.stringContaining('[invalid-profile]')
+      )
+    })
+  })
+})

@@ -44,6 +44,12 @@ no folder changes. The seven domain folders (`01_Household` …
 See `config.gs` for the full list of Script Properties
 (`GEMINI_API_KEY`, `GITHUB_PAT`, `GITHUB_REPO_OWNER`, `GITHUB_REPO_NAME`,
 `DRIVE_ROOT_FOLDER_ID` / `DRIVE_ROOT_FOLDER_NAME`, and optional tuning keys).
+
+`DOMAIN_PROFILE` (optional) selects the domain profile for this install's
+Drive root. Leave it unset for `household`. Household note paths stay bare
+(`<domain>/index.md`, `<domain>/activity/<shard>.md`). Any other profile
+namespaces them as `<profile>/<domain>/...` in the notes repo. An unknown
+profile name is logged as `[invalid-profile]` and nothing is filed.
 Run `setupFifteenMinuteDriveTrigger` once to install the 15-minute trigger.
 
 Optional `SCHEMA_ENFORCED_MODELS` (comma-separated exact model IDs, empty by
