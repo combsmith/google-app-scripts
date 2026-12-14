@@ -224,6 +224,36 @@ describe('analyzeDocumentWithAi', () => {
     expect(res).toBeNull()
     expect(fetch).toHaveBeenCalledTimes(3)
   })
+
+  test('returns null when config has invalid domain profile', () => {
+    const errorSpy = jest.spyOn(console, 'error')
+    const invalidConfig = {
+      canonicalDomains: ['01_Household'],
+      geminiApiKey: 'k',
+      domainProfile: 'invalid-profile-name',
+      domainProfileInvalid: true,
+    }
+    const res = analyzeDocumentWithAi('f', 't', invalidConfig, {
+      UrlFetchApp: { fetch: jest.fn() },
+      Utilities: { sleep: jest.fn() },
+    })
+    expect(res).toBeNull()
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringContaining('[analyzeDocumentWithAi]')
+    )
+  })
+
+  test('returns null when config is null', () => {
+    const errorSpy = jest.spyOn(console, 'error')
+    const res = analyzeDocumentWithAi('f', 't', null, {
+      UrlFetchApp: { fetch: jest.fn() },
+      Utilities: { sleep: jest.fn() },
+    })
+    expect(res).toBeNull()
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringContaining('[analyzeDocumentWithAi]')
+    )
+  })
 })
 
 describe('applyDualLayerTagsToDriveFile', () => {
@@ -1114,6 +1144,39 @@ describe('v2 ingester helpers: sanitization, Drive properties, inline binary, fo
         { Utilities: { formatDate: () => '2026-10-05' } }
       )
     ).toBe('2026-10-05 - Household - Hardware Receipt.jpg')
+  })
+
+  test('resolveIngesterSubfolderName returns empty string when domain profile is invalid', () => {
+    const errorSpy = jest.spyOn(console, 'error')
+    const invalidConfig = {
+      domainProfile: 'invalid-profile-name',
+      domainProfileInvalid: true,
+    }
+    const result = resolveIngesterSubfolderName(
+      '05_Tech_Infrastructure',
+      'Tech/Alerts',
+      invalidConfig
+    )
+    expect(result).toBe('')
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringContaining('[resolveIngesterSubfolderName]')
+    )
+  })
+
+  test('resolveIngesterSubfolderName returns empty string when domain profile is invalid even without subLabel', () => {
+    const errorSpy = jest.spyOn(console, 'error')
+    const invalidConfig = {
+      domainProfileInvalid: true,
+    }
+    const result = resolveIngesterSubfolderName(
+      '06_Work_Career',
+      '',
+      invalidConfig
+    )
+    expect(result).toBe('')
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringContaining('[resolveIngesterSubfolderName]')
+    )
   })
 
   test('autoFileInboxItem skips files outside 00_Inbox and renames/moves Inbox files with (v2) collision safety', () => {
