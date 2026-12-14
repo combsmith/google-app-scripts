@@ -7538,3 +7538,220 @@ describe('off-list domain on in-place rename path fails closed (#728 review)', (
     })
   }
 })
+
+describe('optional responseSchema for allowlisted models (#736)', () => {
+  const { getDriveIngesterConfig } = require('../config.gs')
+  const registry = require('../domain-profiles.gs')
+  const impls = {
+    'src/index.js': require('../src/index'),
+    'code.gs': require('../code.gs'),
+  }
+  const HOUSEHOLD = registry.getDomainProfileFolders(
+    registry.DEFAULT_DOMAIN_PROFILE
+  )
+  const CHAIN = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemma-4-31b-it']
+
+  const recordingFetch = (responder) => {
+    const calls = []
+    return {
+      calls,
+      UrlFetchApp: {
+        fetch: (url, options) => {
+          calls.push({ url, options })
+          return responder(calls.length - 1)
+        },
+      },
+    }
+  }
+  const modelOf = (url) => url.split('/models/')[1].split(':')[0]
+  const failAll = () => makeResponse(500, 'err')
+
+  beforeEach(() => {
+    jest.spyOn(console, 'warn').mockImplementation(() => {})
+    jest.spyOn(console, 'log').mockImplementation(() => {})
+  })
+  afterEach(() => {
+    jest.restoreAllMocks()
+    delete global.PropertiesService
+  })
+
+  describe('config.gs SCHEMA_ENFORCED_MODELS', () => {
+    test('defaults to an empty allowlist', () => {
+      global.PropertiesService = {
+        getScriptProperties: () => ({ getProperty: () => null }),
+      }
+      expect(getDriveIngesterConfig().schemaEnforcedModels).toEqual([])
+    })
+
+    test('parses comma-separated exact model IDs, trimming blanks', () => {
+      global.PropertiesService = {
+        getScriptProperties: () => ({
+          getProperty: (k) =>
+            k === 'SCHEMA_ENFORCED_MODELS'
+              ? ' gemini-2.5-flash , ,gemini-2.5-pro '
+              : null,
+        }),
+      }
+      expect(getDriveIngesterConfig().schemaEnforcedModels).toEqual([
+        'gemini-2.5-flash',
+        'gemini-2.5-pro',
+      ])
+    })
+  })
+
+  describe.each(Object.keys(impls))('%s', (name) => {
+    const mod = impls[name]
+
+    test('schema builder enum equals the active profile domains', () => {
+      const schema = mod.buildGeminiResponseSchema_()
+      expect(schema.type).toBe('OBJECT')
+      expect(schema.properties.canonicalDomain).toEqual({
+        type: 'STRING',
+        enum: HOUSEHOLD,
+      })
+      expect(schema.required).toContain('canonicalDomain')
+      // Fresh copy each call so callers cannot mutate the registry.
+      expect(
+        mod.buildGeminiResponseSchema_().properties.canonicalDomain.enum
+      ).not.toBe(schema.properties.canonicalDomain.enum)
+      for (const key of ['people', 'organization', 'tags']) {
+        expect(schema.properties[key]).toEqual({
+          type: 'ARRAY',
+          items: { type: 'STRING' },
+        })
+      }
+    })
+
+    test('allowlist match is exact, never inferred from the model name', () => {
+      const cfg = { schemaEnforcedModels: ['gemini-2.5-flash'] }
+      expect(mod.isSchemaEnforcedModel_('gemini-2.5-flash', cfg)).toBe(true)
+      expect(mod.isSchemaEnforcedModel_('gemini-2.5-flash-lite', cfg)).toBe(
+        false
+      )
+      expect(mod.isSchemaEnforcedModel_('gemini-2.5-pro', cfg)).toBe(false)
+      expect(mod.isSchemaEnforcedModel_('gemini-2.5-flash', {})).toBe(false)
+      expect(
+        mod.isSchemaEnforcedModel_('gemini-2.5-flash', {
+          schemaEnforcedModels: 'gemini-2.5-flash',
+        })
+      ).toBe(false)
+      expect(mod.isSchemaEnforcedModel_('gemini-2.5-flash', undefined)).toBe(
+        false
+      )
+    })
+
+    test('allowlisted endpoints carry responseSchema; others are byte-identical to no allowlist', () => {
+      const baseline = recordingFetch(failAll)
+      mod.analyzeDocumentWithAi(
+        'doc.txt',
+        'synthetic text',
+        { canonicalDomains: HOUSEHOLD, geminiModels: CHAIN, geminiApiKey: 'k' },
+        { UrlFetchApp: baseline.UrlFetchApp, Utilities: { sleep: jest.fn() } }
+      )
+      const enforced = recordingFetch(failAll)
+      mod.analyzeDocumentWithAi(
+        'doc.txt',
+        'synthetic text',
+        {
+          canonicalDomains: HOUSEHOLD,
+          geminiModels: CHAIN,
+          geminiApiKey: 'k',
+          schemaEnforcedModels: ['gemini-2.5-flash'],
+        },
+        { UrlFetchApp: enforced.UrlFetchApp, Utilities: { sleep: jest.fn() } }
+      )
+
+      expect(baseline.calls.map((c) => modelOf(c.url))).toEqual(CHAIN)
+      expect(enforced.calls.map((c) => modelOf(c.url))).toEqual(CHAIN)
+
+      // Default (empty allowlist): no generationConfig anywhere.
+      for (const call of baseline.calls) {
+        expect(JSON.parse(call.options.payload).generationConfig).toBe(
+          undefined
+        )
+      }
+
+      // Allowlisted gemini-2.5-flash: JSON mime + domain enum.
+      const flash = JSON.parse(enforced.calls[0].options.payload)
+      expect(flash.generationConfig.responseMimeType).toBe('application/json')
+      expect(
+        flash.generationConfig.responseSchema.properties.canonicalDomain.enum
+      ).toEqual(HOUSEHOLD)
+      expect(flash.contents).toEqual(
+        JSON.parse(baseline.calls[0].options.payload).contents
+      )
+
+      // Non-allowlisted models: byte-identical options to the default run.
+      for (const i of [1, 2]) {
+        expect(enforced.calls[i].options).toStrictEqual(
+          baseline.calls[i].options
+        )
+        expect(enforced.calls[i].url).toBe(baseline.calls[i].url)
+      }
+    })
+
+    test('allowlisted model still goes through extractJsonSubstring and post-hoc domain validation', () => {
+      const { UrlFetchApp, calls } = recordingFetch(() =>
+        makeResponse(
+          200,
+          geminiBody(
+            'Here you go:\n```json\n{"canonicalDomain":"99_Unknown","title":"T"}\n```'
+          )
+        )
+      )
+      const config = {
+        canonicalDomains: HOUSEHOLD,
+        geminiModels: ['gemini-2.5-flash'],
+        geminiApiKey: 'k',
+        schemaEnforcedModels: ['gemini-2.5-flash'],
+      }
+      const metadata = mod.analyzeDocumentWithAi('doc.txt', 'x', config, {
+        UrlFetchApp,
+        Utilities: { sleep: jest.fn() },
+      })
+      expect(calls).toHaveLength(1)
+      expect(
+        JSON.parse(calls[0].options.payload).generationConfig.responseSchema
+      ).toBeDefined()
+      expect(metadata).toEqual({ canonicalDomain: '99_Unknown', title: 'T' })
+      expect(
+        mod.resolveTargetDomainForFiling_(metadata, config, '', 'doc.txt')
+      ).toBe('')
+      expect(
+        console.warn.mock.calls.some((c) =>
+          String(c[0]).startsWith('[invalid-domain]')
+        )
+      ).toBe(true)
+    })
+
+    test('falls back from allowlisted model to non-allowlisted one with a plain request', () => {
+      const { UrlFetchApp, calls } = recordingFetch((i) =>
+        i === 0
+          ? makeResponse(500, 'err')
+          : makeResponse(200, geminiBody('{"canonicalDomain":"03_Vehicles"}'))
+      )
+      const metadata = mod.analyzeDocumentWithAi(
+        'doc.txt',
+        'x',
+        {
+          canonicalDomains: HOUSEHOLD,
+          geminiModels: ['gemini-2.5-flash', 'gemma-4-31b-it'],
+          geminiApiKey: 'k',
+          schemaEnforcedModels: ['gemini-2.5-flash'],
+        },
+        { UrlFetchApp, Utilities: { sleep: jest.fn() } }
+      )
+      expect(metadata).toEqual({ canonicalDomain: '03_Vehicles' })
+      expect(calls.map((c) => modelOf(c.url))).toEqual([
+        'gemini-2.5-flash',
+        'gemma-4-31b-it',
+      ])
+      expect(
+        JSON.parse(calls[0].options.payload).generationConfig
+      ).toBeDefined()
+      expect(JSON.parse(calls[1].options.payload)).toEqual({
+        contents: JSON.parse(calls[0].options.payload).contents,
+      })
+    })
+  })
+})

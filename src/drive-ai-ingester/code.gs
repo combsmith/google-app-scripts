@@ -2871,6 +2871,49 @@ function buildGeminiInlinePart_(file, services) {
 }
 
 /**
+ * Gemini `responseSchema` for the classification JSON (#736). The
+ * `canonicalDomain` enum is the active domain profile's folder list, so a
+ * schema-honoring model cannot return an off-list domain. Post-hoc
+ * validation still applies to every response.
+ * @returns {object} Fresh OpenAPI-subset schema object
+ */
+function buildGeminiResponseSchema_() {
+  const stringList = () => ({ type: 'ARRAY', items: { type: 'STRING' } })
+  return {
+    type: 'OBJECT',
+    properties: {
+      canonicalDomain: {
+        type: 'STRING',
+        enum: getDomainProfileRegistry_().getDomainProfileDomainEnum(
+          getActiveDomainProfile_()
+        ),
+      },
+      subLabel: { type: 'STRING' },
+      title: { type: 'STRING' },
+      docDate: { type: 'STRING' },
+      docKind: { type: 'STRING' },
+      people: stringList(),
+      organization: stringList(),
+      tags: stringList(),
+      summary: { type: 'STRING' },
+    },
+    required: ['canonicalDomain'],
+  }
+}
+
+/**
+ * True only when `modelName` is listed verbatim in `config.schemaEnforcedModels`
+ * (Script Property `SCHEMA_ENFORCED_MODELS`). Never inferred from the name.
+ * @param {string} modelName - Exact Gemini model ID
+ * @param {object} config - Ingester config
+ * @returns {boolean}
+ */
+function isSchemaEnforcedModel_(modelName, config) {
+  const allowlist = config && config.schemaEnforcedModels
+  return Array.isArray(allowlist) && allowlist.indexOf(modelName) !== -1
+}
+
+/**
  * Analyzes document text (and optional PDF/image binary via inlineData) with Gemini API.
  * @param {string} fileName - Document file name
  * @param {string} fileText - Extracted document text
@@ -2942,6 +2985,9 @@ function analyzeDocumentWithAi(fileName, fileText, config, services) {
   const payload = {
     contents: [{ parts: parts }],
   }
+  // Non-allowlisted models get exactly this body (byte-identical to pre-#736).
+  const plainPayloadJson = JSON.stringify(payload)
+  let schemaPayloadJson = null
 
   const models =
     Array.isArray(config.geminiModels) && config.geminiModels.length > 0
@@ -2957,8 +3003,20 @@ function analyzeDocumentWithAi(fileName, fileText, config, services) {
     const options = {
       method: 'post',
       contentType: 'application/json',
-      payload: JSON.stringify(payload),
+      payload: plainPayloadJson,
       muteHttpExceptions: true,
+    }
+    if (isSchemaEnforcedModel_(modelName, config)) {
+      if (schemaPayloadJson === null) {
+        schemaPayloadJson = JSON.stringify({
+          contents: payload.contents,
+          generationConfig: {
+            responseMimeType: 'application/json',
+            responseSchema: buildGeminiResponseSchema_(),
+          },
+        })
+      }
+      options.payload = schemaPayloadJson
     }
 
     try {
@@ -4225,6 +4283,8 @@ if (typeof module !== 'undefined' && module.exports) {
     normalizeManualCanonicalFileInPlace_: normalizeManualCanonicalFileInPlace_,
     buildGeminiInlinePart_: buildGeminiInlinePart_,
     analyzeDocumentWithAi: analyzeDocumentWithAi,
+    buildGeminiResponseSchema_: buildGeminiResponseSchema_,
+    isSchemaEnforcedModel_: isSchemaEnforcedModel_,
     applyDualLayerTagsToDriveFile: applyDualLayerTagsToDriveFile,
     resolveIngesterSubfolderName: resolveIngesterSubfolderName,
     formatInboxCanonicalFilename: formatInboxCanonicalFilename,
