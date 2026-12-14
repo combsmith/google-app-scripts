@@ -2,8 +2,9 @@
  * Main entry point for Google Drive AI Ingestion & Dual-Layer Auto-Tagging Engine.
  * PROD RUNTIME: Runs autonomously 24/7 in Google Apps Script via 15-minute Cloud Trigger.
  * Iterates page-by-page over Google Docs and text files the account OWNS, and
- * ingests only those filed under a canonical domain folder (01_Household ...
- * 07_Community_NonProfit). Tags go in the Drive description; bodies are never edited.
+ * ingests only those filed under a canonical domain folder of the active domain
+ * profile (see domain-profiles.gs). Tags go in the Drive description; bodies are
+ * never edited.
  */
 
 var DRIVE_AI_INGESTER_VERSION = 'v2.0.0-drive-continuous'
@@ -1908,51 +1909,27 @@ function nextVersionedDriveFilename(folder, desiredName, maxVersions) {
   return null
 }
 
-const INGESTER_SUBLABEL_FOLDER_MAP = {
-  'household/general': 'Primary_House',
-  'household/property': 'Primary_House',
-  'household/primary-property': 'Primary_House',
-  'household/home-maintenance': 'Maintenance',
-  'household/maintenance': 'Maintenance',
-  'household/utilities': 'Bills',
-  'household/bills': 'Bills',
-  'household/shop': 'Shop_Build',
-  'household/travel': 'Primary_House',
-  'household/reference': 'Reference_Library',
-  'finance/banking': 'Banking',
-  'finance/bills': 'Bills',
-  'finance/taxes': 'Taxes',
-  'finance/insurance': 'Insurance',
-  'finance/eob': 'Insurance_EOBs',
-  'finance/purchases': 'Purchases',
-  'finance/legal': 'Legal_Court',
-  'finance/charitable-donations': 'Taxes',
-  'finance/estate-planning': 'Estate_Planning',
-  'vehicles/general': 'Maintenance',
-  'vehicles/maintenance': 'Maintenance',
-  'vehicles/insurance': 'Insurance',
-  'vehicles/fleet': 'Vehicle_Fleet',
-  'vehicles/car-hunt': 'Car_Hunt',
-  'family/general': 'Family_General',
-  'family/medical': 'Medical_Records',
-  'family/medical-student': 'Medical_Records',
-  'family/eob': 'Insurance_EOBs',
-  'family/school-student': 'Students',
-  'family/kids': 'Students',
-  'family/activities': 'Activities_Camps',
-  'tech/alerts': 'System_Archives',
-  'tech/cloud': 'System_Archives',
-  'tech/backups': 'Device_Backups',
-  'tech/hardware': 'Hardware_Licenses',
-  'work/general': 'Career_Search',
-  'work/career': 'Career_Search',
-  'work/interviews': 'Career_Interviews',
-  'work/employer': 'Employer',
-  'work/expenses': 'Expenses_Admin',
-  'community/nonprofit': 'Community_BOD',
-  'community/volunteering': 'Volunteering',
-  'projects/telemetry': 'Projects_Telemetry',
-  'projects/business': 'Projects_Telemetry',
+// Apps Script evaluates every .gs file in one shared global scope, so the
+// domain-profile registry (domain-profiles.gs) is read from there lazily (GAS
+// does not guarantee .gs evaluation order). Node/Jest has no shared scope, so
+// load it explicitly.
+var DOMAIN_PROFILE_REGISTRY_NODE_ =
+  typeof module !== 'undefined' && typeof require === 'function'
+    ? require('./domain-profiles.gs')
+    : null
+
+function getDomainProfileRegistry_() {
+  return DOMAIN_PROFILE_REGISTRY_NODE_ || DomainProfileRegistry
+}
+
+/**
+ * The taxonomy profile the ingester runs with. Always the registry default
+ * (`household`) until per-root profile binding lands.
+ * @returns {object} Frozen domain profile from domain-profiles.gs
+ */
+function getActiveDomainProfile_() {
+  const registry = getDomainProfileRegistry_()
+  return registry.getDomainProfile(registry.DEFAULT_DOMAIN_PROFILE)
 }
 
 const DEFAULT_EXCLUDED_FOLDERS = [
@@ -2904,18 +2881,19 @@ function buildGeminiInlinePart_(file, services) {
 function analyzeDocumentWithAi(fileName, fileText, config, services) {
   const { UrlFetchApp, Utilities } = services
   const folderPath = services?.folderPath || ''
+  const promptGuidance = getActiveDomainProfile_().promptGuidance
   const prompt =
     'Analyze this document and determine its canonical domain out of: ' +
     JSON.stringify(config.canonicalDomains) +
     '.\n\n' +
     'MANDATORY HYBRID TAG DECOMPOSITION RULE:\n' +
     "For every compound/hyphenated tag (e.g. 'smart-home', 'service-receipt', 'credit-card', 'cloud-server'), you MUST also include each individual word component ('smart', 'home', 'service', 'receipt', 'credit', 'card', 'cloud', 'server') in the tags array.\n\n" +
-    'RULE 15 - SMALL BUSINESS, ARTISANAL CRAFT & HOBBY SALES:\n' +
-    "Classify small business and artisanal craft vendor inventories, wholesale price lists, invoices, and sales receipts under '07_Community_NonProfit' (sub-label 'Projects/Business') or '02_Finance_Legal' (sub-label 'Finance/Purchases' if pure purchase receipt/invoice).\n\n" +
-    'RULE 16 - TAX FORMS, CHARITABLE DONATIONS & COURT ORDERS:\n' +
-    "Classify tax forms (1095-C, 1098, W2, tax returns), charitable donation receipts, court orders, and legal work orders under '02_Finance_Legal' (sub-labels 'Finance/Taxes', 'Finance/Charitable-Donations', or 'Finance/Legal').\n\n" +
-    'RULE 18 - CAR RENTALS & TRAVEL RESERVATION CONFIRMATIONS:\n' +
-    "Classify car rental agreements, Hertz/Avis/Enterprise check-ins, airline tickets, hotel reservations, and travel itineraries under '01_Household' (sub-label 'Household/Travel') or '03_Vehicles' (sub-label 'Vehicles/General').\n\n" +
+    promptGuidance.rules
+      .map(
+        (rule) =>
+          'RULE ' + rule.id + ' - ' + rule.title + ':\n' + rule.text + '\n\n'
+      )
+      .join('') +
     (folderPath ? 'FOLDER PATH: ' + folderPath + '\n' : '') +
     'DOCUMENT FILE NAME: ' +
     fileName +
@@ -2925,8 +2903,12 @@ function analyzeDocumentWithAi(fileName, fileText, config, services) {
     '\n\n' +
     'Return JSON ONLY:\n' +
     '{\n' +
-    '  "canonicalDomain": "01_Household",\n' +
-    '  "subLabel": "Household/Travel",\n' +
+    '  "canonicalDomain": ' +
+    JSON.stringify(promptGuidance.example.canonicalDomain) +
+    ',\n' +
+    '  "subLabel": ' +
+    JSON.stringify(promptGuidance.example.subLabel) +
+    ',\n' +
     '  "title": "Short Concise Subject Title",\n' +
     '  "docDate": "YYYY-MM-DD or empty string if undated evergreen",\n' +
     '  "docKind": "record or evergreen",\n' +
@@ -3132,8 +3114,9 @@ function applyDualLayerTagsToDriveFile(file, metadata, services) {
 
 /**
  * Resolves the canonical subfolder inside a domain using `customSublabelFolderMap`,
- * built-in `INGESTER_SUBLABEL_FOLDER_MAP`, and domain defaults (never dynamically creating
- * arbitrary folders).
+ * the active domain profile's built-in sub-label folder map and its domain
+ * defaults from domain-profiles.gs (never dynamically creating arbitrary
+ * folders).
  *
  * @param {string} canonicalDomain - e.g. '02_Finance_Legal'
  * @param {string} [subLabel] - e.g. 'Finance/Taxes'
@@ -3141,6 +3124,8 @@ function applyDualLayerTagsToDriveFile(file, metadata, services) {
  * @returns {string} Canonical subfolder name
  */
 function resolveIngesterSubfolderName(canonicalDomain, subLabel, config) {
+  const registry = getDomainProfileRegistry_()
+  const profile = getActiveDomainProfile_()
   if (subLabel && typeof subLabel === 'string') {
     const normalized = subLabel.trim().toLowerCase()
     const customMatch = matchCustomSublabelFolderMap(
@@ -3150,21 +3135,18 @@ function resolveIngesterSubfolderName(canonicalDomain, subLabel, config) {
     if (customMatch) {
       return customMatch
     }
-    if (INGESTER_SUBLABEL_FOLDER_MAP[normalized]) {
-      return INGESTER_SUBLABEL_FOLDER_MAP[normalized]
+    const builtInMatch =
+      registry.getDomainProfileSubLabelFolderMap(profile)[normalized]
+    if (builtInMatch) {
+      return builtInMatch
     }
   }
 
-  const defaults = {
-    '01_Household': 'Primary_House',
-    '02_Finance_Legal': 'Banking',
-    '03_Vehicles': 'Maintenance',
-    '04_Family_Health': 'Medical_Records',
-    '05_Tech_Infrastructure': 'System_Archives',
-    '06_Work_Career': 'Career_Search',
-    '07_Community_NonProfit': 'Community_BOD',
-  }
-  return defaults[canonicalDomain] || 'Primary_House'
+  const defaults = registry.getDomainProfileDefaultSubfolders(profile)
+  return (
+    defaults[canonicalDomain] ||
+    registry.getDomainProfileFallbackSubfolder(profile)
+  )
 }
 
 /**
@@ -3515,31 +3497,6 @@ function resolveCollisionName_(destFolder, desiredName) {
   return nextVersionedDriveFilename(destFolder, desiredName)
 }
 
-const DOMAIN_COMPATIBLE_SUBLABEL_PREFIXES_ = {
-  '01_Household': ['household/', 'home/'],
-  '02_Finance_Legal': ['finance/', 'legal/', 'tax/'],
-  '03_Vehicles': ['vehicles/', 'vehicle/', 'auto/'],
-  '04_Family_Health': ['family/', 'health/', 'medical/', 'kids/', 'school/'],
-  '05_Tech_Infrastructure': ['tech/', 'infra/', 'system/'],
-  '06_Work_Career': ['work/', 'career/'],
-  '07_Community_NonProfit': [
-    'community/',
-    'nonprofit/',
-    'charity/',
-    'projects/business',
-  ],
-}
-
-const DOMAIN_DEFAULT_SUBLABEL_ = {
-  '01_Household': 'Household/General',
-  '02_Finance_Legal': 'Finance/Banking',
-  '03_Vehicles': 'Vehicles/Maintenance',
-  '04_Family_Health': 'Family/Medical',
-  '05_Tech_Infrastructure': 'Tech/Systems',
-  '06_Work_Career': 'Work/Career',
-  '07_Community_NonProfit': 'Community/General',
-}
-
 function isSubLabelCompatibleWithDomain_(domain, subLabel, config) {
   const norm = String(subLabel || '')
     .trim()
@@ -3548,7 +3505,10 @@ function isSubLabelCompatibleWithDomain_(domain, subLabel, config) {
   if (matchCustomSublabelFolderMap(config?.customSublabelFolderMap, norm)) {
     return true
   }
-  const prefixes = DOMAIN_COMPATIBLE_SUBLABEL_PREFIXES_[domain] || []
+  const prefixes =
+    getDomainProfileRegistry_().getDomainProfileCompatiblePrefixes(
+      getActiveDomainProfile_()
+    )[domain] || []
   return prefixes.some((p) => norm.startsWith(p))
 }
 
@@ -3575,7 +3535,9 @@ function reconcileMetadataWithDirectDomain_(
     config
   )
     ? subLabel
-    : DOMAIN_DEFAULT_SUBLABEL_[targetDomain] || subLabel
+    : getDomainProfileRegistry_().getDomainProfileDefaultSubLabels(
+        getActiveDomainProfile_()
+      )[targetDomain] || subLabel
   if (metadata?.canonicalDomain === targetDomain && nextSubLabel === subLabel) {
     return metadata
   }
@@ -3976,7 +3938,8 @@ function sanitizeHtmlCommentPayload(value) {
 }
 
 /**
- * Maps canonical domain to the GitHub note that receives its log entries.
+ * Maps canonical domain to the GitHub note that receives its log entries; the
+ * base path comes from the active domain profile (domain-profiles.gs).
  * Supports explicit `shardingMode` ('quarterly'/'monthly') or the `NOTE_LOG_SHARDING`
  * Script Property so entries route to `<domain>/activity/<shard>.md`.
  *
@@ -3987,16 +3950,10 @@ function sanitizeHtmlCommentPayload(value) {
  * @returns {string|null} Path to markdown file, or null (with an `[getNotePathForDomain]` warning) if domain not found
  */
 function getNotePathForDomain(domain, _subLabel, dateStr, shardingMode) {
-  const map = {
-    '01_Household': '01_Household/index.md',
-    '02_Finance_Legal': '02_Finance_Legal/index.md',
-    '03_Vehicles': '03_Vehicles/index.md',
-    '04_Family_Health': '04_Family_Health/index.md',
-    '05_Tech_Infrastructure': '05_Tech_Infrastructure/index.md',
-    '06_Work_Career': '06_Work_Career/index.md',
-    '07_Community_NonProfit': '07_Community_NonProfit/index.md',
-  }
-  const base = map[domain] || null
+  const base = getDomainProfileRegistry_().getDomainProfileNotePathBase(
+    getActiveDomainProfile_(),
+    domain
+  )
   if (!base) {
     console.warn(
       '[getNotePathForDomain]' +
@@ -4132,8 +4089,8 @@ function isCanonicalDomainOrAncestor_(
 
 /**
  * True when the file sits (at any depth) under a folder named after a
- * canonical domain (e.g. "02_Finance_Legal") beneath any configured root,
- * so only the household's filing tree is ingested.
+ * canonical domain of the active domain profile (domain-profiles.gs) beneath
+ * any configured root, so only that profile's filing tree is ingested.
  * @param {object} file - Drive file
  * @param {string[]} canonicalNames - Canonical domain folder names
  * @param {object} [cache] - Per-run map of folderId -> boolean
@@ -4291,13 +4248,19 @@ if (typeof module !== 'undefined' && module.exports) {
     // Read-only (frozen deep-copy) table exports for the household golden
     // snapshot oracle (#730); mutating them cannot affect resolver behaviour.
     INGESTER_SUBLABEL_FOLDER_MAP: deepFreezeGas_(
-      JSON.parse(JSON.stringify(INGESTER_SUBLABEL_FOLDER_MAP))
+      getDomainProfileRegistry_().getDomainProfileSubLabelFolderMap(
+        getActiveDomainProfile_()
+      )
     ),
     DOMAIN_COMPATIBLE_SUBLABEL_PREFIXES_: deepFreezeGas_(
-      JSON.parse(JSON.stringify(DOMAIN_COMPATIBLE_SUBLABEL_PREFIXES_))
+      getDomainProfileRegistry_().getDomainProfileCompatiblePrefixes(
+        getActiveDomainProfile_()
+      )
     ),
     DOMAIN_DEFAULT_SUBLABEL_: deepFreezeGas_(
-      JSON.parse(JSON.stringify(DOMAIN_DEFAULT_SUBLABEL_))
+      getDomainProfileRegistry_().getDomainProfileDefaultSubLabels(
+        getActiveDomainProfile_()
+      )
     ),
   }
 }
