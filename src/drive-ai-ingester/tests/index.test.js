@@ -7610,6 +7610,9 @@ describe('optional responseSchema for allowlisted models (#736)', () => {
         enum: HOUSEHOLD,
       })
       expect(schema.required).toContain('canonicalDomain')
+      expect(schema.required).toEqual(
+        expect.arrayContaining(['people', 'tags', 'summary'])
+      )
       // Fresh copy each call so callers cannot mutate the registry.
       expect(
         mod.buildGeminiResponseSchema_().properties.canonicalDomain.enum

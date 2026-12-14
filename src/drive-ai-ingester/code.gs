@@ -2897,7 +2897,7 @@ function buildGeminiResponseSchema_() {
       tags: stringList(),
       summary: { type: 'STRING' },
     },
-    required: ['canonicalDomain'],
+    required: ['canonicalDomain', 'people', 'tags', 'summary'],
   }
 }
 
