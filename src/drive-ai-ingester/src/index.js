@@ -2224,7 +2224,7 @@ function getNotePathForDomain(
     const suffix = noteLogShardSuffix_(dateStr, mode)
     if (suffix) {
       return (
-        (activeProfile.notePathPrefix || '') +
+        (activeProfile?.notePathPrefix || '') +
         domain +
         '/activity/' +
         suffix +
