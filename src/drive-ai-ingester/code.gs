@@ -2964,6 +2964,12 @@ function isSchemaEnforcedModel_(modelName, config) {
 function analyzeDocumentWithAi(fileName, fileText, config, services) {
   const { UrlFetchApp, Utilities } = services
   const folderPath = services?.folderPath || ''
+  if (!config || config.domainProfileInvalid) {
+    console.error(
+      '[analyzeDocumentWithAi] Invalid domain profile; cannot determine prompt guidance'
+    )
+    return null
+  }
   const registry = getDomainProfileRegistry_()
   const profile = registry.getDomainProfile(config.domainProfile)
   const activeProfile =
