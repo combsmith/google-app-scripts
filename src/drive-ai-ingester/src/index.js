@@ -1109,6 +1109,12 @@ function analyzeDocumentWithAi(fileName, fileText, config, services) {
   const profile = registry.getDomainProfile(config.domainProfile)
   const activeProfile =
     profile || registry.getDomainProfile(registry.DEFAULT_DOMAIN_PROFILE)
+  if (!activeProfile) {
+    console.error(
+      '[analyzeDocumentWithAi] No valid profile found; cannot determine prompt guidance'
+    )
+    return null
+  }
   const promptGuidance = activeProfile.promptGuidance
   const prompt =
     'Analyze this document and determine its canonical domain out of: ' +
