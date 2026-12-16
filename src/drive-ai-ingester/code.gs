@@ -2915,9 +2915,10 @@ function buildGeminiInlinePart_(file, services) {
  * `canonicalDomain` enum is the active domain profile's folder list, so a
  * schema-honoring model cannot return an off-list domain. Post-hoc
  * validation still applies to every response.
+ * @param {object} [profile] - Domain profile; defaults to the household profile
  * @returns {object} Fresh OpenAPI-subset schema object
  */
-function buildGeminiResponseSchema_() {
+function buildGeminiResponseSchema_(profile) {
   const stringList = () => ({ type: 'ARRAY', items: { type: 'STRING' } })
   return {
     type: 'OBJECT',
@@ -2925,7 +2926,7 @@ function buildGeminiResponseSchema_() {
       canonicalDomain: {
         type: 'STRING',
         enum: getDomainProfileRegistry_().getDomainProfileDomainEnum(
-          getActiveDomainProfile_()
+          profile || getActiveDomainProfile_()
         ),
       },
       subLabel: { type: 'STRING' },
@@ -3068,7 +3069,7 @@ function analyzeDocumentWithAi(fileName, fileText, config, services) {
           contents: payload.contents,
           generationConfig: {
             responseMimeType: 'application/json',
-            responseSchema: buildGeminiResponseSchema_(),
+            responseSchema: buildGeminiResponseSchema_(activeProfile),
           },
         })
       }

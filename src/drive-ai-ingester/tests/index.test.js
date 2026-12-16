@@ -7689,6 +7689,12 @@ describe('optional responseSchema for allowlisted models (#736)', () => {
       }
     })
 
+    test('schema builder uses an explicitly passed profile', () => {
+      const custom = { domains: [{ folder: 'Alpha' }, { folder: 'Beta' }] }
+      const schema = mod.buildGeminiResponseSchema_(custom)
+      expect(schema.properties.canonicalDomain.enum).toEqual(['Alpha', 'Beta'])
+    })
+
     test('allowlist match is exact, never inferred from the model name', () => {
       const cfg = { schemaEnforcedModels: ['gemini-2.5-flash'] }
       expect(mod.isSchemaEnforcedModel_('gemini-2.5-flash', cfg)).toBe(true)
