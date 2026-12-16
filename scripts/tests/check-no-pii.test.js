@@ -263,8 +263,18 @@ describe('check-no-pii.js', () => {
   })
 
   describe('File scanning', () => {
+    let tmpDir
+
+    beforeEach(() => {
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'check-no-pii-'))
+    })
+
+    afterEach(() => {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    })
+
     it('should detect PII violations in file content', () => {
-      const tmpFile = path.join(os.tmpdir(), 'test-pii.txt')
+      const tmpFile = path.join(tmpDir, 'test-pii.txt')
       fs.writeFileSync(tmpFile, 'Email: someone@gmail.com\n') // pii-ignore
       try {
         const violations = scanFile(tmpFile)
@@ -276,7 +286,7 @@ describe('check-no-pii.js', () => {
     })
 
     it('should skip files with pii-ignore comment', () => {
-      const tmpFile = path.join(os.tmpdir(), 'test-ignore.txt')
+      const tmpFile = path.join(tmpDir, 'test-ignore.txt')
       fs.writeFileSync(tmpFile, 'Email: someone@gmail.com // pii-ignore\n')
       try {
         const violations = scanFile(tmpFile)
@@ -287,7 +297,7 @@ describe('check-no-pii.js', () => {
     })
 
     it('should skip files with HTML pii-ignore comment', () => {
-      const tmpFile = path.join(os.tmpdir(), 'test-ignore.html')
+      const tmpFile = path.join(tmpDir, 'test-ignore.html')
       fs.writeFileSync(
         tmpFile,
         'Email: someone@gmail.com <!-- pii-ignore -->\n'
@@ -301,7 +311,7 @@ describe('check-no-pii.js', () => {
     })
 
     it('should detect multiple violations in same file', () => {
-      const tmpFile = path.join(os.tmpdir(), 'test-multi.txt')
+      const tmpFile = path.join(tmpDir, 'test-multi.txt')
       fs.writeFileSync(
         tmpFile,
         'Contact: user@gmail.com and test 123-45-6789\n' // pii-ignore
@@ -327,7 +337,7 @@ describe('check-no-pii.js', () => {
     })
 
     it('should report correct line numbers', () => {
-      const tmpFile = path.join(os.tmpdir(), 'test-lines.txt')
+      const tmpFile = path.join(tmpDir, 'test-lines.txt')
       fs.writeFileSync(
         tmpFile,
         'Line 1: safe\nLine 2: user@gmail.com\nLine 3: safe\n' // pii-ignore
@@ -342,7 +352,7 @@ describe('check-no-pii.js', () => {
     })
 
     it('should identify multiple matches on same line', () => {
-      const tmpFile = path.join(os.tmpdir(), 'test-sameline.txt')
+      const tmpFile = path.join(tmpDir, 'test-sameline.txt')
       fs.writeFileSync(tmpFile, 'Emails: user1@gmail.com and user2@gmail.com\n') // pii-ignore
       try {
         const violations = scanFile(tmpFile)
@@ -354,7 +364,7 @@ describe('check-no-pii.js', () => {
     })
 
     it('should handle files with no newline at end', () => {
-      const tmpFile = path.join(os.tmpdir(), 'test-nonewline.txt')
+      const tmpFile = path.join(tmpDir, 'test-nonewline.txt')
       fs.writeFileSync(tmpFile, 'Email: test@gmail.com') // pii-ignore
       try {
         const violations = scanFile(tmpFile)
@@ -379,7 +389,7 @@ describe('check-no-pii.js', () => {
         ['le', le],
         ['be', be],
       ]) {
-        const tmpFile = path.join(os.tmpdir(), 'test-utf16-' + name + '.txt')
+        const tmpFile = path.join(tmpDir, 'test-utf16-' + name + '.txt')
         fs.writeFileSync(tmpFile, buf)
         try {
           const violations = scanFile(tmpFile)
@@ -392,7 +402,7 @@ describe('check-no-pii.js', () => {
     })
 
     it('should respect whitelist patterns', () => {
-      const tmpFile = path.join(os.tmpdir(), 'test-whitelist.txt')
+      const tmpFile = path.join(tmpDir, 'test-whitelist.txt')
       fs.writeFileSync(tmpFile, 'Please contact testuser@gmail.com\n') // pii-ignore
       try {
         const violations = scanFile(tmpFile)
