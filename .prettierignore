@@ -57,3 +57,9 @@
 # (including the `# NOSONAR` marker spacing) are enforced by the central
 # byte-identity stub-drift guard, so Prettier must not reformat this file.
 .github/workflows/initiative-planner.yml
+# codeql is a standards-owned caller stub copied VERBATIM from
+# combsmith/.github/standards/workflows/codeql.yml. Its exact bytes (including the
+# two-space gap before the `# NOSONAR` marker) are enforced by the central stub-drift
+# guard. Prettier would collapse that gap and re-introduce drift, so it must not
+# reformat this file.
+.github/workflows/codeql.yml
