@@ -2163,7 +2163,7 @@ function noteLogShardSuffix_(entryDate, mode) {
  * @param {string} [_subLabel] - Sub-label for additional context (unused)
  * @param {string|Date} [dateStr] - YYYY-MM-DD date string or Date for sharding
  * @param {string} [shardingMode] - Explicit 'quarterly', 'monthly', or 'index'
- * @param {string|object} [profile] - Active profile name or object (config
+ * @param {string|object|null} [profile] - Active profile name or object (config
  *   `domainProfile`); defaults to the registry default (`household`)
  * @returns {string|null} Path to markdown file, or null (with a warning) if the
  *   domain is not in the profile or the profile name is unknown
