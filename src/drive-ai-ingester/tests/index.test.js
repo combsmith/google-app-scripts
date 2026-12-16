@@ -15,6 +15,7 @@ const {
   parseRetryDelayMs,
   getNotePathForDomain,
   formatDriveIngestionEntry,
+  getReconciliationTables_,
 } = require('../src/index')
 
 const MimeType = { GOOGLE_DOCS: 'gdoc', PLAIN_TEXT: 'text/plain' }
@@ -7966,6 +7967,47 @@ describe('domain profile binding (issue #732)', () => {
       })
     })
   }
+
+  describe('getReconciliationTables_', () => {
+    test('returns reconciliation tables for household config', () => {
+      const householdConfig = { domainProfile: 'household' }
+      const tables = getReconciliationTables_(householdConfig)
+      expect(tables).toHaveProperty('INGESTER_SUBLABEL_FOLDER_MAP')
+      expect(tables).toHaveProperty('DOMAIN_COMPATIBLE_SUBLABEL_PREFIXES_')
+      expect(tables).toHaveProperty('DOMAIN_DEFAULT_SUBLABEL_')
+      expect(
+        Object.keys(tables.INGESTER_SUBLABEL_FOLDER_MAP).length
+      ).toBeGreaterThan(0)
+    })
+
+    test('returns reconciliation tables for business config', () => {
+      const businessConfig = { domainProfile: 'business' }
+      const tables = getReconciliationTables_(businessConfig)
+      expect(tables).toHaveProperty('INGESTER_SUBLABEL_FOLDER_MAP')
+      expect(tables).toHaveProperty('DOMAIN_COMPATIBLE_SUBLABEL_PREFIXES_')
+      expect(tables).toHaveProperty('DOMAIN_DEFAULT_SUBLABEL_')
+    })
+
+    test('defaults to household for invalid profile config', () => {
+      const invalidConfig = {
+        domainProfile: 'no-such-profile',
+        domainProfileInvalid: true,
+      }
+      const tables = getReconciliationTables_(invalidConfig)
+      expect(tables).toHaveProperty('INGESTER_SUBLABEL_FOLDER_MAP')
+      expect(
+        Object.keys(tables.INGESTER_SUBLABEL_FOLDER_MAP).length
+      ).toBeGreaterThan(0)
+    })
+
+    test('defaults to household when config is null', () => {
+      const tables = getReconciliationTables_(null)
+      expect(tables).toHaveProperty('INGESTER_SUBLABEL_FOLDER_MAP')
+      expect(
+        Object.keys(tables.INGESTER_SUBLABEL_FOLDER_MAP).length
+      ).toBeGreaterThan(0)
+    })
+  })
 
   describe('code.gs entry points fail closed on an invalid profile', () => {
     const gas = require('../code.gs')

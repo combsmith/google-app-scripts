@@ -4425,8 +4425,8 @@ if (typeof module !== 'undefined' && module.exports) {
       )
     ),
     // Factory function to get reconciliation tables for any profile, respecting config
-    getReconciliationTables_: function (profile) {
-      const selectedProfile = profile || getActiveDomainProfile_()
+    getReconciliationTables_: function (config) {
+      const selectedProfile = resolveConfigDomainProfile_(config)
       if (!selectedProfile) {
         return {
           INGESTER_SUBLABEL_FOLDER_MAP: {},
