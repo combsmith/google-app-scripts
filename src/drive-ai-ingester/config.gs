@@ -65,6 +65,9 @@ function getDriveIngesterConfig() {
           .filter(Boolean)
       : []
   }
+  // Exact Gemini model IDs that honor `responseSchema` (#736). Empty by
+  // default; support is never inferred from the model name.
+  var schemaEnforcedModels = parseCsvList(getProp('SCHEMA_ENFORCED_MODELS'))
   var parsedExcluded = parseCsvList(getProp('EXCLUDED_DRIVE_FOLDERS'))
   var excludedFolders =
     parsedExcluded.length > 0
@@ -130,6 +133,7 @@ function getDriveIngesterConfig() {
   return {
     geminiApiKey: getProp('GEMINI_API_KEY') || '',
     geminiModels: geminiModels,
+    schemaEnforcedModels: schemaEnforcedModels,
     githubToken: getProp('GITHUB_PAT') || '',
     githubRepoOwner: getProp('GITHUB_REPO_OWNER') || '',
     githubRepoName: getProp('GITHUB_REPO_NAME') || '',
