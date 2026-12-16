@@ -4427,19 +4427,21 @@ if (typeof module !== 'undefined' && module.exports) {
     // Factory function to get reconciliation tables for any profile, respecting config
     getReconciliationTables_: function (profile) {
       const selectedProfile = profile || getActiveDomainProfile_()
+      if (!selectedProfile) {
+        return {
+          INGESTER_SUBLABEL_FOLDER_MAP: {},
+          DOMAIN_COMPATIBLE_SUBLABEL_PREFIXES_: {},
+          DOMAIN_DEFAULT_SUBLABEL_: {},
+        }
+      }
+      const registry = getDomainProfileRegistry_()
       return {
         INGESTER_SUBLABEL_FOLDER_MAP:
-          getDomainProfileRegistry_().getDomainProfileSubLabelFolderMap(
-            selectedProfile
-          ),
+          registry.getDomainProfileSubLabelFolderMap(selectedProfile) || {},
         DOMAIN_COMPATIBLE_SUBLABEL_PREFIXES_:
-          getDomainProfileRegistry_().getDomainProfileCompatiblePrefixes(
-            selectedProfile
-          ),
+          registry.getDomainProfileCompatiblePrefixes(selectedProfile) || {},
         DOMAIN_DEFAULT_SUBLABEL_:
-          getDomainProfileRegistry_().getDomainProfileDefaultSubLabels(
-            selectedProfile
-          ),
+          registry.getDomainProfileDefaultSubLabels(selectedProfile) || {},
       }
     },
   }
