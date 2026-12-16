@@ -3373,6 +3373,9 @@ if (typeof module !== 'undefined' && module.exports) {
     getReconciliationTables_: function (config) {
       const selectedProfile = resolveConfigDomainProfile_(config)
       if (!selectedProfile) {
+        console.error(
+          '[getReconciliationTables_] No valid profile found; cannot resolve reconciliation tables'
+        )
         return {
           INGESTER_SUBLABEL_FOLDER_MAP: {},
           DOMAIN_COMPATIBLE_SUBLABEL_PREFIXES_: {},
