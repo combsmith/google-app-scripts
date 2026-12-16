@@ -41,7 +41,14 @@ no folder changes. The seven domain folders (`01_Household` …
 
 ## Configuration
 
-Script Properties are unchanged. See `config.gs` for the full list
+See `config.gs` for the full list of Script Properties
 (`GEMINI_API_KEY`, `GITHUB_PAT`, `GITHUB_REPO_OWNER`, `GITHUB_REPO_NAME`,
 `DRIVE_ROOT_FOLDER_ID` / `DRIVE_ROOT_FOLDER_NAME`, and optional tuning keys).
 Run `setupFifteenMinuteDriveTrigger` once to install the 15-minute trigger.
+
+Optional `SCHEMA_ENFORCED_MODELS` (comma-separated exact model IDs, empty by
+default): only the listed models get a Gemini `responseSchema` whose
+`canonicalDomain` enum is the active profile's domain folders. Support is
+never inferred from the model name, and every model's response is still
+validated after the fact (off-list domains are not filed and log
+`[invalid-domain]`).
