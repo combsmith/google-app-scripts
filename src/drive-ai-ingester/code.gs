@@ -4406,6 +4406,9 @@ if (typeof module !== 'undefined' && module.exports) {
     isInCanonicalFolderTree_: isInCanonicalFolderTree_,
     // Read-only (frozen deep-copy) table exports for the household golden
     // snapshot oracle (#730); mutating them cannot affect resolver behaviour.
+    // These are intentionally using the default household profile for golden
+    // snapshot verification; tests can use getReconciliationTables_ to get
+    // tables for other profiles if needed.
     INGESTER_SUBLABEL_FOLDER_MAP: deepFreezeGas_(
       getDomainProfileRegistry_().getDomainProfileSubLabelFolderMap(
         getActiveDomainProfile_()
@@ -4421,5 +4424,23 @@ if (typeof module !== 'undefined' && module.exports) {
         getActiveDomainProfile_()
       )
     ),
+    // Factory function to get reconciliation tables for any profile, respecting config
+    getReconciliationTables_: function (profile) {
+      const selectedProfile = profile || getActiveDomainProfile_()
+      return {
+        INGESTER_SUBLABEL_FOLDER_MAP:
+          getDomainProfileRegistry_().getDomainProfileSubLabelFolderMap(
+            selectedProfile
+          ),
+        DOMAIN_COMPATIBLE_SUBLABEL_PREFIXES_:
+          getDomainProfileRegistry_().getDomainProfileCompatiblePrefixes(
+            selectedProfile
+          ),
+        DOMAIN_DEFAULT_SUBLABEL_:
+          getDomainProfileRegistry_().getDomainProfileDefaultSubLabels(
+            selectedProfile
+          ),
+      }
+    },
   }
 }
