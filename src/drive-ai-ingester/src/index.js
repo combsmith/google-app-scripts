@@ -1106,16 +1106,10 @@ function analyzeDocumentWithAi(fileName, fileText, config, services) {
     return null
   }
   const registry = getDomainProfileRegistry_()
-  const profile = registry.getDomainProfile(config.domainProfile)
-  const activeProfile =
-    profile || registry.getDomainProfile(registry.DEFAULT_DOMAIN_PROFILE)
-  if (!activeProfile) {
-    console.error(
-      '[analyzeDocumentWithAi] No valid profile found; cannot determine prompt guidance'
-    )
-    return null
-  }
-  const promptGuidance = activeProfile.promptGuidance
+  const profile =
+    registry.getDomainProfile(config.domainProfile) ||
+    registry.getDomainProfile(registry.DEFAULT_DOMAIN_PROFILE)
+  const promptGuidance = profile.promptGuidance
   const prompt =
     'Analyze this document and determine its canonical domain out of: ' +
     JSON.stringify(config.canonicalDomains) +
@@ -1383,12 +1377,6 @@ function resolveIngesterSubfolderName(canonicalDomain, subLabel, config) {
   const profile =
     (config && registry.getDomainProfile(config.domainProfile)) ||
     registry.getDomainProfile(registry.DEFAULT_DOMAIN_PROFILE)
-  if (!profile) {
-    console.error(
-      '[resolveIngesterSubfolderName] No valid profile found; cannot resolve subfolder'
-    )
-    return ''
-  }
   if (subLabel && typeof subLabel === 'string') {
     const normalized = subLabel.trim().toLowerCase()
     const customMatch = matchCustomSublabelFolderMap(
@@ -3384,13 +3372,6 @@ if (typeof module !== 'undefined' && module.exports) {
     // Factory function to get reconciliation tables for any profile, respecting config
     getReconciliationTables_: function (profile) {
       const selectedProfile = profile || getActiveDomainProfile_()
-      if (!selectedProfile) {
-        return {
-          INGESTER_SUBLABEL_FOLDER_MAP: {},
-          DOMAIN_COMPATIBLE_SUBLABEL_PREFIXES_: {},
-          DOMAIN_DEFAULT_SUBLABEL_: {},
-        }
-      }
       const registry = getDomainProfileRegistry_()
       return {
         INGESTER_SUBLABEL_FOLDER_MAP:
