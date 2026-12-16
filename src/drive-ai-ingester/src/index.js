@@ -1383,6 +1383,12 @@ function resolveIngesterSubfolderName(canonicalDomain, subLabel, config) {
   const profile =
     (config && registry.getDomainProfile(config.domainProfile)) ||
     registry.getDomainProfile(registry.DEFAULT_DOMAIN_PROFILE)
+  if (!profile) {
+    console.error(
+      '[resolveIngesterSubfolderName] No valid profile found; cannot resolve subfolder'
+    )
+    return ''
+  }
   if (subLabel && typeof subLabel === 'string') {
     const normalized = subLabel.trim().toLowerCase()
     const customMatch = matchCustomSublabelFolderMap(
