@@ -7695,6 +7695,40 @@ describe('optional responseSchema for allowlisted models (#736)', () => {
       expect(schema.properties.canonicalDomain.enum).toEqual(['Alpha', 'Beta'])
     })
 
+    test('analyzeDocumentWithAi sends the selected profile domains in the request schema enum', () => {
+      const household = registry.getDomainProfile(
+        registry.DEFAULT_DOMAIN_PROFILE
+      )
+      const synthetic = {
+        ...household,
+        domains: [{ folder: 'Alpha' }, { folder: 'Beta' }],
+      }
+      const original = registry.getDomainProfile
+      jest
+        .spyOn(registry, 'getDomainProfile')
+        .mockImplementation((n) =>
+          n === 'synthetic' ? synthetic : original(n)
+        )
+      const rec = recordingFetch(failAll)
+      mod.analyzeDocumentWithAi(
+        'doc.txt',
+        'synthetic text',
+        {
+          domainProfile: 'synthetic',
+          canonicalDomains: ['Alpha', 'Beta'],
+          geminiModels: ['gemini-2.5-flash'],
+          geminiApiKey: 'k',
+          schemaEnforcedModels: ['gemini-2.5-flash'],
+        },
+        { UrlFetchApp: rec.UrlFetchApp, Utilities: { sleep: jest.fn() } }
+      )
+      expect(rec.calls).toHaveLength(1)
+      const body = JSON.parse(rec.calls[0].options.payload)
+      expect(
+        body.generationConfig.responseSchema.properties.canonicalDomain.enum
+      ).toEqual(['Alpha', 'Beta'])
+    })
+
     test('allowlist match is exact, never inferred from the model name', () => {
       const cfg = { schemaEnforcedModels: ['gemini-2.5-flash'] }
       expect(mod.isSchemaEnforcedModel_('gemini-2.5-flash', cfg)).toBe(true)
