@@ -7696,6 +7696,10 @@ describe('optional responseSchema for allowlisted models (#736)', () => {
     })
 
     test('analyzeDocumentWithAi sends the selected profile domains in the request schema enum', () => {
+      // This test verifies the caller (analyzeDocumentWithAi) passes the selected
+      // profile to the schema builder, ensuring the request uses the profile's
+      // domains rather than a default. It mocks registry resolution for a synthetic
+      // profile and asserts the captured Gemini request schema enum reflects that profile.
       const household = registry.getDomainProfile(
         registry.DEFAULT_DOMAIN_PROFILE
       )
