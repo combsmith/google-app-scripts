@@ -1,6 +1,7 @@
 /**
  * Configuration schema for Google Drive AI Ingestion Engine
- * Monitors the default domain profile's canonical folders (domain-profiles.gs),
+ * Monitors the active domain profile's canonical folders (domain-profiles.gs;
+ * `DOMAIN_PROFILE` Script Property, default `household`),
  * applies Dual-Layer Hybrid Tags, and syncs to GitHub.
  */
 
@@ -130,6 +131,22 @@ function getDriveIngesterConfig() {
       ? require('./domain-profiles.gs')
       : DomainProfileRegistry
 
+  // Active domain profile: the DOMAIN_PROFILE Script Property, else the
+  // registry default (household). One root per install (epic #727), so there
+  // is no per-root setting. An unknown name fails closed: no canonical
+  // domains, and the entry points refuse to file anything.
+  var rawProfile = getProp('DOMAIN_PROFILE')
+  var domainProfileName =
+    String(rawProfile || '').trim() || profiles.DEFAULT_DOMAIN_PROFILE
+  var activeProfile = profiles.getDomainProfile(domainProfileName)
+  if (!activeProfile) {
+    console.error(
+      '[invalid-profile] [getDriveIngesterConfig] Unknown DOMAIN_PROFILE "' +
+        domainProfileName +
+        '"; nothing will be filed.'
+    )
+  }
+
   return {
     geminiApiKey: getProp('GEMINI_API_KEY') || '',
     geminiModels: geminiModels,
@@ -150,11 +167,13 @@ function getDriveIngesterConfig() {
     cleanupMinAgeMinutes: cleanupMinAgeMinutes,
     ingestTabularContent: ingestTabularContent,
 
-    // Canonical domain folders come from the default domain profile
+    domainProfile: domainProfileName,
+    domainProfileInvalid: !activeProfile,
+    // Canonical domain folders come from the active domain profile
     // (domain-profiles.gs); household users need no configuration for this.
-    canonicalDomains: profiles.getDomainProfileFolders(
-      profiles.DEFAULT_DOMAIN_PROFILE
-    ),
+    canonicalDomains: activeProfile
+      ? profiles.getDomainProfileFolders(activeProfile)
+      : [],
   }
 }
 
