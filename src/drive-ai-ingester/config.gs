@@ -102,6 +102,8 @@ function getDriveIngesterConfig() {
     return maxVal === null ? bounded : Math.min(maxVal, bounded)
   }
 
+  // DRIVE_INGESTER_CLEANUP_DRY_RUN. code.gs also forces this on for the first
+  // run after a DOMAIN_PROFILE switch (#734), using the same dry-run path.
   var cleanupDryRun =
     String(getProp('DRIVE_INGESTER_CLEANUP_DRY_RUN') || '')
       .trim()

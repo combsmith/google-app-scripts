@@ -3202,6 +3202,102 @@ function updatePendingCursor_(props, pendingIds, startIdx, attempts) {
   }
 }
 
+/**
+ * Per-root marker of the last domain profile applied (#734). One short Script
+ * Property per root: `DRIVE_INGESTER_PROFILE:<rootId|rootName|MY_DRIVE>`. A
+ * missing marker means the registry default (`household`), so existing
+ * household installs never write one.
+ */
+const DRIVE_INGESTER_PROFILE_KEY_PREFIX_ = 'DRIVE_INGESTER_PROFILE:'
+
+function profileMarkerKey_(config) {
+  const root = String(
+    config?.driveRootFolderId || config?.driveRootFolderName || ''
+  ).trim()
+  return DRIVE_INGESTER_PROFILE_KEY_PREFIX_ + (root || 'MY_DRIVE')
+}
+
+/**
+ * Compares the resolved profile with the one last applied to this root. An
+ * unreadable marker fails safe: it counts as a switch.
+ * @returns {{key: string, previousProfile: string, currentProfile: string, switched: boolean}}
+ */
+function detectProfileSwitch_(props, config) {
+  const defaultProfile = getDomainProfileRegistry_().DEFAULT_DOMAIN_PROFILE
+  const currentProfile =
+    String(config?.domainProfile || '').trim() || defaultProfile
+  const key = profileMarkerKey_(config)
+  let previousProfile
+  try {
+    previousProfile =
+      String(props.getProperty(key) || '').trim() || defaultProfile
+  } catch (e) {
+    console.warn(
+      '[profile-switch] Could not read last-applied profile "' +
+        key +
+        '"; treating this run as a profile switch: ' +
+        e.message
+    )
+    previousProfile = '[unreadable]'
+  }
+  return {
+    key: key,
+    previousProfile: previousProfile,
+    currentProfile: currentProfile,
+    switched: previousProfile !== currentProfile,
+  }
+}
+
+/**
+ * On a profile switch, returns a copy of `config` with `cleanupDryRun` forced
+ * on, so this run logs intended renames and moves and performs none.
+ * @returns {{config: object, profileSwitch: object}}
+ */
+function applyProfileSwitchDryRun_(props, config) {
+  const profileSwitch = detectProfileSwitch_(props, config)
+  if (!profileSwitch.switched) {
+    return { config: config, profileSwitch: profileSwitch }
+  }
+  console.log(
+    '[profile-switch] Profile switch detected for ' +
+      profileSwitch.key +
+      ': "' +
+      profileSwitch.previousProfile +
+      '" -> "' +
+      profileSwitch.currentProfile +
+      '". This run is dry-run-only: intended renames and moves are logged, none are performed.'
+  )
+  return {
+    config: Object.assign({}, config, { cleanupDryRun: true }),
+    profileSwitch: profileSwitch,
+  }
+}
+
+/**
+ * Records the profile applied by a completed switch run, so only the first
+ * run after a switch is dry-run-only. The default profile clears the marker.
+ */
+function recordAppliedProfile_(props, profileSwitch) {
+  if (!profileSwitch?.switched) return
+  try {
+    if (
+      profileSwitch.currentProfile ===
+      getDomainProfileRegistry_().DEFAULT_DOMAIN_PROFILE
+    ) {
+      props.deleteProperty(profileSwitch.key)
+    } else {
+      props.setProperty(profileSwitch.key, profileSwitch.currentProfile)
+    }
+  } catch (e) {
+    console.warn(
+      '[profile-switch] Could not record applied profile "' +
+        profileSwitch.currentProfile +
+        '"; the next run stays dry-run-only: ' +
+        e.message
+    )
+  }
+}
+
 function processPendingTagging_(props, config, services, maxFiles) {
   if (config?.cleanupDryRun) return 0
   let pendingMap = {}
@@ -3353,6 +3449,10 @@ if (typeof module !== 'undefined' && module.exports) {
     executeDriveFilingOrInPlaceRename_,
     completeFileFilingAndTagging_,
     processPendingTagging_,
+    profileMarkerKey_,
+    detectProfileSwitch_,
+    applyProfileSwitchDryRun_,
+    recordAppliedProfile_,
     resumeQuarantinedPendingTagging,
     normalizeIngestionMetadata_,
     noteLogShardSuffix_,
