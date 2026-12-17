@@ -8460,3 +8460,110 @@ describe('dry-run-only first run after a profile switch (#734)', () => {
     })
   })
 })
+
+describe('dry-run preview of pending tagging queue (#734 review)', () => {
+  describe.each(['../src/index.js', '../code.gs'])('%s', (modPath) => {
+    test('logs intended pending filing without mutating queue or state', () => {
+      const { processPendingTagging_, recordPendingTagging_ } = require(modPath)
+      const readMap = require(modPath).readPendingTaggingMap_
+      const store = {}
+      const props = {
+        getProperty: (k) =>
+          Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null,
+        setProperty: jest.fn((k, v) => {
+          store[k] = String(v)
+        }),
+        deleteProperty: jest.fn((k) => {
+          delete store[k]
+        }),
+      }
+      recordPendingTagging_(props, 'p1', 'scan.pdf', {
+        canonicalDomain: '01_Household',
+        title: 'Scan',
+      })
+      recordPendingTagging_(props, 'gone', 'x.pdf', {
+        canonicalDomain: '01_Household',
+        title: 'X',
+      })
+      const setName = jest.fn()
+      const moveTo = jest.fn()
+      const file = {
+        getId: () => 'p1',
+        getName: () => 'scan.pdf',
+        getMimeType: () => 'application/pdf',
+        isTrashed: () => false,
+        setName,
+        moveTo,
+        setDescription: jest.fn(),
+        getParents: () => ({ hasNext: () => false }),
+      }
+      const services = {
+        DriveApp: {
+          getFileById: jest.fn((id) => {
+            if (id === 'gone') throw new Error('not found')
+            return file
+          }),
+        },
+      }
+      const before = JSON.stringify(readMap(props))
+      props.setProperty.mockClear()
+      props.deleteProperty.mockClear()
+      const cfg = { cleanupDryRun: true, canonicalDomains: ['01_Household'] }
+      jest.spyOn(console, 'warn').mockImplementation(() => {})
+      jest.spyOn(console, 'log').mockImplementation(() => {})
+      expect(processPendingTagging_(props, cfg, services, 10)).toBe(0)
+      expect(services.DriveApp.getFileById).toHaveBeenCalledWith('p1')
+      expect(services.DriveApp.getFileById).toHaveBeenCalledWith('gone')
+      expect(setName).not.toHaveBeenCalled()
+      expect(moveTo).not.toHaveBeenCalled()
+      expect(props.setProperty).not.toHaveBeenCalled()
+      expect(props.deleteProperty).not.toHaveBeenCalled()
+      expect(JSON.stringify(readMap(props))).toBe(before)
+      jest.restoreAllMocks()
+    })
+
+    test('preview tolerates unreadable queue, missing DriveApp, trashed and malformed entries', () => {
+      const mod = require(modPath)
+      jest.spyOn(console, 'warn').mockImplementation(() => {})
+      expect(
+        mod.processPendingTagging_(
+          { getProperty: () => '{bad' },
+          { cleanupDryRun: true },
+          {},
+          5
+        )
+      ).toBe(0)
+      const store = {}
+      const props = {
+        getProperty: (k) => (k in store ? store[k] : null),
+        setProperty: (k, v) => {
+          store[k] = String(v)
+        },
+        deleteProperty: (k) => {
+          delete store[k]
+        },
+      }
+      mod.recordPendingTagging_(props, 't1', 't.pdf', { title: 'T' })
+      const cfg = { cleanupDryRun: true }
+      expect(mod.processPendingTagging_(props, cfg, {}, 5)).toBe(0)
+      expect(mod.processPendingTagging_(props, cfg, { DriveApp: {} }, 5)).toBe(
+        0
+      )
+      const getFileById = jest.fn(() => ({ isTrashed: () => true }))
+      expect(
+        mod.processPendingTagging_(props, cfg, { DriveApp: { getFileById } }, 0)
+      ).toBe(0)
+      expect(getFileById).toHaveBeenCalledTimes(1)
+      expect(
+        mod.processPendingTagging_(
+          props,
+          cfg,
+          { DriveApp: { getFileById: () => null } },
+          5
+        )
+      ).toBe(0)
+      expect(mod.readPendingTaggingMap_(props).t1).toBeDefined()
+      jest.restoreAllMocks()
+    })
+  })
+})

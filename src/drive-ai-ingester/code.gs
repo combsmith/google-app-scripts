@@ -836,8 +836,62 @@ function updatePendingCursor_(props, pendingIds, startIdx, attempts) {
   }
 }
 
+/**
+ * Dry-run preview of the pending-tagging queue: logs each intended filing or
+ * in-place rename without applying it. Read-only: pending entries, retry
+ * counters, quarantine state and the cursor are left untouched so the next
+ * live run retries them.
+ */
+function previewPendingTagging_(props, config, services, maxFiles) {
+  let pendingMap = {}
+  try {
+    pendingMap = readPendingTaggingMap_(props)
+  } catch (e) {
+    console.warn(
+      '[processDriveFilesWithAiIngester] Could not read pending tagging state for dry-run preview: ' +
+        e.message
+    )
+    return 0
+  }
+  const pendingIds = Object.keys(pendingMap).filter(
+    (id) => !pendingMap[id] || !pendingMap[id].quarantined
+  )
+  const driveApp = services && services.DriveApp
+  if (pendingIds.length === 0 || !driveApp) return 0
+  if (typeof driveApp.getFileById !== 'function') return 0
+  const rawLimit = Number(maxFiles)
+  const budget = rawLimit > 0 ? Math.floor(rawLimit) : pendingIds.length
+  for (const fileId of pendingIds.slice(0, budget)) {
+    const entry = pendingMap[fileId]
+    if (!entry || !entry.metadata) continue
+    try {
+      const file = driveApp.getFileById(fileId)
+      if (!file || (typeof file.isTrashed === 'function' && file.isTrashed())) {
+        continue
+      }
+      runDryRunFilingPreview_(
+        file,
+        entry.metadata,
+        entry.originalName,
+        config,
+        services
+      )
+    } catch (previewErr) {
+      console.warn(
+        '[processDriveFilesWithAiIngester] Dry-run preview of pending entry "' +
+          fileId +
+          '" failed: ' +
+          previewErr.message
+      )
+    }
+  }
+  return 0
+}
+
 function processPendingTagging_(props, config, services, maxFiles) {
-  if (config?.cleanupDryRun) return 0
+  if (config?.cleanupDryRun) {
+    return previewPendingTagging_(props, config, services, maxFiles)
+  }
   let pendingMap = {}
   try {
     pendingMap = readPendingTaggingMap_(props)
