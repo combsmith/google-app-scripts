@@ -6,13 +6,13 @@ tags and logs a summary to a GitHub notes repository.
 
 ## Files
 
-| File                 | Purpose                                                                           |
-| :------------------- | :-------------------------------------------------------------------------------- |
-| `code.gs`            | Runnable Apps Script entry points and logic.                                      |
-| `config.gs`          | Reads Script Properties into the ingester config.                                 |
-| `gitHubSync.gs`      | GitHub note sync helpers.                                                         |
-| `domain-profiles.gs` | Domain-profile registry: the household domain folders, sub-labels and note paths. |
-| `appsscript.json`    | Manifest (Drive advanced service, OAuth scopes, V8 runtime).                      |
+| File                 | Purpose                                                                             |
+| :------------------- | :---------------------------------------------------------------------------------- |
+| `code.gs`            | Runnable Apps Script entry points and logic.                                        |
+| `config.gs`          | Reads Script Properties into the ingester config.                                   |
+| `gitHubSync.gs`      | GitHub note sync helpers.                                                           |
+| `domain-profiles.gs` | Domain-profile registry: the domain folders, sub-labels and note paths per profile. |
+| `appsscript.json`    | Manifest (Drive advanced service, OAuth scopes, V8 runtime).                        |
 
 `src/index.js` and `tests/` are the Node/Jest copy and tests. They are not
 part of the Apps Script project (see `.claspignore`).
@@ -50,6 +50,10 @@ Drive root. Leave it unset for `household`. Household note paths stay bare
 (`<domain>/index.md`, `<domain>/activity/<shard>.md`). Any other profile
 namespaces them as `<profile>/<domain>/...` in the notes repo. An unknown
 profile name is logged as `[invalid-profile]` and nothing is filed.
+Built-in profiles are `household` and `small-business`. For the
+small-business buckets, fixed sub-labels, `[subfolder-fallback]` log line and
+retention guidance, see
+[docs/drive-ai-ingester-small-business-profile.md](../../docs/drive-ai-ingester-small-business-profile.md).
 Run `setupFifteenMinuteDriveTrigger` once to install the 15-minute trigger.
 
 Optional `SCHEMA_ENFORCED_MODELS` (comma-separated exact model IDs, empty by

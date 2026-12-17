@@ -163,6 +163,223 @@ var DOMAIN_PROFILES = deepFreezeDomainProfile_({
     },
     notePathPrefix: '',
   },
+  // Issue #733: business Drive sorted by function. Domains and descriptions
+  // from discussion #726; prefixes and `General` defaults from epic #727
+  // resolved question 4. `subLabels` is the fixed per-bucket list: off-list
+  // sub-labels are normalized to the bucket's `defaultSubLabel`. See
+  // docs/drive-ai-ingester-small-business-profile.md.
+  'small-business': {
+    name: 'small-business',
+    domains: [
+      {
+        folder: '01_Admin_Legal',
+        description:
+          'Licenses, permits, tax registration and exemption certificates, insurance, trademarks and signed agreements.',
+        compatibleSubLabelPrefixes: [
+          'admin/',
+          'legal/',
+          'license/',
+          'permit/',
+          'insurance/',
+        ],
+        subLabels: [
+          'Admin/General',
+          'Admin/Licenses-Permits',
+          'Admin/Tax-Registration',
+          'Admin/Insurance',
+          'Legal/Agreements',
+          'Legal/Trademarks',
+        ],
+        defaultSubLabel: 'Admin/General',
+        defaultSubfolder: 'General',
+      },
+      {
+        folder: '02_Finance',
+        description:
+          'Sales and payout statements, invoices issued, supply receipts, sales-tax returns and cost/pricing workbooks.',
+        compatibleSubLabelPrefixes: ['finance/', 'tax/', 'accounting/'],
+        subLabels: [
+          'Finance/General',
+          'Finance/Sales-Payouts',
+          'Finance/Invoices-Issued',
+          'Finance/Supply-Receipts',
+          'Finance/Sales-Tax',
+          'Finance/Pricing',
+        ],
+        defaultSubLabel: 'Finance/General',
+        defaultSubfolder: 'General',
+      },
+      {
+        folder: '03_Sales_Channels',
+        description:
+          'Retail partners, markets and events, custom orders and online sales.',
+        compatibleSubLabelPrefixes: [
+          'sales/',
+          'retail/',
+          'market/',
+          'order/',
+          'online/',
+        ],
+        subLabels: [
+          'Sales/General',
+          'Sales/Retail-Partners',
+          'Sales/Markets-Events',
+          'Sales/Custom-Orders',
+          'Sales/Online',
+        ],
+        defaultSubLabel: 'Sales/General',
+        defaultSubfolder: 'General',
+      },
+      {
+        folder: '04_Products_Operations',
+        description:
+          'Product/SKU list, recipes and production logs, specs, labels, supplier quotes and inventory counts.',
+        compatibleSubLabelPrefixes: [
+          'product/',
+          'operations/',
+          'production/',
+          'inventory/',
+          'supplier/',
+        ],
+        subLabels: [
+          'Operations/General',
+          'Operations/Products',
+          'Operations/Production-Logs',
+          'Operations/Specs-Labels',
+          'Operations/Supplier-Quotes',
+          'Operations/Inventory',
+        ],
+        defaultSubLabel: 'Operations/General',
+        defaultSubfolder: 'General',
+      },
+      {
+        folder: '05_Marketing_Brand',
+        description:
+          'Brand assets, print media, press, website, product photos and video.',
+        compatibleSubLabelPrefixes: [
+          'marketing/',
+          'brand/',
+          'media/',
+          'press/',
+          'web/',
+        ],
+        subLabels: [
+          'Marketing/General',
+          'Marketing/Brand-Assets',
+          'Marketing/Print',
+          'Marketing/Press',
+          'Marketing/Website',
+          'Marketing/Photo-Video',
+        ],
+        defaultSubLabel: 'Marketing/General',
+        defaultSubfolder: 'General',
+      },
+      {
+        folder: '06_People',
+        description: 'Hours, pay and contractor records.',
+        compatibleSubLabelPrefixes: [
+          'people/',
+          'payroll/',
+          'hr/',
+          'contractor/',
+        ],
+        subLabels: [
+          'People/General',
+          'People/Hours',
+          'People/Payroll',
+          'People/Contractors',
+        ],
+        defaultSubLabel: 'People/General',
+        defaultSubfolder: 'General',
+      },
+      {
+        folder: '07_Archive',
+        description: 'Closed partners, past seasons and superseded drafts.',
+        compatibleSubLabelPrefixes: ['archive/'],
+        subLabels: [
+          'Archive/General',
+          'Archive/Closed-Partners',
+          'Archive/Past-Seasons',
+          'Archive/Superseded',
+        ],
+        defaultSubLabel: 'Archive/General',
+        defaultSubfolder: 'General',
+      },
+    ],
+    // Default sub-labels (`<Bucket>/General`) are deliberately absent: they
+    // resolve through `defaultSubfolder` so every default use is counted.
+    subLabelFolderMap: {
+      'admin/licenses-permits': 'General',
+      'admin/tax-registration': 'General',
+      'admin/insurance': 'General',
+      'legal/agreements': 'General',
+      'legal/trademarks': 'General',
+      'finance/sales-payouts': 'General',
+      'finance/invoices-issued': 'General',
+      'finance/supply-receipts': 'General',
+      'finance/sales-tax': 'General',
+      'finance/pricing': 'General',
+      'sales/retail-partners': 'Retail_Partners',
+      'sales/markets-events': 'Markets_Events',
+      'sales/custom-orders': 'Custom_Orders',
+      'sales/online': 'Online',
+      'operations/products': 'General',
+      'operations/production-logs': 'General',
+      'operations/specs-labels': 'General',
+      'operations/supplier-quotes': 'General',
+      'operations/inventory': 'General',
+      'marketing/brand-assets': 'General',
+      'marketing/print': 'General',
+      'marketing/press': 'General',
+      'marketing/website': 'General',
+      'marketing/photo-video': 'General',
+      'people/hours': 'General',
+      'people/payroll': 'General',
+      'people/contractors': 'General',
+      'archive/closed-partners': 'General',
+      'archive/past-seasons': 'General',
+      'archive/superseded': 'General',
+    },
+    promptGuidance: {
+      rules: [
+        {
+          id: 'B1',
+          title: 'INVOICES ISSUED VS. RECEIVED',
+          text: "Invoices the business issued to its customers or partners go under '02_Finance' (sub-label 'Finance/Invoices-Issued'). Receipts and invoices received from suppliers for materials and supplies go under '02_Finance' (sub-label 'Finance/Supply-Receipts'). A supplier quote that has not been paid goes under '04_Products_Operations' (sub-label 'Operations/Supplier-Quotes').",
+        },
+        {
+          id: 'B2',
+          title: 'PARTNER STATEMENTS, PAYOUTS & SALES CHANNELS',
+          text: "Sales statements and payout reports from retail partners, markets or online platforms go under '02_Finance' (sub-label 'Finance/Sales-Payouts'). Other working documents for a sales channel go under '03_Sales_Channels': retail partner line sheets, wholesale orders and consignment lists ('Sales/Retail-Partners'), market and event applications and booth details ('Sales/Markets-Events'), custom or commissioned orders ('Sales/Custom-Orders') and online shop listings and settings ('Sales/Online').",
+        },
+        {
+          id: 'B3',
+          title: 'PERMITS, LICENSES, REGISTRATIONS & AGREEMENTS',
+          text: "Business licenses, permits, tax registrations, resale or exemption certificates, business insurance, trademarks and signed agreements (including partner and consignment agreements) go under '01_Admin_Legal'. Filed sales-tax returns go under '02_Finance' (sub-label 'Finance/Sales-Tax').",
+        },
+        {
+          id: 'B4',
+          title: 'PEOPLE & ARCHIVE',
+          text: "Labor hours, pay records and contractor paperwork go under '06_People'. Records for closed partners, past seasons and superseded drafts or guides go under '07_Archive'.",
+        },
+        {
+          id: 'B5',
+          title: 'FIXED SUB-LABELS',
+          text: "Choose subLabel only from the sub-labels listed for the chosen domain, spelled exactly as listed. If none fits, use that domain's '<Bucket>/General' sub-label. Never return null or invent a new sub-label.",
+        },
+        {
+          id: 'B6',
+          title: 'NOT A BUSINESS DOCUMENT',
+          text: 'If the document is clearly personal and not a business document, do not file it into any domain (and not into the archive): set canonicalDomain to "" and subLabel to "". It is then left in place unfiled.',
+        },
+      ],
+      example: {
+        canonicalDomain: '02_Finance',
+        subLabel: 'Finance/Invoices-Issued',
+      },
+    },
+    notePathPrefix: 'small-business/',
+  },
 })
 
 /**
@@ -247,6 +464,23 @@ function getDomainProfileDefaultSubfolders(profile) {
 }
 
 /**
+ * Fixed sub-label lists for domains that enumerate them (`subLabels`).
+ * Domains without a list (e.g. every household domain) are omitted, so an
+ * empty object means "free-text sub-labels".
+ * @param {object|string} profile - Profile object or name
+ * @returns {Object<string, string[]>} Fresh folder -> allowed sub-labels
+ */
+function getDomainProfileSubLabels(profile) {
+  var table = {}
+  domainProfileEntries_(profile).forEach(function (domain) {
+    if (Array.isArray(domain.subLabels)) {
+      table[domain.folder] = domain.subLabels.slice()
+    }
+  })
+  return table
+}
+
+/**
  * Final sub-folder fallback: the first domain's `defaultSubfolder`.
  * @param {object|string} profile - Profile object or name
  * @returns {string} Sub-folder name, or '' when the profile has no domains
@@ -293,6 +527,7 @@ var DomainProfileRegistry = Object.freeze({
   getDomainProfileCompatiblePrefixes: getDomainProfileCompatiblePrefixes,
   getDomainProfileDefaultSubLabels: getDomainProfileDefaultSubLabels,
   getDomainProfileDefaultSubfolders: getDomainProfileDefaultSubfolders,
+  getDomainProfileSubLabels: getDomainProfileSubLabels,
   getDomainProfileFallbackSubfolder: getDomainProfileFallbackSubfolder,
   getDomainProfileSubLabelFolderMap: getDomainProfileSubLabelFolderMap,
   getDomainProfileNotePathBase: getDomainProfileNotePathBase,

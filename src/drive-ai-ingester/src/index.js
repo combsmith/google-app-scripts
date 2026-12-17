@@ -1089,6 +1089,43 @@ function isSchemaEnforcedModel_(modelName, config) {
   return Array.isArray(allowlist) && allowlist.indexOf(modelName) !== -1
 }
 
+// ADR 0001: household keeps today's bare JSON domain array so its prompt stays
+// byte-identical (#730); every other profile lists each domain with its
+// description and, when enumerated, its fixed sub-labels (#733).
+const BARE_DOMAIN_LIST_PROFILE_ = 'household'
+
+/**
+ * Opening line(s) of the classifier prompt: the domains to choose from.
+ * @param {object} profile - Active domain profile
+ * @param {string[]} canonicalDomains - Active canonical domain folders
+ * @returns {string} Prompt prefix ending in a blank line
+ */
+function buildPromptDomainList_(profile, canonicalDomains) {
+  const intro =
+    'Analyze this document and determine its canonical domain out of'
+  if (profile.name === BARE_DOMAIN_LIST_PROFILE_) {
+    return intro + ': ' + JSON.stringify(canonicalDomains) + '.\n\n'
+  }
+  return (
+    intro +
+    ':\n' +
+    profile.domains
+      .map(
+        (domain) =>
+          '- ' +
+          domain.folder +
+          ': ' +
+          domain.description +
+          (Array.isArray(domain.subLabels)
+            ? ' Sub-labels: ' + domain.subLabels.join(', ') + '.'
+            : '') +
+          '\n'
+      )
+      .join('') +
+    '\n'
+  )
+}
+
 /**
  * Analyzes document text (and optional PDF/image binary via inlineData) with Gemini API.
  * @param {string} fileName - Document file name
@@ -1118,9 +1155,7 @@ function analyzeDocumentWithAi(fileName, fileText, config, services) {
   }
   const promptGuidance = profile.promptGuidance
   const prompt =
-    'Analyze this document and determine its canonical domain out of: ' +
-    JSON.stringify(config.canonicalDomains) +
-    '.\n\n' +
+    buildPromptDomainList_(profile, config.canonicalDomains) +
     'MANDATORY HYBRID TAG DECOMPOSITION RULE:\n' +
     "For every compound/hyphenated tag (e.g. 'smart-home', 'service-receipt', 'credit-card', 'cloud-server'), you MUST also include each individual word component ('smart', 'home', 'service', 'receipt', 'credit', 'card', 'cloud', 'server') in the tags array.\n\n" +
     promptGuidance.rules
@@ -1374,11 +1409,21 @@ function applyDualLayerTagsToDriveFile(file, metadata, services) {
  * @returns {string} Canonical subfolder name
  */
 function resolveIngesterSubfolderName(canonicalDomain, subLabel, config) {
+  return resolveIngesterSubfolder_(canonicalDomain, subLabel, config).subfolder
+}
+
+/**
+ * `resolveIngesterSubfolderName` plus `usedDefault`: true when no custom or
+ * built-in sub-label mapping matched, so the domain's default sub-folder (or
+ * the profile's final fallback) was used (#733 fallback-rate metric).
+ * @returns {{subfolder: string, usedDefault: boolean}}
+ */
+function resolveIngesterSubfolder_(canonicalDomain, subLabel, config) {
   if (config && config.domainProfileInvalid) {
     console.error(
       '[resolveIngesterSubfolderName] Invalid domain profile; cannot resolve subfolder'
     )
-    return ''
+    return { subfolder: '', usedDefault: false }
   }
   const registry = getDomainProfileRegistry_()
   const profile =
@@ -1391,20 +1436,22 @@ function resolveIngesterSubfolderName(canonicalDomain, subLabel, config) {
       normalized
     )
     if (customMatch) {
-      return customMatch
+      return { subfolder: customMatch, usedDefault: false }
     }
     const builtInMatch =
       registry.getDomainProfileSubLabelFolderMap(profile)[normalized]
     if (builtInMatch) {
-      return builtInMatch
+      return { subfolder: builtInMatch, usedDefault: false }
     }
   }
 
   const defaults = registry.getDomainProfileDefaultSubfolders(profile)
-  return (
-    defaults[canonicalDomain] ||
-    registry.getDomainProfileFallbackSubfolder(profile)
-  )
+  return {
+    subfolder:
+      defaults[canonicalDomain] ||
+      registry.getDomainProfileFallbackSubfolder(profile),
+    usedDefault: true,
+  }
 }
 
 /**
@@ -1775,12 +1822,54 @@ function isSubLabelCompatibleWithDomain_(domain, subLabel, config) {
 // logs to measure the invalid-classification rate.
 const INVALID_DOMAIN_LOG_PREFIX_ = '[invalid-domain]'
 
+/**
+ * Fixed sub-labels (#733): when the active profile enumerates sub-labels for
+ * `domain`, any off-list value (another spelling, "null", a non-string or
+ * another bucket's label) becomes the domain's default sub-label, and a listed
+ * one takes its canonical spelling. Sub-labels in the user's
+ * `customSublabelFolderMap` are kept. Domains without a list are unchanged.
+ */
+function normalizeSubLabelForDomain_(domain, subLabel, config) {
+  const registry = getDomainProfileRegistry_()
+  const profile = resolveConfigDomainProfile_(config)
+  const allowed = registry.getDomainProfileSubLabels(profile)[domain]
+  if (!allowed) return subLabel
+  const norm = typeof subLabel === 'string' ? subLabel.trim().toLowerCase() : ''
+  if (
+    norm &&
+    matchCustomSublabelFolderMap(config?.customSublabelFolderMap, norm)
+  ) {
+    return subLabel
+  }
+  return (
+    allowed.find((label) => label.toLowerCase() === norm) ||
+    registry.getDomainProfileDefaultSubLabels(profile)[domain]
+  )
+}
+
+function normalizeMetadataSubLabel_(metadata, config) {
+  const domain = metadata?.canonicalDomain
+  const allowedDomains = Array.isArray(config?.canonicalDomains)
+    ? config.canonicalDomains
+    : []
+  if (!domain || allowedDomains.indexOf(domain) === -1) return metadata
+  const nextSubLabel = normalizeSubLabelForDomain_(
+    domain,
+    metadata.subLabel,
+    config
+  )
+  return nextSubLabel === metadata.subLabel
+    ? metadata
+    : Object.assign({}, metadata, { subLabel: nextSubLabel })
+}
+
 function reconcileMetadataWithDirectDomain_(
   metadata,
   directDomainParent,
   config
 ) {
-  if (!directDomainParent || config?.domainProfileInvalid) return metadata
+  if (config?.domainProfileInvalid) return metadata
+  if (!directDomainParent) return normalizeMetadataSubLabel_(metadata, config)
   const targetDomain = resolveTargetDomainForFiling_(
     metadata,
     config,
@@ -1788,7 +1877,7 @@ function reconcileMetadataWithDirectDomain_(
   )
   if (!targetDomain) return metadata
   const subLabel = metadata?.subLabel || ''
-  const nextSubLabel = isSubLabelCompatibleWithDomain_(
+  const compatibleSubLabel = isSubLabelCompatibleWithDomain_(
     targetDomain,
     subLabel,
     config
@@ -1797,6 +1886,11 @@ function reconcileMetadataWithDirectDomain_(
     : getDomainProfileRegistry_().getDomainProfileDefaultSubLabels(
         resolveConfigDomainProfile_(config)
       )[targetDomain] || subLabel
+  const nextSubLabel = normalizeSubLabelForDomain_(
+    targetDomain,
+    compatibleSubLabel,
+    config
+  )
   if (metadata?.canonicalDomain === targetDomain && nextSubLabel === subLabel) {
     return metadata
   }
@@ -2013,6 +2107,52 @@ function applyOrPreviewAutoFileMove_(
   }
 }
 
+// Stable, greppable prefix (#733): count it per `profile=` in execution logs
+// to get the per-profile fallback rate (files filed through a default
+// sub-label or default sub-folder). Logging only; destinations are unchanged.
+const SUBFOLDER_FALLBACK_LOG_PREFIX_ = '[subfolder-fallback]'
+
+function logSubfolderFallback_(
+  domain,
+  subLabel,
+  resolution,
+  config,
+  fileLabel
+) {
+  const profile = resolveConfigDomainProfile_(config)
+  const defaultSubLabel =
+    getDomainProfileRegistry_().getDomainProfileDefaultSubLabels(profile)[
+      domain
+    ] || ''
+  const label = typeof subLabel === 'string' ? subLabel.trim() : ''
+  let via = ''
+  if (
+    defaultSubLabel &&
+    label.toLowerCase() === defaultSubLabel.toLowerCase()
+  ) {
+    via = 'default-sub-label'
+  } else if (resolution.usedDefault) {
+    via = 'default-subfolder'
+  }
+  if (!via) return
+  console.log(
+    SUBFOLDER_FALLBACK_LOG_PREFIX_ +
+      ' profile=' +
+      profile.name +
+      ' domain=' +
+      domain +
+      ' subLabel=' +
+      JSON.stringify(label) +
+      ' subfolder=' +
+      resolution.subfolder +
+      ' via=' +
+      via +
+      ' (file: ' +
+      fileLabel +
+      ')'
+  )
+}
+
 /**
  * If a file sits directly inside `config.inboxFolderName` (`00_Inbox`), Drive root, or a
  * canonical domain root (`01`–`07`), renames it to the canonical format (with `(v2)`
@@ -2062,11 +2202,12 @@ function autoFileInboxItem(file, metadata, config, services) {
   if (!targetDomain) {
     return { moved: false, reason: 'invalid-domain' }
   }
-  const targetSubfolder = resolveIngesterSubfolderName(
+  const subfolderResolution = resolveIngesterSubfolder_(
     targetDomain,
     effectiveMeta?.subLabel || '',
     config
   )
+  const targetSubfolder = subfolderResolution.subfolder
 
   const dryRun = Boolean(config?.cleanupDryRun)
   const destFolder = resolveAutoFileDestFolder_(
@@ -2097,6 +2238,13 @@ function autoFileInboxItem(file, metadata, config, services) {
     targetSubfolder,
     finalName,
     dryRun
+  )
+  logSubfolderFallback_(
+    targetDomain,
+    effectiveMeta?.subLabel,
+    subfolderResolution,
+    config,
+    baseInputName
   )
   Object.defineProperty(moveResult, 'metadata', {
     value: effectiveMeta,
