@@ -971,9 +971,9 @@ function resumeQuarantinedDriveTagging(fileId) {
 const DRIVE_INGESTER_PROFILE_KEY_PREFIX_ = 'DRIVE_INGESTER_PROFILE:'
 
 function profileMarkerKey_(config) {
-  const root = String(
-    config?.driveRootFolderId || config?.driveRootFolderName || ''
-  ).trim()
+  const root =
+    String(config?.driveRootFolderId || '').trim() ||
+    String(config?.driveRootFolderName || '').trim()
   return DRIVE_INGESTER_PROFILE_KEY_PREFIX_ + (root || 'MY_DRIVE')
 }
 

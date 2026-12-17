@@ -8174,6 +8174,15 @@ describe('dry-run-only first run after a profile switch (#734)', () => {
       expect(profileMarkerKey_(null)).toBe(KEY)
     })
 
+    test('whitespace-only root id falls back to the root name', () => {
+      expect(
+        profileMarkerKey_({
+          driveRootFolderId: '   ',
+          driveRootFolderName: ' Filing ',
+        })
+      ).toBe('DRIVE_INGESTER_PROFILE:Filing')
+    })
+
     test('household upgrade with no recorded profile is not a switch', () => {
       for (const domainProfile of ['household', undefined, '  ']) {
         const props = mkProps({})
