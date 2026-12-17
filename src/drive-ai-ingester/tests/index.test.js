@@ -1164,6 +1164,34 @@ describe('v2 ingester helpers: sanitization, Drive properties, inline binary, fo
     )
   })
 
+  test('reconcileMetadataWithDirectDomain_ leaves metadata untouched when domain profile is invalid', () => {
+    const metadata = { canonicalDomain: '02_Finance_Legal', subLabel: 'X/Y' }
+    expect(
+      require('../src/index.js').reconcileMetadataWithDirectDomain_(
+        metadata,
+        '06_Work_Career',
+        { domainProfileInvalid: true, canonicalDomains: ['06_Work_Career'] }
+      )
+    ).toBe(metadata)
+  })
+
+  test('analyzeDocumentWithAi fails closed on an unknown profile even without the invalid flag', () => {
+    const UrlFetchApp = { fetch: jest.fn() }
+    jest.spyOn(console, 'error').mockImplementation(() => {})
+    const res = analyzeDocumentWithAi(
+      'f',
+      't',
+      {
+        geminiApiKey: 'k',
+        domainProfile: 'no-such-profile',
+        canonicalDomains: ['a'],
+      },
+      { UrlFetchApp, Utilities: { sleep: jest.fn() } }
+    )
+    expect(res).toBeNull()
+    expect(UrlFetchApp.fetch).not.toHaveBeenCalled()
+  })
+
   test('resolveIngesterSubfolderName returns empty string when domain profile is invalid even without subLabel', () => {
     const errorSpy = jest.spyOn(console, 'error')
     const invalidConfig = {

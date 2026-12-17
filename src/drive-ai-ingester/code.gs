@@ -2972,9 +2972,9 @@ function analyzeDocumentWithAi(fileName, fileText, config, services) {
     return null
   }
   const registry = getDomainProfileRegistry_()
-  const profile = registry.getDomainProfile(config.domainProfile)
-  const activeProfile =
-    profile || registry.getDomainProfile(registry.DEFAULT_DOMAIN_PROFILE)
+  const activeProfile = registry.getDomainProfile(
+    config.domainProfile ?? registry.DEFAULT_DOMAIN_PROFILE
+  )
   if (!activeProfile) {
     console.error(
       '[analyzeDocumentWithAi] No valid profile found; cannot determine prompt guidance'
@@ -3628,6 +3628,7 @@ function isSubLabelCompatibleWithDomain_(domain, subLabel, config) {
   if (matchCustomSublabelFolderMap(config?.customSublabelFolderMap, norm)) {
     return true
   }
+  if (config?.domainProfileInvalid) return false
   const prefixes =
     getDomainProfileRegistry_().getDomainProfileCompatiblePrefixes(
       resolveConfigDomainProfile_(config)
@@ -3644,7 +3645,7 @@ function reconcileMetadataWithDirectDomain_(
   directDomainParent,
   config
 ) {
-  if (!directDomainParent) return metadata
+  if (!directDomainParent || config?.domainProfileInvalid) return metadata
   const targetDomain = resolveTargetDomainForFiling_(
     metadata,
     config,
