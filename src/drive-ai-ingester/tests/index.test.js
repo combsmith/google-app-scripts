@@ -15,6 +15,7 @@ const {
   parseRetryDelayMs,
   getNotePathForDomain,
   formatDriveIngestionEntry,
+  getReconciliationTables_,
 } = require('../src/index')
 
 const MimeType = { GOOGLE_DOCS: 'gdoc', PLAIN_TEXT: 'text/plain' }
@@ -223,6 +224,36 @@ describe('analyzeDocumentWithAi', () => {
     })
     expect(res).toBeNull()
     expect(fetch).toHaveBeenCalledTimes(3)
+  })
+
+  test('returns null when config has invalid domain profile', () => {
+    const errorSpy = jest.spyOn(console, 'error')
+    const invalidConfig = {
+      canonicalDomains: ['01_Household'],
+      geminiApiKey: 'k',
+      domainProfile: 'invalid-profile-name',
+      domainProfileInvalid: true,
+    }
+    const res = analyzeDocumentWithAi('f', 't', invalidConfig, {
+      UrlFetchApp: { fetch: jest.fn() },
+      Utilities: { sleep: jest.fn() },
+    })
+    expect(res).toBeNull()
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringContaining('[analyzeDocumentWithAi]')
+    )
+  })
+
+  test('returns null when config is null', () => {
+    const errorSpy = jest.spyOn(console, 'error')
+    const res = analyzeDocumentWithAi('f', 't', null, {
+      UrlFetchApp: { fetch: jest.fn() },
+      Utilities: { sleep: jest.fn() },
+    })
+    expect(res).toBeNull()
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringContaining('[analyzeDocumentWithAi]')
+    )
   })
 })
 
@@ -1114,6 +1145,67 @@ describe('v2 ingester helpers: sanitization, Drive properties, inline binary, fo
         { Utilities: { formatDate: () => '2026-10-05' } }
       )
     ).toBe('2026-10-05 - Household - Hardware Receipt.jpg')
+  })
+
+  test('resolveIngesterSubfolderName returns empty string when domain profile is invalid', () => {
+    const errorSpy = jest.spyOn(console, 'error')
+    const invalidConfig = {
+      domainProfile: 'invalid-profile-name',
+      domainProfileInvalid: true,
+    }
+    const result = resolveIngesterSubfolderName(
+      '05_Tech_Infrastructure',
+      'Tech/Alerts',
+      invalidConfig
+    )
+    expect(result).toBe('')
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringContaining('[resolveIngesterSubfolderName]')
+    )
+  })
+
+  test('reconcileMetadataWithDirectDomain_ leaves metadata untouched when domain profile is invalid', () => {
+    const metadata = { canonicalDomain: '02_Finance_Legal', subLabel: 'X/Y' }
+    expect(
+      require('../src/index.js').reconcileMetadataWithDirectDomain_(
+        metadata,
+        '06_Work_Career',
+        { domainProfileInvalid: true, canonicalDomains: ['06_Work_Career'] }
+      )
+    ).toBe(metadata)
+  })
+
+  test('analyzeDocumentWithAi fails closed on an unknown profile even without the invalid flag', () => {
+    const UrlFetchApp = { fetch: jest.fn() }
+    jest.spyOn(console, 'error').mockImplementation(() => {})
+    const res = analyzeDocumentWithAi(
+      'f',
+      't',
+      {
+        geminiApiKey: 'k',
+        domainProfile: 'no-such-profile',
+        canonicalDomains: ['a'],
+      },
+      { UrlFetchApp, Utilities: { sleep: jest.fn() } }
+    )
+    expect(res).toBeNull()
+    expect(UrlFetchApp.fetch).not.toHaveBeenCalled()
+  })
+
+  test('resolveIngesterSubfolderName returns empty string when domain profile is invalid even without subLabel', () => {
+    const errorSpy = jest.spyOn(console, 'error')
+    const invalidConfig = {
+      domainProfileInvalid: true,
+    }
+    const result = resolveIngesterSubfolderName(
+      '06_Work_Career',
+      '',
+      invalidConfig
+    )
+    expect(result).toBe('')
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringContaining('[resolveIngesterSubfolderName]')
+    )
   })
 
   test('autoFileInboxItem skips files outside 00_Inbox and renames/moves Inbox files with (v2) collision safety', () => {
@@ -7625,6 +7717,50 @@ describe('optional responseSchema for allowlisted models (#736)', () => {
       }
     })
 
+    test('schema builder uses an explicitly passed profile', () => {
+      const custom = { domains: [{ folder: 'Alpha' }, { folder: 'Beta' }] }
+      const schema = mod.buildGeminiResponseSchema_(custom)
+      expect(schema.properties.canonicalDomain.enum).toEqual(['Alpha', 'Beta'])
+    })
+
+    test('analyzeDocumentWithAi sends the selected profile domains in the request schema enum', () => {
+      // This test verifies the caller (analyzeDocumentWithAi) passes the selected
+      // profile to the schema builder, ensuring the request uses the profile's
+      // domains rather than a default. It mocks registry resolution for a synthetic
+      // profile and asserts the captured Gemini request schema enum reflects that profile.
+      const household = registry.getDomainProfile(
+        registry.DEFAULT_DOMAIN_PROFILE
+      )
+      const synthetic = {
+        ...household,
+        domains: [{ folder: 'Alpha' }, { folder: 'Beta' }],
+      }
+      const original = registry.getDomainProfile
+      jest
+        .spyOn(registry, 'getDomainProfile')
+        .mockImplementation((n) =>
+          n === 'synthetic' ? synthetic : original(n)
+        )
+      const rec = recordingFetch(failAll)
+      mod.analyzeDocumentWithAi(
+        'doc.txt',
+        'synthetic text',
+        {
+          domainProfile: 'synthetic',
+          canonicalDomains: ['Alpha', 'Beta'],
+          geminiModels: ['gemini-2.5-flash'],
+          geminiApiKey: 'k',
+          schemaEnforcedModels: ['gemini-2.5-flash'],
+        },
+        { UrlFetchApp: rec.UrlFetchApp, Utilities: { sleep: jest.fn() } }
+      )
+      expect(rec.calls).toHaveLength(1)
+      const body = JSON.parse(rec.calls[0].options.payload)
+      expect(
+        body.generationConfig.responseSchema.properties.canonicalDomain.enum
+      ).toEqual(['Alpha', 'Beta'])
+    })
+
     test('allowlist match is exact, never inferred from the model name', () => {
       const cfg = { schemaEnforcedModels: ['gemini-2.5-flash'] }
       expect(mod.isSchemaEnforcedModel_('gemini-2.5-flash', cfg)).toBe(true)
@@ -7755,6 +7891,234 @@ describe('optional responseSchema for allowlisted models (#736)', () => {
       expect(JSON.parse(calls[1].options.payload)).toEqual({
         contents: JSON.parse(calls[0].options.payload).contents,
       })
+    })
+  })
+})
+
+describe('domain profile binding (issue #732)', () => {
+  const { getDriveIngesterConfig } = require('../config.gs')
+  const registry = require('../domain-profiles.gs')
+  const HOUSEHOLD_DOMAINS = registry.getDomainProfileFolders('household')
+  const originalProps = global.PropertiesService
+  const withProps = (values) => {
+    global.PropertiesService = {
+      getScriptProperties: () => ({
+        getProperty: (k) =>
+          Object.prototype.hasOwnProperty.call(values, k) ? values[k] : null,
+      }),
+    }
+  }
+  const BUSINESS = {
+    name: 'business',
+    domains: [{ folder: 'A_Ops' }, { folder: 'B_Sales' }],
+    notePathPrefix: 'business/',
+  }
+
+  beforeEach(() => {
+    jest.spyOn(console, 'warn').mockImplementation(() => {})
+    jest.spyOn(console, 'error').mockImplementation(() => {})
+  })
+  afterEach(() => {
+    jest.restoreAllMocks()
+    global.PropertiesService = originalProps
+  })
+
+  describe('config.gs profile resolution', () => {
+    test('defaults to household when DOMAIN_PROFILE is unset or blank', () => {
+      for (const value of [null, '', '   ']) {
+        withProps({ DOMAIN_PROFILE: value })
+        const config = getDriveIngesterConfig()
+        expect(config.domainProfile).toBe('household')
+        expect(config.domainProfileInvalid).toBe(false)
+        expect(config.canonicalDomains).toStrictEqual(HOUSEHOLD_DOMAINS)
+      }
+      expect(console.error).not.toHaveBeenCalled()
+    })
+
+    test('DOMAIN_PROFILE property selects the profile (trimmed)', () => {
+      withProps({ DOMAIN_PROFILE: '  household ' })
+      const config = getDriveIngesterConfig()
+      expect(config.domainProfile).toBe('household')
+      expect(config.domainProfileInvalid).toBe(false)
+      expect(config.canonicalDomains).toStrictEqual(HOUSEHOLD_DOMAINS)
+    })
+
+    test('unknown DOMAIN_PROFILE fails closed with [invalid-profile]', () => {
+      withProps({ DOMAIN_PROFILE: 'no-such-profile' })
+      const config = getDriveIngesterConfig()
+      expect(config.domainProfile).toBe('no-such-profile')
+      expect(config.domainProfileInvalid).toBe(true)
+      expect(config.canonicalDomains).toStrictEqual([])
+      expect(console.error).toHaveBeenCalledWith(
+        expect.stringContaining('[invalid-profile]')
+      )
+    })
+  })
+
+  for (const [label, load] of [
+    ['src/index.js', () => require('../src/index')],
+    ['code.gs', () => require('../code.gs')],
+  ]) {
+    describe(label + ' getNotePathForDomain profile namespacing', () => {
+      const { getNotePathForDomain } = load()
+
+      test('household paths are unchanged with no, named, or object profile', () => {
+        for (const profile of [
+          undefined,
+          null,
+          'household',
+          registry.getDomainProfile('household'),
+        ]) {
+          expect(
+            getNotePathForDomain(
+              '03_Vehicles',
+              '',
+              '2026-10-15',
+              'index',
+              profile
+            )
+          ).toBe('03_Vehicles/index.md')
+          expect(
+            getNotePathForDomain(
+              '03_Vehicles',
+              '',
+              '2026-10-15',
+              'quarterly',
+              profile
+            )
+          ).toBe('03_Vehicles/activity/2026-Q4.md')
+          expect(
+            getNotePathForDomain(
+              '03_Vehicles',
+              '',
+              '2026-10-15',
+              'monthly',
+              profile
+            )
+          ).toBe('03_Vehicles/activity/2026-10.md')
+        }
+      })
+
+      test('non-household profile namespaces index and shard paths', () => {
+        expect(
+          getNotePathForDomain('A_Ops', '', '2026-10-15', 'index', BUSINESS)
+        ).toBe('business/A_Ops/index.md')
+        expect(
+          getNotePathForDomain('A_Ops', '', '2026-10-15', 'quarterly', BUSINESS)
+        ).toBe('business/A_Ops/activity/2026-Q4.md')
+        expect(
+          getNotePathForDomain('B_Sales', '', '2026-10-15', 'monthly', BUSINESS)
+        ).toBe('business/B_Sales/activity/2026-10.md')
+        expect(
+          getNotePathForDomain('A_Ops', '', 'bad-date', 'quarterly', BUSINESS)
+        ).toBe('business/A_Ops/index.md')
+        expect(
+          getNotePathForDomain(
+            '03_Vehicles',
+            '',
+            '2026-10-15',
+            'index',
+            BUSINESS
+          )
+        ).toBeNull()
+      })
+
+      test('unknown profile name fails closed with [invalid-profile]', () => {
+        expect(
+          getNotePathForDomain(
+            '03_Vehicles',
+            '',
+            '2026-10-15',
+            'quarterly',
+            'no-such-profile'
+          )
+        ).toBeNull()
+        expect(console.warn).toHaveBeenCalledWith(
+          expect.stringContaining('[invalid-profile]')
+        )
+      })
+    })
+  }
+
+  describe('getReconciliationTables_', () => {
+    test('returns reconciliation tables for household config', () => {
+      const householdConfig = { domainProfile: 'household' }
+      const tables = getReconciliationTables_(householdConfig)
+      expect(tables).toHaveProperty('INGESTER_SUBLABEL_FOLDER_MAP')
+      expect(tables).toHaveProperty('DOMAIN_COMPATIBLE_SUBLABEL_PREFIXES_')
+      expect(tables).toHaveProperty('DOMAIN_DEFAULT_SUBLABEL_')
+      expect(
+        Object.keys(tables.INGESTER_SUBLABEL_FOLDER_MAP).length
+      ).toBeGreaterThan(0)
+    })
+
+    test('returns reconciliation tables for business config', () => {
+      const businessConfig = { domainProfile: 'business' }
+      const tables = getReconciliationTables_(businessConfig)
+      expect(tables).toHaveProperty('INGESTER_SUBLABEL_FOLDER_MAP')
+      expect(tables).toHaveProperty('DOMAIN_COMPATIBLE_SUBLABEL_PREFIXES_')
+      expect(tables).toHaveProperty('DOMAIN_DEFAULT_SUBLABEL_')
+    })
+
+    test('defaults to household for invalid profile config', () => {
+      const invalidConfig = {
+        domainProfile: 'no-such-profile',
+        domainProfileInvalid: true,
+      }
+      const tables = getReconciliationTables_(invalidConfig)
+      expect(tables).toHaveProperty('INGESTER_SUBLABEL_FOLDER_MAP')
+      expect(
+        Object.keys(tables.INGESTER_SUBLABEL_FOLDER_MAP).length
+      ).toBeGreaterThan(0)
+    })
+
+    test('defaults to household when config is null', () => {
+      const tables = getReconciliationTables_(null)
+      expect(tables).toHaveProperty('INGESTER_SUBLABEL_FOLDER_MAP')
+      expect(
+        Object.keys(tables.INGESTER_SUBLABEL_FOLDER_MAP).length
+      ).toBeGreaterThan(0)
+    })
+  })
+
+  describe('code.gs entry points fail closed on an invalid profile', () => {
+    const gas = require('../code.gs')
+    const invalidConfig = {
+      geminiApiKey: 'key',
+      domainProfile: 'no-such-profile',
+      domainProfileInvalid: true,
+      canonicalDomains: [],
+    }
+    const originalConfig = global.getDriveIngesterConfig
+    const originalLock = global.LockService
+    let tryLock
+    beforeEach(() => {
+      jest.spyOn(console, 'log').mockImplementation(() => {})
+      tryLock = jest.fn(() => true)
+      global.LockService = {
+        getScriptLock: () => ({ tryLock, releaseLock: jest.fn() }),
+      }
+      global.getDriveIngesterConfig = () => invalidConfig
+    })
+    afterEach(() => {
+      global.getDriveIngesterConfig = originalConfig
+      global.LockService = originalLock
+    })
+
+    test('processDriveFilesWithAiIngester files nothing', () => {
+      expect(gas.processDriveFilesWithAiIngester()).toBeUndefined()
+      expect(tryLock).not.toHaveBeenCalled()
+      expect(console.error).toHaveBeenCalledWith(
+        expect.stringContaining('[invalid-profile]')
+      )
+    })
+
+    test('resumeQuarantinedDriveTagging files nothing', () => {
+      expect(gas.resumeQuarantinedDriveTagging('g-1')).toBe(0)
+      expect(tryLock).not.toHaveBeenCalled()
+      expect(console.error).toHaveBeenCalledWith(
+        expect.stringContaining('[invalid-profile]')
+      )
     })
   })
 })

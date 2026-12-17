@@ -85,9 +85,19 @@ function getDomainProfileRegistry_() {
   return DOMAIN_PROFILE_REGISTRY_NODE_
 }
 
+/** Profile for `config.domainProfile`, else the registry default. */
+function resolveConfigDomainProfile_(config) {
+  return (
+    (config &&
+      getDomainProfileRegistry_().getDomainProfile(config.domainProfile)) ||
+    getActiveDomainProfile_()
+  )
+}
+
 /**
- * The taxonomy profile the ingester runs with. Always the registry default
- * (`household`) until per-root profile binding lands.
+ * The registry default taxonomy profile (`household`). Callers that hold a
+ * config pass its resolved `domainProfile` explicitly where supported (e.g.
+ * `getNotePathForDomain`).
  * @returns {object} Frozen domain profile from domain-profiles.gs
  */
 function getActiveDomainProfile_() {
@@ -1040,9 +1050,10 @@ function buildGeminiInlinePart_(file, services) {
  * `canonicalDomain` enum is the active domain profile's folder list, so a
  * schema-honoring model cannot return an off-list domain. Post-hoc
  * validation still applies to every response.
+ * @param {object} [profile] - Domain profile; defaults to the household profile
  * @returns {object} Fresh OpenAPI-subset schema object
  */
-function buildGeminiResponseSchema_() {
+function buildGeminiResponseSchema_(profile) {
   const stringList = () => ({ type: 'ARRAY', items: { type: 'STRING' } })
   return {
     type: 'OBJECT',
@@ -1050,7 +1061,7 @@ function buildGeminiResponseSchema_() {
       canonicalDomain: {
         type: 'STRING',
         enum: getDomainProfileRegistry_().getDomainProfileDomainEnum(
-          getActiveDomainProfile_()
+          profile || getActiveDomainProfile_()
         ),
       },
       subLabel: { type: 'STRING' },
@@ -1089,7 +1100,23 @@ function isSchemaEnforcedModel_(modelName, config) {
 function analyzeDocumentWithAi(fileName, fileText, config, services) {
   const { UrlFetchApp, Utilities } = services
   const folderPath = services?.folderPath || ''
-  const promptGuidance = getActiveDomainProfile_().promptGuidance
+  if (!config || config.domainProfileInvalid) {
+    console.error(
+      '[analyzeDocumentWithAi] Invalid domain profile; cannot determine prompt guidance'
+    )
+    return null
+  }
+  const registry = getDomainProfileRegistry_()
+  const profile = registry.getDomainProfile(
+    config.domainProfile ?? registry.DEFAULT_DOMAIN_PROFILE
+  )
+  if (!profile) {
+    console.error(
+      '[analyzeDocumentWithAi] Unknown domain profile; cannot determine prompt guidance'
+    )
+    return null
+  }
+  const promptGuidance = profile.promptGuidance
   const prompt =
     'Analyze this document and determine its canonical domain out of: ' +
     JSON.stringify(config.canonicalDomains) +
@@ -1177,7 +1204,7 @@ function analyzeDocumentWithAi(fileName, fileText, config, services) {
           contents: payload.contents,
           generationConfig: {
             responseMimeType: 'application/json',
-            responseSchema: buildGeminiResponseSchema_(),
+            responseSchema: buildGeminiResponseSchema_(profile),
           },
         })
       }
@@ -1347,8 +1374,16 @@ function applyDualLayerTagsToDriveFile(file, metadata, services) {
  * @returns {string} Canonical subfolder name
  */
 function resolveIngesterSubfolderName(canonicalDomain, subLabel, config) {
+  if (config && config.domainProfileInvalid) {
+    console.error(
+      '[resolveIngesterSubfolderName] Invalid domain profile; cannot resolve subfolder'
+    )
+    return ''
+  }
   const registry = getDomainProfileRegistry_()
-  const profile = getActiveDomainProfile_()
+  const profile =
+    (config && registry.getDomainProfile(config.domainProfile)) ||
+    registry.getDomainProfile(registry.DEFAULT_DOMAIN_PROFILE)
   if (subLabel && typeof subLabel === 'string') {
     const normalized = subLabel.trim().toLowerCase()
     const customMatch = matchCustomSublabelFolderMap(
@@ -1728,9 +1763,10 @@ function isSubLabelCompatibleWithDomain_(domain, subLabel, config) {
   if (matchCustomSublabelFolderMap(config?.customSublabelFolderMap, norm)) {
     return true
   }
+  if (config?.domainProfileInvalid) return false
   const prefixes =
     getDomainProfileRegistry_().getDomainProfileCompatiblePrefixes(
-      getActiveDomainProfile_()
+      resolveConfigDomainProfile_(config)
     )[domain] || []
   return prefixes.some((p) => norm.startsWith(p))
 }
@@ -1744,7 +1780,7 @@ function reconcileMetadataWithDirectDomain_(
   directDomainParent,
   config
 ) {
-  if (!directDomainParent) return metadata
+  if (!directDomainParent || config?.domainProfileInvalid) return metadata
   const targetDomain = resolveTargetDomainForFiling_(
     metadata,
     config,
@@ -1759,7 +1795,7 @@ function reconcileMetadataWithDirectDomain_(
   )
     ? subLabel
     : getDomainProfileRegistry_().getDomainProfileDefaultSubLabels(
-        getActiveDomainProfile_()
+        resolveConfigDomainProfile_(config)
       )[targetDomain] || subLabel
   if (metadata?.canonicalDomain === targetDomain && nextSubLabel === subLabel) {
     return metadata
@@ -2128,18 +2164,45 @@ function noteLogShardSuffix_(entryDate, mode) {
  * base path comes from the active domain profile (domain-profiles.gs).
  * Supports explicit `shardingMode` ('quarterly'/'monthly') or the `NOTE_LOG_SHARDING`
  * Script Property so entries route to `<domain>/activity/<shard>.md`.
+ * Paths carry the profile's `notePathPrefix`: `''` for `household` (bare
+ * `<domain>/...`), `'<profile>/'` for any other profile (ADR 0001 decision 4).
  *
  * @param {string} domain - Canonical domain identifier (e.g., '01_Household')
  * @param {string} [_subLabel] - Sub-label for additional context (unused)
  * @param {string|Date} [dateStr] - YYYY-MM-DD date string or Date for sharding
  * @param {string} [shardingMode] - Explicit 'quarterly', 'monthly', or 'index'
- * @returns {string|null} Path to markdown file, or null (with an `[getNotePathForDomain]` warning) if domain not found
+ * @param {string|object|null} [profile] - Active profile name or object (config
+ *   `domainProfile`); defaults to the registry default (`household`)
+ * @returns {string|null} Path to markdown file, or null (with a warning) if the
+ *   domain is not in the profile or the profile name is unknown
  */
-function getNotePathForDomain(domain, _subLabel, dateStr, shardingMode) {
-  const base = getDomainProfileRegistry_().getDomainProfileNotePathBase(
-    getActiveDomainProfile_(),
-    domain
-  )
+function getNotePathForDomain(
+  domain,
+  _subLabel,
+  dateStr,
+  shardingMode,
+  profile
+) {
+  const registry = getDomainProfileRegistry_()
+  const activeProfile =
+    profile === undefined || profile === null
+      ? getActiveDomainProfile_()
+      : typeof profile === 'string'
+        ? registry.getDomainProfile(profile)
+        : profile
+  if (!activeProfile) {
+    const profileDesc =
+      typeof profile === 'object'
+        ? profile.name || '[invalid profile object]'
+        : String(profile)
+    console.warn(
+      '[invalid-profile] [getNotePathForDomain] Unknown domain profile "' +
+        profileDesc +
+        '"; skipping note append.'
+    )
+    return null
+  }
+  const base = registry.getDomainProfileNotePathBase(activeProfile, domain)
   if (!base) {
     console.warn(
       '[getNotePathForDomain]' +
@@ -2167,7 +2230,15 @@ function getNotePathForDomain(domain, _subLabel, dateStr, shardingMode) {
   }
   if (mode === 'quarterly' || mode === 'monthly') {
     const suffix = noteLogShardSuffix_(dateStr, mode)
-    if (suffix) return domain + '/activity/' + suffix + '.md'
+    if (suffix) {
+      return (
+        (activeProfile?.notePathPrefix || '') +
+        domain +
+        '/activity/' +
+        suffix +
+        '.md'
+      )
+    }
   }
   return base
 }
@@ -3288,6 +3359,9 @@ if (typeof module !== 'undefined' && module.exports) {
     isInCanonicalFolderTree_,
     // Read-only (frozen deep-copy) table exports for the household golden
     // snapshot oracle (#730); mutating them cannot affect resolver behaviour.
+    // These are intentionally using the default household profile for golden
+    // snapshot verification; tests can use getReconciliationTables_ to get
+    // tables for other profiles if needed.
     INGESTER_SUBLABEL_FOLDER_MAP: deepFreeze(
       getDomainProfileRegistry_().getDomainProfileSubLabelFolderMap(
         getActiveDomainProfile_()
@@ -3303,5 +3377,28 @@ if (typeof module !== 'undefined' && module.exports) {
         getActiveDomainProfile_()
       )
     ),
+    // Factory function to get reconciliation tables for any profile, respecting config
+    getReconciliationTables_: function (config) {
+      const selectedProfile = resolveConfigDomainProfile_(config)
+      if (!selectedProfile) {
+        console.error(
+          '[getReconciliationTables_] No valid profile found; cannot resolve reconciliation tables'
+        )
+        return {
+          INGESTER_SUBLABEL_FOLDER_MAP: {},
+          DOMAIN_COMPATIBLE_SUBLABEL_PREFIXES_: {},
+          DOMAIN_DEFAULT_SUBLABEL_: {},
+        }
+      }
+      const registry = getDomainProfileRegistry_()
+      return {
+        INGESTER_SUBLABEL_FOLDER_MAP:
+          registry.getDomainProfileSubLabelFolderMap(selectedProfile) || {},
+        DOMAIN_COMPATIBLE_SUBLABEL_PREFIXES_:
+          registry.getDomainProfileCompatiblePrefixes(selectedProfile) || {},
+        DOMAIN_DEFAULT_SUBLABEL_:
+          registry.getDomainProfileDefaultSubLabels(selectedProfile) || {},
+      }
+    },
   }
 }
