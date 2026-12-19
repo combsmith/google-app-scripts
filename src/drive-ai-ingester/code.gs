@@ -1886,6 +1886,17 @@ function processDriveFilesWithAiIngester() {
         )
           ? 1
           : 0
+        // Also check if the main tree scan completed during the dry-run.
+        // If the scan iterator has more files and we stopped due to budget limits,
+        // the full sweep is not yet previewed, so the next run stays dry-run-only.
+        if (
+          !remainingPendingCount &&
+          config.cleanupDryRun &&
+          files &&
+          files.hasNext()
+        ) {
+          remainingPendingCount = 1
+        }
       } catch (e) {
         console.warn(
           '[processDriveFilesWithAiIngester] Could not read pending preview cursor for profile recording: ' +
