@@ -3219,7 +3219,8 @@ function profileMarkerKey_(config) {
 
 /**
  * Compares the resolved profile with the one last applied to this root. An
- * unreadable marker fails safe: it counts as a switch.
+ * unreadable marker fails safe: it counts as a switch. If the root changes,
+ * any existing marker at a different root key counts as a switch (#734).
  * @returns {{key: string, previousProfile: string, currentProfile: string, switched: boolean}}
  */
 function detectProfileSwitch_(props, config) {
@@ -3228,9 +3229,33 @@ function detectProfileSwitch_(props, config) {
     String(config?.domainProfile || '').trim() || defaultProfile
   const key = profileMarkerKey_(config)
   let previousProfile
+  let rootChanged = false
   try {
     previousProfile =
       String(props.getProperty(key) || '').trim() || defaultProfile
+    if (previousProfile === defaultProfile) {
+      try {
+        const allProps = props.getProperties ? props.getProperties() : {}
+        for (const propKey in allProps) {
+          if (
+            propKey.startsWith(DRIVE_INGESTER_PROFILE_KEY_PREFIX_) &&
+            propKey !== key
+          ) {
+            const otherProfile = String(allProps[propKey] || '').trim()
+            if (otherProfile && otherProfile !== defaultProfile) {
+              rootChanged = true
+              previousProfile = otherProfile
+              break
+            }
+          }
+        }
+      } catch (e) {
+        console.warn(
+          '[profile-switch] Could not check for root change; unreadable: ' +
+            e.message
+        )
+      }
+    }
   } catch (e) {
     console.warn(
       '[profile-switch] Could not read last-applied profile "' +
@@ -3244,7 +3269,7 @@ function detectProfileSwitch_(props, config) {
     key: key,
     previousProfile: previousProfile,
     currentProfile: currentProfile,
-    switched: previousProfile !== currentProfile,
+    switched: previousProfile !== currentProfile || rootChanged,
   }
 }
 
@@ -3276,15 +3301,36 @@ function applyProfileSwitchDryRun_(props, config) {
 /**
  * Records the profile applied by a completed switch run, so only the first
  * run after a switch is dry-run-only. The default profile clears the marker.
+ * To prevent live processing of never-previewed pending files after a
+ * budget-limited dry-run, only record if there are no pending files left (#734).
  */
-function recordAppliedProfile_(props, profileSwitch) {
+function recordAppliedProfile_(props, profileSwitch, pendingFileCount) {
   if (!profileSwitch?.switched) return
+  const hasPendingFiles = pendingFileCount && pendingFileCount > 0
+  if (hasPendingFiles) {
+    console.warn(
+      '[profile-switch] Profile switch run is complete, but ' +
+        pendingFileCount +
+        ' pending files remain unreviewed in dry-run mode. The next run will stay dry-run-only to preview all pending changes.'
+    )
+    return
+  }
   try {
-    if (
-      profileSwitch.currentProfile ===
-      getDomainProfileRegistry_().DEFAULT_DOMAIN_PROFILE
-    ) {
+    const defaultProfile = getDomainProfileRegistry_().DEFAULT_DOMAIN_PROFILE
+    if (profileSwitch.currentProfile === defaultProfile) {
       props.deleteProperty(profileSwitch.key)
+      try {
+        const allProps = props.getProperties ? props.getProperties() : {}
+        for (const propKey in allProps) {
+          if (propKey.startsWith(DRIVE_INGESTER_PROFILE_KEY_PREFIX_)) {
+            props.deleteProperty(propKey)
+          }
+        }
+      } catch (e) {
+        console.warn(
+          '[profile-switch] Could not clean up other root markers: ' + e.message
+        )
+      }
     } else {
       props.setProperty(profileSwitch.key, profileSwitch.currentProfile)
     }
