@@ -8122,3 +8122,587 @@ describe('domain profile binding (issue #732)', () => {
     })
   })
 })
+
+describe('dry-run-only first run after a profile switch (#734)', () => {
+  const impls = {
+    'src/index.js': require('../src/index'),
+    'code.gs': require('../code.gs'),
+  }
+  const KEY = 'DRIVE_INGESTER_PROFILE:MY_DRIVE'
+  const mkProps = (initial) => {
+    const store = Object.assign({}, initial)
+    return {
+      store,
+      getProperty: jest.fn((k) =>
+        Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null
+      ),
+      setProperty: jest.fn((k, v) => {
+        store[k] = String(v)
+      }),
+      deleteProperty: jest.fn((k) => {
+        delete store[k]
+      }),
+    }
+  }
+
+  beforeEach(() => {
+    jest.spyOn(console, 'log').mockImplementation(() => {})
+    jest.spyOn(console, 'warn').mockImplementation(() => {})
+    jest.spyOn(console, 'error').mockImplementation(() => {})
+  })
+  afterEach(() => jest.restoreAllMocks())
+
+  describe.each(Object.keys(impls))('%s', (name) => {
+    const {
+      profileMarkerKey_,
+      detectProfileSwitch_,
+      applyProfileSwitchDryRun_,
+      recordAppliedProfile_,
+    } = impls[name]
+
+    test('marker key is one short key per root (id, then name, then My Drive)', () => {
+      expect(profileMarkerKey_({ driveRootFolderId: ' root-id ' })).toBe(
+        'DRIVE_INGESTER_PROFILE:root-id'
+      )
+      expect(
+        profileMarkerKey_({
+          driveRootFolderId: '',
+          driveRootFolderName: 'Filing',
+        })
+      ).toBe('DRIVE_INGESTER_PROFILE:Filing')
+      expect(profileMarkerKey_({})).toBe(KEY)
+      expect(profileMarkerKey_(null)).toBe(KEY)
+    })
+
+    test('whitespace-only root id falls back to the root name', () => {
+      expect(
+        profileMarkerKey_({
+          driveRootFolderId: '   ',
+          driveRootFolderName: ' Filing ',
+        })
+      ).toBe('DRIVE_INGESTER_PROFILE:Filing')
+    })
+
+    test('household upgrade with no recorded profile is not a switch', () => {
+      for (const domainProfile of ['household', undefined, '  ']) {
+        const props = mkProps({})
+        const state = detectProfileSwitch_(props, { domainProfile })
+        expect(state).toEqual({
+          key: KEY,
+          previousProfile: 'household',
+          currentProfile: 'household',
+          switched: false,
+        })
+      }
+    })
+
+    test('no recorded profile and a non-household profile is a switch', () => {
+      const state = detectProfileSwitch_(mkProps({}), {
+        domainProfile: 'business',
+      })
+      expect(state.switched).toBe(true)
+      expect(state.previousProfile).toBe('household')
+      expect(state.currentProfile).toBe('business')
+    })
+
+    test('recorded profile differing from the resolved one is a switch', () => {
+      const props = mkProps({ [KEY]: ' business ' })
+      const state = detectProfileSwitch_(props, { domainProfile: 'household' })
+      expect(state.switched).toBe(true)
+      expect(state.previousProfile).toBe('business')
+      expect(state.currentProfile).toBe('household')
+    })
+
+    test('recorded profile equal to the resolved one is not a switch', () => {
+      const props = mkProps({ [KEY]: 'business' })
+      expect(
+        detectProfileSwitch_(props, { domainProfile: 'business' }).switched
+      ).toBe(false)
+    })
+
+    test('markers are per root', () => {
+      const props = mkProps({ 'DRIVE_INGESTER_PROFILE:root-a': 'business' })
+      expect(
+        detectProfileSwitch_(props, {
+          driveRootFolderId: 'root-a',
+          domainProfile: 'business',
+        }).switched
+      ).toBe(false)
+      expect(
+        detectProfileSwitch_(props, {
+          driveRootFolderId: 'root-b',
+          domainProfile: 'business',
+        }).switched
+      ).toBe(true)
+    })
+
+    test('an unreadable marker fails safe to a switch', () => {
+      const props = {
+        getProperty: () => {
+          throw new Error('quota')
+        },
+      }
+      const state = detectProfileSwitch_(props, { domainProfile: 'household' })
+      expect(state.switched).toBe(true)
+      expect(state.previousProfile).toBe('[unreadable]')
+      expect(console.warn).toHaveBeenCalledWith(
+        expect.stringContaining('[profile-switch]')
+      )
+      expect(detectProfileSwitch_(null, {}).switched).toBe(true)
+    })
+
+    test('a switch returns a dry-run config copy and logs old/new profile', () => {
+      const config = { domainProfile: 'household', cleanupDryRun: false }
+      const props = mkProps({ [KEY]: 'business' })
+      const result = applyProfileSwitchDryRun_(props, config)
+      expect(result.profileSwitch.switched).toBe(true)
+      expect(result.config).not.toBe(config)
+      expect(result.config.cleanupDryRun).toBe(true)
+      expect(result.config.domainProfile).toBe('household')
+      expect(config.cleanupDryRun).toBe(false)
+      const logged = console.log.mock.calls.map((c) => String(c[0]))
+      const line = logged.find((m) => m.includes('[profile-switch]'))
+      expect(line).toContain('"business"')
+      expect(line).toContain('"household"')
+      expect(line).toContain('dry-run-only')
+    })
+
+    test('a different switch transition resets saved preview progress', () => {
+      const config = { domainProfile: 'household', cleanupDryRun: false }
+      const props = mkProps({
+        [KEY]: 'business',
+        DRIVE_INGESTER_PENDING_PREVIEW_CURSOR: 'x',
+        DRIVE_INGESTER_SWITCH_TRANSITION: 'other>household',
+      })
+      applyProfileSwitchDryRun_(props, config)
+      expect(props.getProperty('DRIVE_INGESTER_PENDING_PREVIEW_CURSOR')).toBe(
+        null
+      )
+    })
+
+    test('no switch returns the same config untouched and logs nothing', () => {
+      const config = { domainProfile: 'household', cleanupDryRun: false }
+      const result = applyProfileSwitchDryRun_(mkProps({}), config)
+      expect(result.profileSwitch.switched).toBe(false)
+      expect(result.config).toBe(config)
+      expect(console.log).not.toHaveBeenCalled()
+    })
+
+    test('recording stores a non-household profile and clears the key for household', () => {
+      const props = mkProps({})
+      recordAppliedProfile_(props, {
+        key: KEY,
+        previousProfile: 'household',
+        currentProfile: 'business',
+        switched: true,
+      })
+      expect(props.store[KEY]).toBe('business')
+      recordAppliedProfile_(props, {
+        key: KEY,
+        previousProfile: 'business',
+        currentProfile: 'household',
+        switched: true,
+      })
+      expect(props.deleteProperty).toHaveBeenCalledWith(KEY)
+      expect(props.store).toEqual({})
+    })
+
+    test('returning to household keeps an explicit marker while another root holds a non-default one', () => {
+      const props = mkProps({ 'DRIVE_INGESTER_PROFILE:root-a': 'business' })
+      props.getProperties = () => props.store
+      const state = detectProfileSwitch_(props, {
+        driveRootFolderId: 'root-b',
+        domainProfile: 'household',
+      })
+      expect(state.switched).toBe(true)
+      recordAppliedProfile_(props, state)
+      expect(props.store['DRIVE_INGESTER_PROFILE:root-b']).toBe('household')
+      expect(props.store['DRIVE_INGESTER_PROFILE:root-a']).toBe('business')
+      expect(
+        detectProfileSwitch_(props, {
+          driveRootFolderId: 'root-b',
+          domainProfile: 'household',
+        }).switched
+      ).toBe(false)
+    })
+
+    test('recording is a no-op without a switch and tolerates write failures', () => {
+      const props = mkProps({})
+      recordAppliedProfile_(props, { key: KEY, switched: false })
+      recordAppliedProfile_(props, null)
+      expect(props.setProperty).not.toHaveBeenCalled()
+      expect(props.deleteProperty).not.toHaveBeenCalled()
+      const failing = {
+        setProperty: () => {
+          throw new Error('quota')
+        },
+      }
+      expect(() =>
+        recordAppliedProfile_(failing, {
+          key: KEY,
+          currentProfile: 'business',
+          switched: true,
+        })
+      ).not.toThrow()
+      expect(console.warn).toHaveBeenCalledWith(
+        expect.stringContaining('[profile-switch]')
+      )
+    })
+  })
+
+  describe('processDriveFilesWithAiIngester runner', () => {
+    const { processDriveFilesWithAiIngester } = require('../code.gs')
+    const originalGlobals = {}
+    const GLOBAL_NAMES = [
+      'getDriveIngesterConfig',
+      'LockService',
+      'PropertiesService',
+      'DocumentApp',
+      'MimeType',
+      'UrlFetchApp',
+      'DriveApp',
+      'Utilities',
+    ]
+    const iter = (items) => {
+      let i = 0
+      return {
+        hasNext: () => i < items.length,
+        next: () => items[i++],
+        getContinuationToken: () => 'next-cursor',
+      }
+    }
+    let props
+    let testFile
+    beforeEach(() => {
+      for (const n of GLOBAL_NAMES) originalGlobals[n] = global[n]
+      global.getDriveIngesterConfig = () => ({
+        geminiApiKey: 'test-key',
+        githubToken: '',
+        domainProfile: 'household',
+        canonicalDomains: ['01_Household'],
+      })
+      global.LockService = {
+        getScriptLock: () => ({ tryLock: () => true, releaseLock: jest.fn() }),
+      }
+      global.PropertiesService = { getScriptProperties: () => props }
+      global.DocumentApp = {
+        openById: () => ({ getBody: () => ({ getText: () => 'Body text' }) }),
+      }
+      global.MimeType = {
+        GOOGLE_DOCS: 'application/vnd.google-apps.document',
+        PLAIN_TEXT: 'text/plain',
+      }
+      global.Utilities = {
+        sleep: jest.fn(),
+        formatDate: jest.fn(() => '2026-10-13'),
+      }
+      global.UrlFetchApp = {
+        fetch: () =>
+          makeResponse(
+            200,
+            geminiBody(
+              JSON.stringify({
+                canonicalDomain: '01_Household',
+                subLabel: 'General',
+                title: 'Sample Doc',
+                tags: ['home'],
+                people: [],
+                summary: 'Synthetic summary',
+              })
+            )
+          ),
+      }
+      const folder = (id, folderName, parents) => ({
+        getId: () => id,
+        getName: () => folderName,
+        getParents: () => iter(parents || []),
+      })
+      const sub = folder('f-sub', 'Primary_House', [
+        folder('f-root', '01_Household', []),
+      ])
+      testFile = {
+        getName: () => 'Sample Doc',
+        getDescription: () => '',
+        setDescription: jest.fn(),
+        setName: jest.fn(),
+        moveTo: jest.fn(),
+        getMimeType: () => 'application/vnd.google-apps.document',
+        getId: () => 'doc-734',
+        getLastUpdated: () => new Date(),
+        getUrl: () => 'https://drive.google.com/file/d/doc-734',
+        getParents: () => iter([sub]),
+      }
+      global.DriveApp = {
+        searchFiles: jest.fn(() => iter([testFile])),
+        continueFileIterator: jest.fn(),
+      }
+    })
+    afterEach(() => {
+      for (const n of GLOBAL_NAMES) global[n] = originalGlobals[n]
+    })
+
+    const switchLogs = () =>
+      console.log.mock.calls
+        .map((c) => String(c[0]))
+        .filter((m) => m.includes('[profile-switch]'))
+
+    test('first run after a switch is dry-run-only, then the next run is live', () => {
+      props = mkProps({ [KEY]: 'business' })
+      processDriveFilesWithAiIngester()
+      expect(testFile.setDescription).not.toHaveBeenCalled()
+      expect(testFile.setName).not.toHaveBeenCalled()
+      expect(testFile.moveTo).not.toHaveBeenCalled()
+      expect(switchLogs()).toHaveLength(1)
+      expect(switchLogs()[0]).toContain('"business"')
+      expect(switchLogs()[0]).toContain('"household"')
+      expect(console.log).toHaveBeenCalledWith(
+        expect.stringContaining('[DRY_RUN]')
+      )
+      // The dry-run run leaves the sweep cursor alone.
+      expect(props.store.DRIVE_INGESTER_CONTINUATION_TOKEN).toBeUndefined()
+      // The new profile (household) is recorded by clearing the marker.
+      expect(props.store[KEY]).toBeUndefined()
+
+      console.log.mockClear()
+      processDriveFilesWithAiIngester()
+      expect(switchLogs()).toHaveLength(0)
+      expect(testFile.setDescription).toHaveBeenCalledWith(
+        expect.stringContaining('[AI_INDEXED]')
+      )
+    })
+
+    test('household upgrade with no recorded profile runs live and writes no marker', () => {
+      props = mkProps({})
+      processDriveFilesWithAiIngester()
+      expect(switchLogs()).toHaveLength(0)
+      expect(testFile.setDescription).toHaveBeenCalledWith(
+        expect.stringContaining('[AI_INDEXED]')
+      )
+      expect(props.setProperty).not.toHaveBeenCalledWith(KEY, expect.anything())
+      expect(props.deleteProperty).not.toHaveBeenCalledWith(KEY)
+    })
+
+    test('a switch preview sweeps from the start with its own token and records only after a full pass', () => {
+      props = mkProps({
+        [KEY]: 'business',
+        DRIVE_INGESTER_CONTINUATION_TOKEN: 'live-token',
+      })
+      global.DriveApp.searchFiles = jest.fn(() => {
+        const it = iter([testFile])
+        it.hasNext = () => true
+        return it
+      })
+      processDriveFilesWithAiIngester()
+      expect(global.DriveApp.continueFileIterator).not.toHaveBeenCalled()
+      expect(props.store.DRIVE_INGESTER_SWITCH_TREE_TOKEN).toBe('next-cursor')
+      expect(props.store.DRIVE_INGESTER_CONTINUATION_TOKEN).toBe('live-token')
+      expect(props.store[KEY]).toBe('business')
+
+      global.DriveApp.continueFileIterator = jest.fn(() => iter([]))
+      processDriveFilesWithAiIngester()
+      expect(global.DriveApp.continueFileIterator).toHaveBeenCalledWith(
+        'next-cursor'
+      )
+      expect(props.store.DRIVE_INGESTER_SWITCH_TREE_TOKEN).toBeUndefined()
+      expect(props.store[KEY]).toBeUndefined()
+    })
+
+    test('a run that throws does not record the profile, so the next run stays dry', () => {
+      props = mkProps({ [KEY]: 'business' })
+      global.DriveApp.searchFiles = jest.fn(() => {
+        throw new Error('drive down')
+      })
+      processDriveFilesWithAiIngester()
+      expect(props.store[KEY]).toBe('business')
+    })
+  })
+})
+
+describe('dry-run preview of pending tagging queue (#734 review)', () => {
+  describe.each(['../src/index.js', '../code.gs'])('%s', (modPath) => {
+    test('logs intended pending filing without mutating queue or state', () => {
+      const { processPendingTagging_, recordPendingTagging_ } = require(modPath)
+      const readMap = require(modPath).readPendingTaggingMap_
+      const store = {}
+      const props = {
+        getProperty: (k) =>
+          Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null,
+        setProperty: jest.fn((k, v) => {
+          store[k] = String(v)
+        }),
+        deleteProperty: jest.fn((k) => {
+          delete store[k]
+        }),
+      }
+      recordPendingTagging_(props, 'p1', 'scan.pdf', {
+        canonicalDomain: '01_Household',
+        title: 'Scan',
+      })
+      recordPendingTagging_(props, 'gone', 'x.pdf', {
+        canonicalDomain: '01_Household',
+        title: 'X',
+      })
+      const setName = jest.fn()
+      const moveTo = jest.fn()
+      const file = {
+        getId: () => 'p1',
+        getName: () => 'scan.pdf',
+        getMimeType: () => 'application/pdf',
+        isTrashed: () => false,
+        setName,
+        moveTo,
+        setDescription: jest.fn(),
+        getParents: () => ({ hasNext: () => false }),
+      }
+      const services = {
+        DriveApp: {
+          getFileById: jest.fn((id) => {
+            if (id === 'gone') throw new Error('not found')
+            return file
+          }),
+        },
+      }
+      const before = JSON.stringify(readMap(props))
+      props.setProperty.mockClear()
+      props.deleteProperty.mockClear()
+      const cfg = { cleanupDryRun: true, canonicalDomains: ['01_Household'] }
+      jest.spyOn(console, 'warn').mockImplementation(() => {})
+      jest.spyOn(console, 'log').mockImplementation(() => {})
+      expect(processPendingTagging_(props, cfg, services, 10)).toBe(0)
+      expect(services.DriveApp.getFileById).toHaveBeenCalledWith('p1')
+      expect(services.DriveApp.getFileById).toHaveBeenCalledWith('gone')
+      expect(setName).not.toHaveBeenCalled()
+      expect(moveTo).not.toHaveBeenCalled()
+      expect(props.setProperty).not.toHaveBeenCalled()
+      expect(props.deleteProperty).not.toHaveBeenCalled()
+      expect(JSON.stringify(readMap(props))).toBe(before)
+      jest.restoreAllMocks()
+    })
+
+    test('budget-limited preview rotates through the queue via a dedicated cursor', () => {
+      const mod = require(modPath)
+      const store = {}
+      const props = {
+        getProperty: (k) => (k in store ? store[k] : null),
+        setProperty: (k, v) => {
+          store[k] = String(v)
+        },
+        deleteProperty: (k) => {
+          delete store[k]
+        },
+      }
+      for (const id of ['a', 'b', 'c']) {
+        mod.recordPendingTagging_(props, id, id + '.pdf', {
+          canonicalDomain: '01_Household',
+          title: id,
+        })
+      }
+      const seen = []
+      const services = {
+        DriveApp: {
+          getFileById: jest.fn((id) => {
+            seen.push(id)
+            throw new Error('skip')
+          }),
+        },
+      }
+      jest.spyOn(console, 'warn').mockImplementation(() => {})
+      const cfg = { cleanupDryRun: true }
+      mod.processPendingTagging_(props, cfg, services, 2)
+      expect(seen).toEqual(['a', 'b'])
+      expect(store.DRIVE_INGESTER_PENDING_PREVIEW_CURSOR).toBe('c')
+      expect(store.DRIVE_INGESTER_PENDING_CURSOR).toBeUndefined()
+      mod.processPendingTagging_(props, cfg, services, 2)
+      expect(seen).toEqual(['a', 'b', 'c', 'a'])
+      expect(store.DRIVE_INGESTER_PENDING_PREVIEW_CURSOR).toBe('b')
+      mod.processPendingTagging_(props, cfg, services, 2)
+      expect(store.DRIVE_INGESTER_PENDING_PREVIEW_CURSOR).toBeUndefined()
+      jest.restoreAllMocks()
+    })
+
+    test('a failed preview holds the cursor at the failed entry, and an empty queue clears it', () => {
+      const mod = require(modPath)
+      const store = {}
+      const props = {
+        getProperty: (k) => (k in store ? store[k] : null),
+        setProperty: (k, v) => {
+          store[k] = String(v)
+        },
+        deleteProperty: (k) => {
+          delete store[k]
+        },
+      }
+      for (const id of ['a', 'b']) {
+        mod.recordPendingTagging_(props, id, id + '.pdf', {
+          canonicalDomain: '01_Household',
+          title: id,
+        })
+      }
+      jest.spyOn(console, 'warn').mockImplementation(() => {})
+      const services = {
+        DriveApp: {
+          getFileById: jest.fn(() => ({
+            isTrashed: () => false,
+            getMimeType: () => {
+              throw new Error('boom')
+            },
+          })),
+        },
+      }
+      mod.processPendingTagging_(props, { cleanupDryRun: true }, services, 10)
+      expect(store.DRIVE_INGESTER_PENDING_PREVIEW_CURSOR).toBe('a')
+
+      store.DRIVE_INGESTER_PENDING_PREVIEW_CURSOR = 'stale'
+      for (const k of Object.keys(store)) {
+        if (k.startsWith('DRIVE_INGESTER_PENDING_TAGGING')) delete store[k]
+      }
+      mod.processPendingTagging_(props, { cleanupDryRun: true }, services, 10)
+      expect(store.DRIVE_INGESTER_PENDING_PREVIEW_CURSOR).toBeUndefined()
+      jest.restoreAllMocks()
+    })
+
+    test('preview tolerates unreadable queue, missing DriveApp, trashed and malformed entries', () => {
+      const mod = require(modPath)
+      jest.spyOn(console, 'warn').mockImplementation(() => {})
+      expect(
+        mod.processPendingTagging_(
+          { getProperty: () => '{bad' },
+          { cleanupDryRun: true },
+          {},
+          5
+        )
+      ).toBe(0)
+      const store = {}
+      const props = {
+        getProperty: (k) => (k in store ? store[k] : null),
+        setProperty: (k, v) => {
+          store[k] = String(v)
+        },
+        deleteProperty: (k) => {
+          delete store[k]
+        },
+      }
+      mod.recordPendingTagging_(props, 't1', 't.pdf', { title: 'T' })
+      const cfg = { cleanupDryRun: true }
+      expect(mod.processPendingTagging_(props, cfg, {}, 5)).toBe(0)
+      expect(mod.processPendingTagging_(props, cfg, { DriveApp: {} }, 5)).toBe(
+        0
+      )
+      const getFileById = jest.fn(() => ({ isTrashed: () => true }))
+      expect(
+        mod.processPendingTagging_(props, cfg, { DriveApp: { getFileById } }, 0)
+      ).toBe(0)
+      expect(getFileById).toHaveBeenCalledTimes(1)
+      expect(
+        mod.processPendingTagging_(
+          props,
+          cfg,
+          { DriveApp: { getFileById: () => null } },
+          5
+        )
+      ).toBe(0)
+      expect(mod.readPendingTaggingMap_(props).t1).toBeDefined()
+      jest.restoreAllMocks()
+    })
+  })
+})
