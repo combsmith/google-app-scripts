@@ -23,6 +23,8 @@ function deepFreezeGas_(obj) {
 var DRIVE_INGESTER_PENDING_KEY_ = 'DRIVE_INGESTER_PENDING_TAGGING'
 var DRIVE_INGESTER_PENDING_GEN_KEY_ = 'DRIVE_INGESTER_PENDING_TAGGING_GEN'
 var DRIVE_INGESTER_PENDING_CURSOR_KEY_ = 'DRIVE_INGESTER_PENDING_CURSOR'
+var DRIVE_INGESTER_PENDING_PREVIEW_CURSOR_KEY_ =
+  'DRIVE_INGESTER_PENDING_PREVIEW_CURSOR'
 var DRIVE_INGESTER_LOOKUP_RESET_KEY_ = 'DRIVE_INGESTER_PENDING_LOOKUP_RESET'
 /**
  * Per-shard and shard-count bounds for the double-buffered pending tagging
@@ -861,7 +863,34 @@ function previewPendingTagging_(props, config, services, maxFiles) {
   if (typeof driveApp.getFileById !== 'function') return 0
   const rawLimit = Number(maxFiles)
   const budget = rawLimit > 0 ? Math.floor(rawLimit) : pendingIds.length
-  for (const fileId of pendingIds.slice(0, budget)) {
+  // Dedicated preview cursor (never the live retry cursor) so budget-limited
+  // dry runs rotate through the whole queue instead of re-previewing the head.
+  let startIdx = 0
+  let saved = ''
+  try {
+    saved = props.getProperty(DRIVE_INGESTER_PENDING_PREVIEW_CURSOR_KEY_)
+    const idx = saved ? pendingIds.indexOf(saved) : -1
+    startIdx = idx > 0 ? idx : 0
+  } catch {
+    startIdx = 0
+  }
+  const attempts = Math.min(budget, pendingIds.length)
+  try {
+    const nextIdx = (startIdx + attempts) % pendingIds.length
+    if (nextIdx === 0 || attempts >= pendingIds.length) {
+      if (saved)
+        props.deleteProperty(DRIVE_INGESTER_PENDING_PREVIEW_CURSOR_KEY_)
+    } else {
+      props.setProperty(
+        DRIVE_INGESTER_PENDING_PREVIEW_CURSOR_KEY_,
+        pendingIds[nextIdx]
+      )
+    }
+  } catch {
+    // Non-blocking preview cursor persistence
+  }
+  for (let i = 0; i < attempts; i++) {
+    const fileId = pendingIds[(startIdx + i) % pendingIds.length]
     const entry = pendingMap[fileId]
     if (!entry || !entry.metadata) continue
     try {
@@ -1124,7 +1153,7 @@ function recordAppliedProfile_(props, profileSwitch, pendingFileCount) {
     console.warn(
       '[profile-switch] Profile switch run is complete, but ' +
         pendingFileCount +
-        ' pending files remain unreviewed in dry-run mode. The next run will stay dry-run-only to preview all pending changes.'
+        ' pending files remain unpreviewed in dry-run mode. The next run will stay dry-run-only to preview the rest of the pending queue.'
     )
     return
   }
@@ -1861,17 +1890,19 @@ function processDriveFilesWithAiIngester() {
     var remainingPendingCount = 0
     if (switchGuard.profileSwitch.switched) {
       try {
-        var currentPendingMap = readPendingTaggingMap_(props)
-        remainingPendingCount = Object.keys(currentPendingMap).filter(
-          (id) => !currentPendingMap[id] || !currentPendingMap[id].quarantined
-        ).length
+        // A surviving preview cursor means the budget-limited preview has not
+        // yet covered the whole pending queue. Entries already previewed stay
+        // pending (read-only preview), so counting them would deadlock (#734).
+        remainingPendingCount = props.getProperty(
+          DRIVE_INGESTER_PENDING_PREVIEW_CURSOR_KEY_
+        )
+          ? 1
+          : 0
       } catch (e) {
         console.warn(
-          '[processDriveFilesWithAiIngester] Could not read pending map for profile recording: ' +
+          '[processDriveFilesWithAiIngester] Could not read pending preview cursor for profile recording: ' +
             e.message
         )
-        // If we can't read the pending map during a profile switch, conservatively assume
-        // there are unreviewed files to avoid recording the profile prematurely
         remainingPendingCount = 1
       }
     }

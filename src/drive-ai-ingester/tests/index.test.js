@@ -8522,6 +8522,47 @@ describe('dry-run preview of pending tagging queue (#734 review)', () => {
       jest.restoreAllMocks()
     })
 
+    test('budget-limited preview rotates through the queue via a dedicated cursor', () => {
+      const mod = require(modPath)
+      const store = {}
+      const props = {
+        getProperty: (k) => (k in store ? store[k] : null),
+        setProperty: (k, v) => {
+          store[k] = String(v)
+        },
+        deleteProperty: (k) => {
+          delete store[k]
+        },
+      }
+      for (const id of ['a', 'b', 'c']) {
+        mod.recordPendingTagging_(props, id, id + '.pdf', {
+          canonicalDomain: '01_Household',
+          title: id,
+        })
+      }
+      const seen = []
+      const services = {
+        DriveApp: {
+          getFileById: jest.fn((id) => {
+            seen.push(id)
+            throw new Error('skip')
+          }),
+        },
+      }
+      jest.spyOn(console, 'warn').mockImplementation(() => {})
+      const cfg = { cleanupDryRun: true }
+      mod.processPendingTagging_(props, cfg, services, 2)
+      expect(seen).toEqual(['a', 'b'])
+      expect(store.DRIVE_INGESTER_PENDING_PREVIEW_CURSOR).toBe('c')
+      expect(store.DRIVE_INGESTER_PENDING_CURSOR).toBeUndefined()
+      mod.processPendingTagging_(props, cfg, services, 2)
+      expect(seen).toEqual(['a', 'b', 'c', 'a'])
+      expect(store.DRIVE_INGESTER_PENDING_PREVIEW_CURSOR).toBe('b')
+      mod.processPendingTagging_(props, cfg, services, 2)
+      expect(store.DRIVE_INGESTER_PENDING_PREVIEW_CURSOR).toBeUndefined()
+      jest.restoreAllMocks()
+    })
+
     test('preview tolerates unreadable queue, missing DriveApp, trashed and malformed entries', () => {
       const mod = require(modPath)
       jest.spyOn(console, 'warn').mockImplementation(() => {})
