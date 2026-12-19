@@ -34,9 +34,12 @@ function stripComments(source) {
 }
 
 describe('domain-profiles.gs registry data', () => {
-  test('exports DEFAULT_DOMAIN_PROFILE = household and a household profile', () => {
+  test('exports DEFAULT_DOMAIN_PROFILE = household and the built-in profiles', () => {
     expect(registry.DEFAULT_DOMAIN_PROFILE).toBe('household')
-    expect(Object.keys(registry.DOMAIN_PROFILES)).toEqual(['household'])
+    expect(Object.keys(registry.DOMAIN_PROFILES)).toEqual([
+      'household',
+      'small-business',
+    ])
     expect(registry.DOMAIN_PROFILES.household.name).toBe('household')
   })
 
@@ -61,6 +64,10 @@ describe('domain-profiles.gs registry data', () => {
         expect(typeof d.defaultSubLabel).toBe('string')
         expect(typeof d.defaultSubfolder).toBe('string')
         expect(d.defaultSubfolder).not.toMatch(/\//)
+        if (d.subLabels !== undefined) {
+          expect(Array.isArray(d.subLabels)).toBe(true)
+          expect(d.subLabels).toContain(d.defaultSubLabel)
+        }
       }
       for (const [k, v] of Object.entries(profile.subLabelFolderMap)) {
         expect(k).toBe(k.toLowerCase())
@@ -111,7 +118,7 @@ describe('domain-profiles.gs derivations', () => {
     expect(registry.getDomainProfile('household')).toBe(
       registry.DOMAIN_PROFILES.household
     )
-    expect(registry.getDomainProfile('small-business')).toBeNull()
+    expect(registry.getDomainProfile('enterprise')).toBeNull()
     expect(registry.getDomainProfile('toString')).toBeNull()
     expect(registry.getDomainProfile('')).toBeNull()
     expect(registry.getDomainProfile(undefined)).toBeNull()

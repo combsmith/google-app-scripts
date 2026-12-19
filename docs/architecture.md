@@ -104,7 +104,7 @@ OrganizerBot (formerly the Google Apps Script Productivity Suite) is a collectio
 
 **Decision:** The drive-ai-ingester taxonomy (domain folders, descriptions, sub-label tables, sub-folder routing, prompt guidance and note-log paths) moves into a pure-data `domain-profiles.gs` registry that both `code.gs` and `src/index.js` derive from. Profiles bind per root, and `household` stays the default.
 
-**Record:** [ADR 0001: Domain-profile registry contract](adr/0001-domain-profile-registry.md). It records the registry data shape, the purity constraints, the hard-coded sites each field replaces, and what is cut from the MVP.
+**Record:** [ADR 0001: Domain-profile registry contract](adr/0001-domain-profile-registry.md). It records the registry data shape, the purity constraints, the hard-coded sites each field replaces, and what is cut from the MVP. The `small-business` profile's buckets, fixed sub-labels and retention guidance are in [drive-ai-ingester: `small-business` profile](drive-ai-ingester-small-business-profile.md).
 
 ## Script Architecture Details
 
