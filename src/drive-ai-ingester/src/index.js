@@ -2239,13 +2239,15 @@ function autoFileInboxItem(file, metadata, config, services) {
     finalName,
     dryRun
   )
-  logSubfolderFallback_(
-    targetDomain,
-    effectiveMeta?.subLabel,
-    subfolderResolution,
-    config,
-    baseInputName
-  )
+  if (moveResult.moved) {
+    logSubfolderFallback_(
+      targetDomain,
+      effectiveMeta?.subLabel,
+      subfolderResolution,
+      config,
+      baseInputName
+    )
+  }
   Object.defineProperty(moveResult, 'metadata', {
     value: effectiveMeta,
     enumerable: false,
