@@ -31,13 +31,14 @@ The classifier prompt lists each bucket with its description and allowed sub-lab
 **Not a business document.** Personal files in a business Drive should not be forced into `07_Archive`. The prompt tells the model to return `canonicalDomain: ""` for them. That reuses the existing fail-closed no-file path: the file is not moved, renamed, tagged or logged to GitHub, and an `[invalid-domain] Off-list canonicalDomain ""` warning is logged. Count that exact form to separate "not business" from other invalid domains. Known limitations:
 
 - The file stays untagged, so a later run classifies it again.
-- A model on the `SCHEMA_ENFORCED_MODELS` allowlist is constrained to the bucket enum and cannot return `""`.
+- A model on the `SCHEMA_ENFORCED_MODELS` allowlist may also return `""`: the schema enum for this profile includes the empty sentinel.
+- A file already inside a bucket folder stays unfiled when the model returns `""`; the parent folder does not override the abstention.
 
 **Confidence.** The profile does not gate on a model confidence score. In a dry run it was almost always high, so it was not informative.
 
 ## Fallback-rate log
 
-Whenever a file is filed (or previewed in dry-run) through a default sub-label or a default sub-folder, `autoFileInboxItem` logs one line for every profile, household included:
+Whenever a file is actually filed (a dry-run preview does not log) through a default sub-label or a default sub-folder, `autoFileInboxItem` logs one line for every profile, household included:
 
 ```
 [subfolder-fallback] profile=<profile> domain=<bucket> subLabel="<sub-label>" subfolder=<sub-folder> via=default-sub-label|default-subfolder (file: <name>)

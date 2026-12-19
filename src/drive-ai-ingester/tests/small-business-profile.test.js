@@ -340,6 +340,33 @@ describe.each(TARGETS)('small-business behaviour in %s', (_, load) => {
       warn.mockRestore()
     })
 
+    test('empty domain stays unfiled even with a direct domain parent', () => {
+      const meta = { canonicalDomain: '', subLabel: '' }
+      expect(
+        mod.reconcileMetadataWithDirectDomain_(meta, '02_Finance', sbConfig())
+      ).toBe(meta)
+    })
+
+    test('household still reconciles an empty domain to the direct parent', () => {
+      const out = mod.reconcileMetadataWithDirectDomain_(
+        { canonicalDomain: '', subLabel: '' },
+        '02_Finance_Legal',
+        { canonicalDomains: HOUSEHOLD_FOLDERS }
+      )
+      expect(out.canonicalDomain).toBe('02_Finance_Legal')
+    })
+
+    test('schema enum allows the empty sentinel only for small-business', () => {
+      expect(
+        mod.buildGeminiResponseSchema_(registry.getDomainProfile(SB)).properties
+          .canonicalDomain.enum
+      ).toEqual(SB_FOLDERS.concat(['']))
+      expect(
+        mod.buildGeminiResponseSchema_(registry.getDomainProfile('household'))
+          .properties.canonicalDomain.enum
+      ).toEqual(HOUSEHOLD_FOLDERS)
+    })
+
     test('household sub-labels are never normalized', () => {
       const meta = { canonicalDomain: '02_Finance_Legal', subLabel: 'Anything' }
       expect(
@@ -467,6 +494,19 @@ describe.each(TARGETS)('small-business behaviour in %s', (_, load) => {
       expect(lines[0]).toContain('domain=01_Admin_Legal')
       expect(lines[0]).toContain('subfolder=General')
       expect(lines[0]).toContain('via=default-sub-label')
+    })
+
+    test('dry-run preview logs no fallback line', () => {
+      const { result, lines } = fallbackLines(() =>
+        mod.autoFileInboxItem(
+          fileIn('fixture-dry.pdf'),
+          meta('01_Admin_Legal', 'Licenses and Permits'),
+          sbConfig({ driveRootFolderId: 'root-id', cleanupDryRun: true }),
+          services()
+        )
+      )
+      expect(result.moved).toBe(false)
+      expect(lines).toEqual([])
     })
 
     test('does not log when an enumerated sub-label is routed', () => {

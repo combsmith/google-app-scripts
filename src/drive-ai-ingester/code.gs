@@ -2918,6 +2918,16 @@ function buildGeminiInlinePart_(file, services) {
  * @param {object} [profile] - Domain profile; defaults to the household profile
  * @returns {object} Fresh OpenAPI-subset schema object
  */
+function buildCanonicalDomainSchemaEnum_(profile) {
+  const resolved = profile || getActiveDomainProfile_()
+  const registry = getDomainProfileRegistry_()
+  const domains = registry.getDomainProfileDomainEnum(resolved)
+  // B6 (#733): profiles with fixed sub-labels let the model abstain with "".
+  return Object.keys(registry.getDomainProfileSubLabels(resolved)).length > 0
+    ? domains.concat([''])
+    : domains
+}
+
 function buildGeminiResponseSchema_(profile) {
   const stringList = () => ({ type: 'ARRAY', items: { type: 'STRING' } })
   return {
@@ -2925,9 +2935,7 @@ function buildGeminiResponseSchema_(profile) {
     properties: {
       canonicalDomain: {
         type: 'STRING',
-        enum: getDomainProfileRegistry_().getDomainProfileDomainEnum(
-          profile || getActiveDomainProfile_()
-        ),
+        enum: buildCanonicalDomainSchemaEnum_(profile),
       },
       subLabel: { type: 'STRING' },
       title: { type: 'STRING' },
@@ -3728,12 +3736,25 @@ function normalizeMetadataSubLabel_(metadata, config) {
     : Object.assign({}, metadata, { subLabel: nextSubLabel })
 }
 
+function hasEnumeratedSubLabels_(config) {
+  const profile = resolveConfigDomainProfile_(config)
+  return (
+    Object.keys(getDomainProfileRegistry_().getDomainProfileSubLabels(profile))
+      .length > 0
+  )
+}
+
 function reconcileMetadataWithDirectDomain_(
   metadata,
   directDomainParent,
   config
 ) {
   if (config?.domainProfileInvalid) return metadata
+  // B6 (#733): an enumerated-sub-label profile lets the model abstain with an
+  // empty domain; keep it unfiled even when the file sits in a domain folder.
+  if (!metadata?.canonicalDomain && hasEnumeratedSubLabels_(config)) {
+    return metadata
+  }
   if (!directDomainParent) return normalizeMetadataSubLabel_(metadata, config)
   const targetDomain = resolveTargetDomainForFiling_(
     metadata,
@@ -4104,13 +4125,15 @@ function autoFileInboxItem(file, metadata, config, services) {
     finalName,
     dryRun
   )
-  logSubfolderFallback_(
-    targetDomain,
-    effectiveMeta?.subLabel,
-    subfolderResolution,
-    config,
-    baseInputName
-  )
+  if (moveResult.moved) {
+    logSubfolderFallback_(
+      targetDomain,
+      effectiveMeta?.subLabel,
+      subfolderResolution,
+      config,
+      baseInputName
+    )
+  }
   Object.defineProperty(moveResult, 'metadata', {
     value: effectiveMeta,
     enumerable: false,
