@@ -8267,6 +8267,19 @@ describe('dry-run-only first run after a profile switch (#734)', () => {
       expect(line).toContain('dry-run-only')
     })
 
+    test('a different switch transition resets saved preview progress', () => {
+      const config = { domainProfile: 'household', cleanupDryRun: false }
+      const props = mkProps({
+        [KEY]: 'business',
+        DRIVE_INGESTER_PENDING_PREVIEW_CURSOR: 'x',
+        DRIVE_INGESTER_SWITCH_TRANSITION: 'other>household',
+      })
+      applyProfileSwitchDryRun_(props, config)
+      expect(props.getProperty('DRIVE_INGESTER_PENDING_PREVIEW_CURSOR')).toBe(
+        null
+      )
+    })
+
     test('no switch returns the same config untouched and logs nothing', () => {
       const config = { domainProfile: 'household', cleanupDryRun: false }
       const result = applyProfileSwitchDryRun_(mkProps({}), config)

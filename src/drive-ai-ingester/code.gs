@@ -27,6 +27,8 @@ var DRIVE_INGESTER_PENDING_PREVIEW_CURSOR_KEY_ =
   'DRIVE_INGESTER_PENDING_PREVIEW_CURSOR'
 // Tree-sweep position of a profile-switch dry run; never the live token.
 var DRIVE_INGESTER_SWITCH_TREE_TOKEN_KEY_ = 'DRIVE_INGESTER_SWITCH_TREE_TOKEN'
+// Root + target profile that the saved switch preview progress belongs to.
+var DRIVE_INGESTER_SWITCH_TRANSITION_KEY_ = 'DRIVE_INGESTER_SWITCH_TRANSITION'
 // Set when the last pending preview could not persist or finish its progress.
 var pendingPreviewIncomplete_ = false
 var DRIVE_INGESTER_LOOKUP_RESET_KEY_ = 'DRIVE_INGESTER_PENDING_LOOKUP_RESET'
@@ -849,6 +851,9 @@ function updatePendingCursor_(props, pendingIds, startIdx, attempts) {
  * live run retries them.
  */
 function previewPendingTagging_(props, config, services, maxFiles) {
+  // Incomplete until proven otherwise, so a failed queue read cannot read as
+  // a fully previewed queue.
+  pendingPreviewIncomplete_ = true
   let pendingMap = {}
   try {
     pendingMap = readPendingTaggingMap_(props)
@@ -919,8 +924,8 @@ function previewPendingTagging_(props, config, services, maxFiles) {
       )
       // A failed preview of a reachable file holds the cursor at that entry so
       // it is previewed again. Unreachable (deleted) files are skipped, as the
-      // live retry cannot file them either. Even lookup errors are marked as
-      // incomplete to prevent filing without preview on the next run.
+      // live retry cannot file them either, but a lookup error still keeps the
+      // switch incomplete so a transient failure is never filed unpreviewed.
       if (lookedUp && !failedId) failedId = fileId
       else if (!lookedUp) pendingPreviewIncomplete_ = true
     }
@@ -1158,6 +1163,23 @@ function applyProfileSwitchDryRun_(props, config) {
   if (!profileSwitch.switched) {
     return { config: config, profileSwitch: profileSwitch }
   }
+  // Preview progress belongs to one root + target transition; a different one
+  // restarts both the tree sweep and the pending preview from the start.
+  try {
+    const transitionId = profileSwitch.key + '>' + profileSwitch.currentProfile
+    if (
+      props.getProperty(DRIVE_INGESTER_SWITCH_TRANSITION_KEY_) !== transitionId
+    ) {
+      props.deleteProperty(DRIVE_INGESTER_SWITCH_TREE_TOKEN_KEY_)
+      props.deleteProperty(DRIVE_INGESTER_PENDING_PREVIEW_CURSOR_KEY_)
+      props.setProperty(DRIVE_INGESTER_SWITCH_TRANSITION_KEY_, transitionId)
+    }
+  } catch (transitionErr) {
+    console.warn(
+      '[profile-switch] Could not bind preview progress to the transition: ' +
+        transitionErr.message
+    )
+  }
   console.log(
     '[profile-switch] Profile switch detected for ' +
       profileSwitch.key +
@@ -1212,6 +1234,11 @@ function recordAppliedProfile_(props, profileSwitch, pendingFileCount) {
         ' pending files remain unpreviewed in dry-run mode. The next run will stay dry-run-only to preview the rest of the pending queue.'
     )
     return
+  }
+  try {
+    props.deleteProperty(DRIVE_INGESTER_SWITCH_TRANSITION_KEY_)
+  } catch {
+    // Non-blocking: a stale id only restarts the next switch's preview.
   }
   try {
     const defaultProfile = getDomainProfileRegistry_().DEFAULT_DOMAIN_PROFILE
@@ -1448,6 +1475,8 @@ function processSingleDriveCandidate_(file, ctx) {
         '[processDriveFilesWithAiIngester] Skipping file due to unreadable text content (retaining for retry): ' +
           fileName
       )
+      // A transient extraction failure was not previewed: keep a switch open.
+      ctx.previewFileFailed = true
       return 'skipped'
     }
     var fileText =
@@ -1978,7 +2007,11 @@ function processDriveFilesWithAiIngester() {
         )
           ? 1
           : 0
-        if (pendingPreviewIncomplete_ || switchTreeIncomplete) {
+        if (
+          pendingPreviewIncomplete_ ||
+          switchTreeIncomplete ||
+          ctx.previewFileFailed
+        ) {
           remainingPendingCount = 1
         }
       } catch (e) {

@@ -15,6 +15,8 @@ const DRIVE_INGESTER_PENDING_GEN_KEY_ = 'DRIVE_INGESTER_PENDING_TAGGING_GEN'
 const DRIVE_INGESTER_PENDING_CURSOR_KEY_ = 'DRIVE_INGESTER_PENDING_CURSOR'
 const DRIVE_INGESTER_PENDING_PREVIEW_CURSOR_KEY_ =
   'DRIVE_INGESTER_PENDING_PREVIEW_CURSOR'
+// Root + target profile that the saved switch preview progress belongs to.
+const DRIVE_INGESTER_SWITCH_TRANSITION_KEY_ = 'DRIVE_INGESTER_SWITCH_TRANSITION'
 // Set when the last pending preview could not persist or finish its progress.
 let pendingPreviewIncomplete_ = false
 const DRIVE_INGESTER_LOOKUP_RESET_KEY_ = 'DRIVE_INGESTER_PENDING_LOOKUP_RESET'
@@ -3289,6 +3291,22 @@ function applyProfileSwitchDryRun_(props, config) {
   if (!profileSwitch.switched) {
     return { config: config, profileSwitch: profileSwitch }
   }
+  // Preview progress belongs to one root + target transition; a different one
+  // restarts the pending preview from the start.
+  try {
+    const transitionId = profileSwitch.key + '>' + profileSwitch.currentProfile
+    if (
+      props.getProperty(DRIVE_INGESTER_SWITCH_TRANSITION_KEY_) !== transitionId
+    ) {
+      props.deleteProperty(DRIVE_INGESTER_PENDING_PREVIEW_CURSOR_KEY_)
+      props.setProperty(DRIVE_INGESTER_SWITCH_TRANSITION_KEY_, transitionId)
+    }
+  } catch (transitionErr) {
+    console.warn(
+      '[profile-switch] Could not bind preview progress to the transition: ' +
+        transitionErr.message
+    )
+  }
   console.log(
     '[profile-switch] Profile switch detected for ' +
       profileSwitch.key +
@@ -3309,6 +3327,11 @@ function applyProfileSwitchDryRun_(props, config) {
  * counts as true: writing an explicit marker is always safe.
  */
 function hasOtherRootNonDefaultMarker_(props, key) {
+  try {
+    props.deleteProperty(DRIVE_INGESTER_SWITCH_TRANSITION_KEY_)
+  } catch {
+    // Non-blocking: a stale id only restarts the next switch's preview.
+  }
   try {
     const defaultProfile = getDomainProfileRegistry_().DEFAULT_DOMAIN_PROFILE
     const allProps = props.getProperties ? props.getProperties() : {}
@@ -3374,6 +3397,9 @@ function recordAppliedProfile_(props, profileSwitch, pendingFileCount) {
  * live run retries them.
  */
 function previewPendingTagging_(props, config, services, maxFiles) {
+  // Incomplete until proven otherwise, so a failed queue read cannot read as
+  // a fully previewed queue.
+  pendingPreviewIncomplete_ = true
   let pendingMap = {}
   try {
     pendingMap = readPendingTaggingMap_(props)
@@ -3444,8 +3470,10 @@ function previewPendingTagging_(props, config, services, maxFiles) {
       )
       // A failed preview of a reachable file holds the cursor at that entry so
       // it is previewed again. Unreachable (deleted) files are skipped, as the
-      // live retry cannot file them either.
+      // live retry cannot file them either, but a lookup error still keeps the
+      // switch incomplete so a transient failure is never filed unpreviewed.
       if (lookedUp && !failedId) failedId = fileId
+      else if (!lookedUp) pendingPreviewIncomplete_ = true
     }
   }
   // Progress is committed only after the batch ran, so an interrupted or
