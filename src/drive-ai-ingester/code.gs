@@ -1161,18 +1161,6 @@ function recordAppliedProfile_(props, profileSwitch, pendingFileCount) {
     const defaultProfile = getDomainProfileRegistry_().DEFAULT_DOMAIN_PROFILE
     if (profileSwitch.currentProfile === defaultProfile) {
       props.deleteProperty(profileSwitch.key)
-      try {
-        const allProps = props.getProperties ? props.getProperties() : {}
-        for (const propKey in allProps) {
-          if (propKey.startsWith(DRIVE_INGESTER_PROFILE_KEY_PREFIX_)) {
-            props.deleteProperty(propKey)
-          }
-        }
-      } catch (e) {
-        console.warn(
-          '[profile-switch] Could not clean up other root markers: ' + e.message
-        )
-      }
     } else {
       props.setProperty(profileSwitch.key, profileSwitch.currentProfile)
     }
