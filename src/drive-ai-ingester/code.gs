@@ -919,8 +919,10 @@ function previewPendingTagging_(props, config, services, maxFiles) {
       )
       // A failed preview of a reachable file holds the cursor at that entry so
       // it is previewed again. Unreachable (deleted) files are skipped, as the
-      // live retry cannot file them either.
+      // live retry cannot file them either. Even lookup errors are marked as
+      // incomplete to prevent filing without preview on the next run.
       if (lookedUp && !failedId) failedId = fileId
+      else if (!lookedUp) pendingPreviewIncomplete_ = true
     }
   }
   // Progress is committed only after the batch ran, so an interrupted or
