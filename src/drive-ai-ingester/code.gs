@@ -25,6 +25,10 @@ var DRIVE_INGESTER_PENDING_GEN_KEY_ = 'DRIVE_INGESTER_PENDING_TAGGING_GEN'
 var DRIVE_INGESTER_PENDING_CURSOR_KEY_ = 'DRIVE_INGESTER_PENDING_CURSOR'
 var DRIVE_INGESTER_PENDING_PREVIEW_CURSOR_KEY_ =
   'DRIVE_INGESTER_PENDING_PREVIEW_CURSOR'
+// Tree-sweep position of a profile-switch dry run; never the live token.
+var DRIVE_INGESTER_SWITCH_TREE_TOKEN_KEY_ = 'DRIVE_INGESTER_SWITCH_TREE_TOKEN'
+// Set when the last pending preview could not persist or finish its progress.
+var pendingPreviewIncomplete_ = false
 var DRIVE_INGESTER_LOOKUP_RESET_KEY_ = 'DRIVE_INGESTER_PENDING_LOOKUP_RESET'
 /**
  * Per-shard and shard-count bounds for the double-buffered pending tagging
@@ -859,8 +863,20 @@ function previewPendingTagging_(props, config, services, maxFiles) {
     (id) => !pendingMap[id] || !pendingMap[id].quarantined
   )
   const driveApp = services && services.DriveApp
-  if (pendingIds.length === 0 || !driveApp) return 0
-  if (typeof driveApp.getFileById !== 'function') return 0
+  pendingPreviewIncomplete_ = false
+  if (pendingIds.length === 0) {
+    // An empty queue is fully previewed: drop any stale preview cursor.
+    try {
+      props.deleteProperty(DRIVE_INGESTER_PENDING_PREVIEW_CURSOR_KEY_)
+    } catch {
+      // Non-blocking preview cursor cleanup
+    }
+    return 0
+  }
+  if (!driveApp || typeof driveApp.getFileById !== 'function') {
+    pendingPreviewIncomplete_ = true
+    return 0
+  }
   const rawLimit = Number(maxFiles)
   const budget = rawLimit > 0 ? Math.floor(rawLimit) : pendingIds.length
   // Dedicated preview cursor (never the live retry cursor) so budget-limited
@@ -875,29 +891,18 @@ function previewPendingTagging_(props, config, services, maxFiles) {
     startIdx = 0
   }
   const attempts = Math.min(budget, pendingIds.length)
-  try {
-    const nextIdx = (startIdx + attempts) % pendingIds.length
-    if (nextIdx === 0 || attempts >= pendingIds.length) {
-      if (saved)
-        props.deleteProperty(DRIVE_INGESTER_PENDING_PREVIEW_CURSOR_KEY_)
-    } else {
-      props.setProperty(
-        DRIVE_INGESTER_PENDING_PREVIEW_CURSOR_KEY_,
-        pendingIds[nextIdx]
-      )
-    }
-  } catch {
-    // Non-blocking preview cursor persistence
-  }
+  let failedId = ''
   for (let i = 0; i < attempts; i++) {
     const fileId = pendingIds[(startIdx + i) % pendingIds.length]
     const entry = pendingMap[fileId]
     if (!entry || !entry.metadata) continue
+    let lookedUp = false
     try {
       const file = driveApp.getFileById(fileId)
       if (!file || (typeof file.isTrashed === 'function' && file.isTrashed())) {
         continue
       }
+      lookedUp = true
       runDryRunFilingPreview_(
         file,
         entry.metadata,
@@ -912,8 +917,32 @@ function previewPendingTagging_(props, config, services, maxFiles) {
           '" failed: ' +
           previewErr.message
       )
+      // A failed preview of a reachable file holds the cursor at that entry so
+      // it is previewed again. Unreachable (deleted) files are skipped, as the
+      // live retry cannot file them either.
+      if (lookedUp && !failedId) failedId = fileId
     }
   }
+  // Progress is committed only after the batch ran, so an interrupted or
+  // failed batch is repeated instead of being skipped.
+  try {
+    const nextIdx = (startIdx + attempts) % pendingIds.length
+    if (failedId) {
+      props.setProperty(DRIVE_INGESTER_PENDING_PREVIEW_CURSOR_KEY_, failedId)
+    } else if (nextIdx === 0 || attempts >= pendingIds.length) {
+      if (saved)
+        props.deleteProperty(DRIVE_INGESTER_PENDING_PREVIEW_CURSOR_KEY_)
+    } else {
+      props.setProperty(
+        DRIVE_INGESTER_PENDING_PREVIEW_CURSOR_KEY_,
+        pendingIds[nextIdx]
+      )
+    }
+  } catch {
+    // Persistence failed: a missing cursor must not read as a finished queue.
+    pendingPreviewIncomplete_ = true
+  }
+  if (failedId) pendingPreviewIncomplete_ = true
   return 0
 }
 
@@ -1073,9 +1102,11 @@ function detectProfileSwitch_(props, config) {
   let previousProfile
   let rootChanged = false
   try {
-    previousProfile =
-      String(props.getProperty(key) || '').trim() || defaultProfile
-    if (previousProfile === defaultProfile) {
+    const rawMarker = String(props.getProperty(key) || '').trim()
+    previousProfile = rawMarker || defaultProfile
+    // Only a root with no marker of its own can be a root change. A recorded
+    // marker (even the default one) means the transition already completed.
+    if (!rawMarker) {
       try {
         const allProps = props.getProperties ? props.getProperties() : {}
         for (const propKey in allProps) {
@@ -1141,6 +1172,29 @@ function applyProfileSwitchDryRun_(props, config) {
 }
 
 /**
+ * True when another root holds a non-default profile marker. Unreadable state
+ * counts as true: writing an explicit marker is always safe.
+ */
+function hasOtherRootNonDefaultMarker_(props, key) {
+  try {
+    const defaultProfile = getDomainProfileRegistry_().DEFAULT_DOMAIN_PROFILE
+    const allProps = props.getProperties ? props.getProperties() : {}
+    for (const propKey in allProps) {
+      if (
+        propKey.startsWith(DRIVE_INGESTER_PROFILE_KEY_PREFIX_) &&
+        propKey !== key
+      ) {
+        const other = String(allProps[propKey] || '').trim()
+        if (other && other !== defaultProfile) return true
+      }
+    }
+    return false
+  } catch {
+    return true
+  }
+}
+
+/**
  * Records the profile applied by a completed switch run, so only the first
  * run after a switch is dry-run-only. The default profile clears the marker.
  * To prevent live processing of never-previewed pending files after a
@@ -1160,7 +1214,13 @@ function recordAppliedProfile_(props, profileSwitch, pendingFileCount) {
   try {
     const defaultProfile = getDomainProfileRegistry_().DEFAULT_DOMAIN_PROFILE
     if (profileSwitch.currentProfile === defaultProfile) {
-      props.deleteProperty(profileSwitch.key)
+      if (hasOtherRootNonDefaultMarker_(props, profileSwitch.key)) {
+        // Keep an explicit marker so another root's history is not re-read
+        // as a fresh switch on every run.
+        props.setProperty(profileSwitch.key, defaultProfile)
+      } else {
+        props.deleteProperty(profileSwitch.key)
+      }
     } else {
       props.setProperty(profileSwitch.key, profileSwitch.currentProfile)
     }
@@ -1821,8 +1881,12 @@ function processDriveFilesWithAiIngester() {
     var files = null
     if (ctx.processedCount < MAX_FILES_PER_RUN) {
       didOpenTreeIterator = true
+      // A switch preview sweeps from the start with its own token, never the
+      // live one, so a pre-switch live token cannot hide a prefix of files.
       var continuationToken = props.getProperty(
-        'DRIVE_INGESTER_CONTINUATION_TOKEN'
+        switchGuard.profileSwitch.switched
+          ? DRIVE_INGESTER_SWITCH_TREE_TOKEN_KEY_
+          : 'DRIVE_INGESTER_CONTINUATION_TOKEN'
       )
       if (continuationToken) {
         try {
@@ -1853,7 +1917,33 @@ function processDriveFilesWithAiIngester() {
     inspectedCount =
       inboxInspectedCount + looseInspectedCount + treeInspectedCount
 
-    if (didOpenTreeIterator && !config.cleanupDryRun) {
+    var switchTreeIncomplete = false
+    if (switchGuard.profileSwitch.switched) {
+      // Persist the switch sweep position in its own key; the profile is
+      // recorded only once a full pass from the start has finished.
+      if (!didOpenTreeIterator) {
+        switchTreeIncomplete = true
+      } else if (files && files.hasNext()) {
+        switchTreeIncomplete = true
+        try {
+          props.setProperty(
+            DRIVE_INGESTER_SWITCH_TREE_TOKEN_KEY_,
+            files.getContinuationToken()
+          )
+        } catch (switchTokenErr) {
+          console.warn(
+            '[processDriveFilesWithAiIngester] Failed to save switch sweep token: ' +
+              switchTokenErr.message
+          )
+        }
+      } else {
+        try {
+          props.deleteProperty(DRIVE_INGESTER_SWITCH_TREE_TOKEN_KEY_)
+        } catch (e) {
+          switchTreeIncomplete = true
+        }
+      }
+    } else if (didOpenTreeIterator && !config.cleanupDryRun) {
       if (files && files.hasNext()) {
         try {
           props.setProperty(
@@ -1886,15 +1976,7 @@ function processDriveFilesWithAiIngester() {
         )
           ? 1
           : 0
-        // Also check if the main tree scan completed during the dry-run.
-        // If the scan iterator has more files and we stopped due to budget limits,
-        // the full sweep is not yet previewed, so the next run stays dry-run-only.
-        if (
-          !remainingPendingCount &&
-          config.cleanupDryRun &&
-          files &&
-          files.hasNext()
-        ) {
+        if (pendingPreviewIncomplete_ || switchTreeIncomplete) {
           remainingPendingCount = 1
         }
       } catch (e) {

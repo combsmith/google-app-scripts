@@ -8294,6 +8294,25 @@ describe('dry-run-only first run after a profile switch (#734)', () => {
       expect(props.store).toEqual({})
     })
 
+    test('returning to household keeps an explicit marker while another root holds a non-default one', () => {
+      const props = mkProps({ 'DRIVE_INGESTER_PROFILE:root-a': 'business' })
+      props.getProperties = () => props.store
+      const state = detectProfileSwitch_(props, {
+        driveRootFolderId: 'root-b',
+        domainProfile: 'household',
+      })
+      expect(state.switched).toBe(true)
+      recordAppliedProfile_(props, state)
+      expect(props.store['DRIVE_INGESTER_PROFILE:root-b']).toBe('household')
+      expect(props.store['DRIVE_INGESTER_PROFILE:root-a']).toBe('business')
+      expect(
+        detectProfileSwitch_(props, {
+          driveRootFolderId: 'root-b',
+          domainProfile: 'household',
+        }).switched
+      ).toBe(false)
+    })
+
     test('recording is a no-op without a switch and tolerates write failures', () => {
       const props = mkProps({})
       recordAppliedProfile_(props, { key: KEY, switched: false })
@@ -8450,6 +8469,31 @@ describe('dry-run-only first run after a profile switch (#734)', () => {
       expect(props.deleteProperty).not.toHaveBeenCalledWith(KEY)
     })
 
+    test('a switch preview sweeps from the start with its own token and records only after a full pass', () => {
+      props = mkProps({
+        [KEY]: 'business',
+        DRIVE_INGESTER_CONTINUATION_TOKEN: 'live-token',
+      })
+      global.DriveApp.searchFiles = jest.fn(() => {
+        const it = iter([testFile])
+        it.hasNext = () => true
+        return it
+      })
+      processDriveFilesWithAiIngester()
+      expect(global.DriveApp.continueFileIterator).not.toHaveBeenCalled()
+      expect(props.store.DRIVE_INGESTER_SWITCH_TREE_TOKEN).toBe('next-cursor')
+      expect(props.store.DRIVE_INGESTER_CONTINUATION_TOKEN).toBe('live-token')
+      expect(props.store[KEY]).toBe('business')
+
+      global.DriveApp.continueFileIterator = jest.fn(() => iter([]))
+      processDriveFilesWithAiIngester()
+      expect(global.DriveApp.continueFileIterator).toHaveBeenCalledWith(
+        'next-cursor'
+      )
+      expect(props.store.DRIVE_INGESTER_SWITCH_TREE_TOKEN).toBeUndefined()
+      expect(props.store[KEY]).toBeUndefined()
+    })
+
     test('a run that throws does not record the profile, so the next run stays dry', () => {
       props = mkProps({ [KEY]: 'business' })
       global.DriveApp.searchFiles = jest.fn(() => {
@@ -8559,6 +8603,47 @@ describe('dry-run preview of pending tagging queue (#734 review)', () => {
       expect(seen).toEqual(['a', 'b', 'c', 'a'])
       expect(store.DRIVE_INGESTER_PENDING_PREVIEW_CURSOR).toBe('b')
       mod.processPendingTagging_(props, cfg, services, 2)
+      expect(store.DRIVE_INGESTER_PENDING_PREVIEW_CURSOR).toBeUndefined()
+      jest.restoreAllMocks()
+    })
+
+    test('a failed preview holds the cursor at the failed entry, and an empty queue clears it', () => {
+      const mod = require(modPath)
+      const store = {}
+      const props = {
+        getProperty: (k) => (k in store ? store[k] : null),
+        setProperty: (k, v) => {
+          store[k] = String(v)
+        },
+        deleteProperty: (k) => {
+          delete store[k]
+        },
+      }
+      for (const id of ['a', 'b']) {
+        mod.recordPendingTagging_(props, id, id + '.pdf', {
+          canonicalDomain: '01_Household',
+          title: id,
+        })
+      }
+      jest.spyOn(console, 'warn').mockImplementation(() => {})
+      const services = {
+        DriveApp: {
+          getFileById: jest.fn(() => ({
+            isTrashed: () => false,
+            getMimeType: () => {
+              throw new Error('boom')
+            },
+          })),
+        },
+      }
+      mod.processPendingTagging_(props, { cleanupDryRun: true }, services, 10)
+      expect(store.DRIVE_INGESTER_PENDING_PREVIEW_CURSOR).toBe('a')
+
+      store.DRIVE_INGESTER_PENDING_PREVIEW_CURSOR = 'stale'
+      for (const k of Object.keys(store)) {
+        if (k.startsWith('DRIVE_INGESTER_PENDING_TAGGING')) delete store[k]
+      }
+      mod.processPendingTagging_(props, { cleanupDryRun: true }, services, 10)
       expect(store.DRIVE_INGESTER_PENDING_PREVIEW_CURSOR).toBeUndefined()
       jest.restoreAllMocks()
     })
