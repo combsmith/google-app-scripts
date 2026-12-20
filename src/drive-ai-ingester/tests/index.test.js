@@ -8326,6 +8326,18 @@ describe('dry-run-only first run after a profile switch (#734)', () => {
       ).toBe(false)
     })
 
+    test('an unreadable root-change check fails closed to a switch', () => {
+      const props = mkProps({})
+      props.getProperties = () => {
+        throw new Error('quota')
+      }
+      const state = detectProfileSwitch_(props, {
+        driveRootFolderId: 'root-b',
+        domainProfile: 'household',
+      })
+      expect(state.switched).toBe(true)
+    })
+
     test('recording is a no-op without a switch and tolerates write failures', () => {
       const props = mkProps({})
       recordAppliedProfile_(props, { key: KEY, switched: false })

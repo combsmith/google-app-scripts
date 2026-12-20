@@ -1134,6 +1134,8 @@ function detectProfileSwitch_(props, config) {
           '[profile-switch] Could not check for root change; unreadable: ' +
             e.message
         )
+        // Unreadable root-change state fails closed: treat as a switch.
+        rootChanged = true
       }
     }
   } catch (e) {
