@@ -8716,5 +8716,47 @@ describe('dry-run preview of pending tagging queue (#734 review)', () => {
       expect(mod.readPendingTaggingMap_(props).t1).toBeDefined()
       jest.restoreAllMocks()
     })
+
+    test('a getFileById lookup error during preview keeps profile marker unrecorded', () => {
+      const mod = require(modPath)
+      const store = {}
+      const props = {
+        getProperty: (k) => (k in store ? store[k] : null),
+        setProperty: (k, v) => {
+          store[k] = String(v)
+        },
+        deleteProperty: (k) => {
+          delete store[k]
+        },
+      }
+      mod.recordPendingTagging_(props, 'flakyfile', 'doc.pdf', {
+        canonicalDomain: '01_Household',
+        title: 'Doc',
+      })
+      jest.spyOn(console, 'warn').mockImplementation(() => {})
+      const cfg = {
+        cleanupDryRun: true,
+        canonicalDomains: ['01_Household'],
+        domainProfile: 'household',
+      }
+      const services = {
+        DriveApp: {
+          getFileById: jest.fn(() => {
+            throw new Error('Drive API transient error')
+          }),
+        },
+      }
+      mod.processPendingTagging_(props, cfg, services, 10)
+      const profileKey = mod.profileMarkerKey_(cfg)
+      const profileSwitch = mod.detectProfileSwitch_(props, cfg)
+      expect(profileSwitch.switched).toBe(false)
+      mod.recordAppliedProfile_(
+        props,
+        { switched: true, currentProfile: 'household', key: profileKey },
+        0
+      )
+      expect(store[profileKey]).toBeUndefined()
+      jest.restoreAllMocks()
+    })
   })
 })
