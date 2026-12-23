@@ -27,11 +27,6 @@ locals {
     "iamcredentials.googleapis.com",
     "sts.googleapis.com",
   ])
-
-  ci_roles = toset([
-    "roles/serviceusage.serviceUsageAdmin",
-    "roles/iam.workloadIdentityPoolViewer",
-  ])
 }
 
 resource "google_project_service" "required" {
@@ -42,10 +37,6 @@ resource "google_project_service" "required" {
   disable_on_destroy = false
 }
 
-resource "google_project_iam_member" "ci_roles" {
-  for_each = local.ci_roles
-
-  project = var.project_id
-  role    = each.value
-  member  = "serviceAccount:${var.ci_service_account_email}"
-}
+# NOTE: the CI service account's IAM bindings are managed exclusively by
+# scripts/bootstrap-gcp-organizerbot.sh. The CI account intentionally lacks
+# resourcemanager.projects.{get,set}IamPolicy, so Terraform must not manage them.
