@@ -1,0 +1,275 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# One-time bootstrap script for the OrganizerBot Google Cloud project under
+# owner@combsmith.com (combsmith.com organization).
+#
+# Creates (idempotently):
+#   - GCP project under the combsmith.com organization (and links billing if given)
+#   - Required bootstrap APIs (iam, iamcredentials, sts, serviceusage, storage)
+#   - GCS bucket for Terraform remote state (uniform access + versioning)
+#   - organizerbot-ci service account with least-privilege IAM roles
+#   - github-actions WIF pool + GitHub OIDC provider permitting BOTH
+#     combsmith/google-app-scripts and combsmith/organizerbot (rename-safe)
+#   - GitHub Actions secrets: GCP_PROJECT_ID, GCP_WORKLOAD_IDENTITY_PROVIDER,
+#     GCP_SERVICE_ACCOUNT, TF_STATE_BUCKET
+
+PROJECT_ID=""
+ORG_ID=""
+BILLING_ACCOUNT=""
+REPO="combsmith/google-app-scripts"
+STATE_BUCKET=""
+REGION="us-central1"
+DRY_RUN="false"
+ALLOW_ANY_ACCOUNT="false"
+EXPECTED_ACCOUNT="owner@combsmith.com"
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/bootstrap-gcp-organizerbot.sh --project-id <id> [options]
+
+Options:
+  --project-id <id>         Target GCP project ID (required)
+  --org-id <id>             GCP organization ID (auto-detected for combsmith.com if omitted)
+  --billing-account <id>    Optional billing account ID to link to the project
+  --repo <owner/name>       GitHub repo to store secrets on (default: combsmith/google-app-scripts)
+  --state-bucket <name>     GCS bucket for Terraform state (default: organizerbot-tfstate-<project-id>)
+  --region <region>         GCS bucket region (default: us-central1)
+  --dry-run                 Print commands without executing any mutations
+  --allow-any-account       Skip owner@combsmith.com active account check
+  -h, --help                Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --project-id)
+      PROJECT_ID="${2:-}"
+      shift 2
+      ;;
+    --org-id)
+      ORG_ID="${2:-}"
+      shift 2
+      ;;
+    --billing-account)
+      BILLING_ACCOUNT="${2:-}"
+      shift 2
+      ;;
+    --repo)
+      REPO="${2:-}"
+      shift 2
+      ;;
+    --state-bucket)
+      STATE_BUCKET="${2:-}"
+      shift 2
+      ;;
+    --region)
+      REGION="${2:-}"
+      shift 2
+      ;;
+    --dry-run)
+      DRY_RUN="true"
+      shift
+      ;;
+    --allow-any-account)
+      ALLOW_ANY_ACCOUNT="true"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ -z "${PROJECT_ID}" ]]; then
+  echo "Error: --project-id is required." >&2
+  usage >&2
+  exit 2
+fi
+
+if [[ -z "${STATE_BUCKET}" ]]; then
+  STATE_BUCKET="organizerbot-tfstate-${PROJECT_ID}"
+fi
+
+SA_NAME="organizerbot-ci"
+SA_EMAIL="${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
+WIF_POOL="github-actions"
+WIF_PROVIDER="github"
+
+run_cmd() {
+  if [[ "${DRY_RUN}" == "true" ]]; then
+    printf '[dry-run] %s\n' "$*"
+  else
+    "$@"
+  fi
+}
+
+if [[ "${DRY_RUN}" != "true" ]]; then
+  for bin in gcloud gh; do
+    if ! command -v "${bin}" >/dev/null 2>&1; then
+      echo "Error: required command '${bin}' not found in PATH." >&2
+      exit 1
+    fi
+  done
+
+  if [[ "${ALLOW_ANY_ACCOUNT}" != "true" ]]; then
+    ACTIVE_ACCOUNT="$(gcloud auth list --filter=status:ACTIVE --format='value(account)' | head -n1)"
+    if [[ "${ACTIVE_ACCOUNT}" != "${EXPECTED_ACCOUNT}" ]]; then
+      echo "Error: active gcloud account is '${ACTIVE_ACCOUNT:-none}', expected '${EXPECTED_ACCOUNT}'." >&2
+      echo "Run 'gcloud auth login ${EXPECTED_ACCOUNT}' or pass --allow-any-account." >&2
+      exit 1
+    fi
+  fi
+
+  if [[ -z "${ORG_ID}" ]]; then
+    ORG_ID="$(gcloud organizations list --filter='displayName:combsmith.com' --format='value(name)' | head -n1 | sed 's|organizations/||')"
+    if [[ -z "${ORG_ID}" ]]; then
+      echo "Error: could not auto-detect combsmith.com organization ID. Pass --org-id <id>." >&2
+      exit 1
+    fi
+  fi
+else
+  ORG_ID="${ORG_ID:-<ORG_ID>}"
+fi
+
+echo "==> Project: ${PROJECT_ID} (org: ${ORG_ID})"
+if [[ "${DRY_RUN}" == "true" ]] || ! gcloud projects describe "${PROJECT_ID}" >/dev/null 2>&1; then
+  run_cmd gcloud projects create "${PROJECT_ID}" \
+    --organization="${ORG_ID}" \
+    --name="OrganizerBot"
+else
+  echo "    Project ${PROJECT_ID} already exists."
+fi
+
+if [[ -n "${BILLING_ACCOUNT}" ]]; then
+  run_cmd gcloud billing projects link "${PROJECT_ID}" \
+    --billing-account="${BILLING_ACCOUNT}"
+fi
+
+if [[ "${DRY_RUN}" == "true" ]]; then
+  PROJECT_NUMBER="<PROJECT_NUMBER>"
+else
+  PROJECT_NUMBER="$(gcloud projects describe "${PROJECT_ID}" --format='value(projectNumber)')"
+fi
+
+echo "==> Enabling bootstrap APIs"
+run_cmd gcloud services enable \
+  iam.googleapis.com \
+  iamcredentials.googleapis.com \
+  sts.googleapis.com \
+  serviceusage.googleapis.com \
+  storage.googleapis.com \
+  --project="${PROJECT_ID}"
+
+echo "==> Ensuring GCS Terraform state bucket gs://${STATE_BUCKET}"
+if [[ "${DRY_RUN}" == "true" ]] || ! gcloud storage buckets describe "gs://${STATE_BUCKET}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+  run_cmd gcloud storage buckets create "gs://${STATE_BUCKET}" \
+    --project="${PROJECT_ID}" \
+    --location="${REGION}" \
+    --uniform-bucket-level-access
+  run_cmd gcloud storage buckets update "gs://${STATE_BUCKET}" \
+    --project="${PROJECT_ID}" \
+    --versioning
+else
+  echo "    Bucket gs://${STATE_BUCKET} already exists."
+fi
+
+echo "==> Ensuring CI service account ${SA_EMAIL}"
+if [[ "${DRY_RUN}" == "true" ]] || ! gcloud iam service-accounts describe "${SA_EMAIL}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+  run_cmd gcloud iam service-accounts create "${SA_NAME}" \
+    --project="${PROJECT_ID}" \
+    --display-name="OrganizerBot CI/CD"
+else
+  echo "    Service account ${SA_EMAIL} already exists."
+fi
+
+echo "==> Granting least-privilege IAM roles"
+for role in roles/serviceusage.serviceUsageAdmin roles/iam.workloadIdentityPoolViewer; do
+  run_cmd gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+    --member="serviceAccount:${SA_EMAIL}" \
+    --role="${role}" \
+    --condition=None
+done
+
+run_cmd gcloud storage buckets add-iam-policy-binding "gs://${STATE_BUCKET}" \
+  --member="serviceAccount:${SA_EMAIL}" \
+  --role="roles/storage.objectAdmin"
+
+echo "==> Ensuring Workload Identity Pool (${WIF_POOL}) and GitHub OIDC Provider (${WIF_PROVIDER})"
+if [[ "${DRY_RUN}" == "true" ]] || ! gcloud iam workload-identity-pools describe "${WIF_POOL}" --project="${PROJECT_ID}" --location="global" >/dev/null 2>&1; then
+  run_cmd gcloud iam workload-identity-pools create "${WIF_POOL}" \
+    --project="${PROJECT_ID}" \
+    --location="global" \
+    --display-name="GitHub Actions"
+else
+  echo "    WIF pool ${WIF_POOL} already exists."
+fi
+
+if [[ "${DRY_RUN}" == "true" ]] || ! gcloud iam workload-identity-pools providers describe "${WIF_PROVIDER}" --project="${PROJECT_ID}" --location="global" --workload-identity-pool="${WIF_POOL}" >/dev/null 2>&1; then
+  run_cmd gcloud iam workload-identity-pools providers create-oidc "${WIF_PROVIDER}" \
+    --project="${PROJECT_ID}" \
+    --location="global" \
+    --workload-identity-pool="${WIF_POOL}" \
+    --display-name="GitHub" \
+    --issuer-uri="https://token.actions.githubusercontent.com" \
+    --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.repository_owner=assertion.repository_owner" \
+    --attribute-condition="assertion.repository_owner == 'combsmith' && (assertion.repository == 'combsmith/google-app-scripts' || assertion.repository == 'combsmith/organizerbot')"
+else
+  echo "    WIF provider ${WIF_PROVIDER} already exists."
+fi
+
+echo "==> Binding WIF principalSets for both combsmith/google-app-scripts and combsmith/organizerbot"
+for allowed_repo in combsmith/google-app-scripts combsmith/organizerbot; do
+  run_cmd gcloud iam service-accounts add-iam-policy-binding "${SA_EMAIL}" \
+    --project="${PROJECT_ID}" \
+    --role="roles/iam.workloadIdentityUser" \
+    --member="principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${WIF_POOL}/attribute.repository/${allowed_repo}"
+done
+
+WIF_PROVIDER_PATH="projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${WIF_POOL}/providers/${WIF_PROVIDER}"
+
+echo "==> Setting GitHub Actions secrets on ${REPO}"
+run_cmd gh secret set GCP_PROJECT_ID --repo "${REPO}" --body "${PROJECT_ID}"
+run_cmd gh secret set GCP_WORKLOAD_IDENTITY_PROVIDER --repo "${REPO}" --body "${WIF_PROVIDER_PATH}"
+run_cmd gh secret set GCP_SERVICE_ACCOUNT --repo "${REPO}" --body "${SA_EMAIL}"
+run_cmd gh secret set TF_STATE_BUCKET --repo "${REPO}" --body "${STATE_BUCKET}"
+
+cat <<EOF
+
+==> Manual Google Search Console & Google Auth Platform Checklist (owner@combsmith.com)
+Google does not expose a public API or Terraform resource for External OAuth consent
+screens or External Web Client Authorized JavaScript Origins. Complete these once:
+
+1. Google Search Console (as owner@combsmith.com, Owner/Editor on ${PROJECT_ID}):
+   - Verify domain ownership for: combsmith.com (DNS TXT record in Cloudflare)
+
+2. Google Auth Platform -> Branding (project: ${PROJECT_ID}):
+   - App name: OrganizerBot
+   - User support email: owner@combsmith.com (or support@combsmith.com)
+   - App home page: https://combsmith.com/organizerbot/
+   - Privacy policy link: https://combsmith.com/organizerbot/privacy
+   - Authorized domain: combsmith.com
+   - Developer contact email: support@combsmith.com
+
+3. Google Auth Platform -> Data Access (Scopes):
+   - https://www.googleapis.com/auth/script.projects
+   - https://www.googleapis.com/auth/drive.file
+   - https://www.googleapis.com/auth/gmail.labels
+   - https://www.googleapis.com/auth/calendar.readonly
+   - email
+
+4. Google Auth Platform -> Clients -> Create Client (Web application):
+   - Authorized JavaScript origins (add BOTH so cutover never causes origin_mismatch):
+     * https://organizerbot.combsmith.com
+     * https://combsmith.github.io
+
+5. Sync the new OAuth Client ID into GitHub:
+   gh variable set OAUTH_CLIENT_ID --repo ${REPO} --body "<CLIENT_ID>"
+   Then update OAUTH_CLIENT_ID in deploy/index.html (PICKER_APP_ID derives automatically).
+EOF
