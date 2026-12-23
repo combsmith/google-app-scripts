@@ -193,8 +193,7 @@ echo "==> Granting least-privilege IAM roles"
 for role in roles/serviceusage.serviceUsageAdmin roles/iam.workloadIdentityPoolViewer; do
   run_cmd gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
     --member="serviceAccount:${SA_EMAIL}" \
-    --role="${role}" \
-    --condition=None
+    --role="${role}"
 done
 
 run_cmd gcloud storage buckets add-iam-policy-binding "gs://${STATE_BUCKET}" \
@@ -221,7 +220,12 @@ if [[ "${DRY_RUN}" == "true" ]] || ! gcloud iam workload-identity-pools provider
     --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.repository_owner=assertion.repository_owner" \
     --attribute-condition="assertion.repository_owner == 'combsmith' && (assertion.repository == 'combsmith/google-app-scripts' || assertion.repository == 'combsmith/organizerbot')"
 else
-  echo "    WIF provider ${WIF_PROVIDER} already exists."
+  echo "    WIF provider ${WIF_PROVIDER} already exists; updating attribute condition."
+  run_cmd gcloud iam workload-identity-pools providers update-oidc "${WIF_PROVIDER}" \
+    --project="${PROJECT_ID}" \
+    --location="global" \
+    --workload-identity-pool="${WIF_POOL}" \
+    --attribute-condition="assertion.repository_owner == 'combsmith' && (assertion.repository == 'combsmith/google-app-scripts' || assertion.repository == 'combsmith/organizerbot')"
 fi
 
 echo "==> Binding WIF principalSets for both combsmith/google-app-scripts and combsmith/organizerbot"
@@ -260,6 +264,7 @@ screens or External Web Client Authorized JavaScript Origins. Complete these onc
 3. Google Auth Platform -> Data Access (Scopes):
    - https://www.googleapis.com/auth/script.projects
    - https://www.googleapis.com/auth/drive.file
+   - https://www.googleapis.com/auth/drive.readonly
    - https://www.googleapis.com/auth/gmail.labels
    - https://www.googleapis.com/auth/calendar.readonly
    - email

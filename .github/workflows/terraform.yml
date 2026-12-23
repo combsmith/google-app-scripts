@@ -130,5 +130,5 @@ jobs:
         run: exit 1
 
       - name: Terraform Apply
-        if: steps.prereqs.outputs.configured == 'true' && (github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
+        if: steps.prereqs.outputs.configured == 'true' && (github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
         run: terraform apply -auto-approve tfplan

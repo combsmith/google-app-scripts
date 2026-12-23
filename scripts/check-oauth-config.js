@@ -73,7 +73,10 @@ async function checkBrandingUrls(urls, fetchImpl = fetch) {
   const errors = []
   for (const url of urls) {
     try {
-      const res = await fetchImpl(url, { method: 'GET' })
+      const res = await fetchImpl(url, {
+        method: 'GET',
+        signal: AbortSignal.timeout(5000),
+      })
       if (res.status !== 200) {
         errors.push(`Branding URL ${url} returned HTTP ${res.status}.`)
       }
