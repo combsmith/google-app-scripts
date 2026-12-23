@@ -1853,6 +1853,9 @@
           }
         } catch {
           // best-effort; ignore errors
+        } finally {
+          // Completion signal (used by UI tests to await the stored lookup).
+          document.body.dataset.deploymentsLoaded = 'true'
         }
       }
 
@@ -1888,6 +1891,9 @@
             } catch {
               return null
             }
+            // A concurrent redeploy may have stored a replacement ID while the
+            // lookup was in flight; do not resurrect the stale project.
+            if (getStoredScriptId(s.id, title) !== scriptId) return null
             deployedScripts.set(s.id, { scriptId, title })
             return { scriptId, title, catalogId: s.id }
           }

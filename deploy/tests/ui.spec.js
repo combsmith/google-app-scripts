@@ -542,6 +542,10 @@ test.describe('deploy index.html', () => {
 
     await signIn(page)
     await lookup
+    await expect(page.locator('body')).toHaveAttribute(
+      'data-deployments-loaded',
+      'true'
+    )
     await expect(page.locator('#step3-card')).toBeHidden()
     // localStorage is shared across accounts and concurrent redeploys, so a 404
     // must not erase the stored entry.
@@ -638,6 +642,10 @@ test.describe('deploy index.html', () => {
 
     await signIn(page)
     await lookup
+    await expect(page.locator('body')).toHaveAttribute(
+      'data-deployments-loaded',
+      'true'
+    )
     await expect(page.locator('#step3-card')).toBeHidden()
   })
 
