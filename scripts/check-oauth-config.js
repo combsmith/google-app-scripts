@@ -12,14 +12,14 @@ const CLIENT_ID_PATTERN = /^\d+-[a-z0-9-]+\.apps\.googleusercontent\.com$/i
 
 function extractOAuthConfig(html) {
   const clientMatch = html.match(
-    /const\s+OAUTH_CLIENT_ID\s*=\s*['"]([^'"]+)['"]/
+    /^\s*const\s+OAUTH_CLIENT_ID\s*=\s*['"]([^'"]+)['"]/m
   )
   const pickerDerived =
-    /const\s+PICKER_APP_ID\s*=\s*OAUTH_CLIENT_ID\.split\(['"]-['"]\)\[0\]/.test(
+    /^\s*const\s+PICKER_APP_ID\s*=\s*OAUTH_CLIENT_ID\.split\(['"]-['"]\)\[0\]/m.test(
       html
     )
   const pickerLiteralMatch = html.match(
-    /const\s+PICKER_APP_ID\s*=\s*['"](\d+)['"]/
+    /^\s*const\s+PICKER_APP_ID\s*=\s*['"]([^'"]*)['"]/m
   )
 
   return {
@@ -129,22 +129,29 @@ async function runCheck({
   }
 }
 
-/* istanbul ignore next */
+async function main(
+  argv,
+  {
+    log = console.log,
+    warn = console.warn,
+    error = console.error,
+    run = runCheck,
+  } = {}
+) {
+  try {
+    const { exitCode, errors, warnings } = await run(parseArgs(argv))
+    for (const warning of warnings) warn(warning)
+    for (const err of errors) error(`ERROR: ${err}`)
+    if (exitCode === 0) log('OAuth configuration check passed.')
+    return exitCode
+  } catch (err) {
+    error(`ERROR: ${err.message}`)
+    return 1
+  }
+}
+
 if (require.main === module) {
-  const opts = parseArgs(process.argv.slice(2))
-  runCheck(opts)
-    .then(({ exitCode, errors, warnings }) => {
-      for (const warning of warnings) console.warn(warning)
-      for (const error of errors) console.error(`ERROR: ${error}`)
-      if (exitCode === 0) {
-        console.log('OAuth configuration check passed.')
-      }
-      process.exit(exitCode)
-    })
-    .catch((err) => {
-      console.error(`ERROR: ${err.message}`)
-      process.exit(1)
-    })
+  main(process.argv.slice(2)).then((code) => process.exit(code))
 }
 
 module.exports = {
@@ -154,4 +161,5 @@ module.exports = {
   checkBrandingUrls,
   parseArgs,
   runCheck,
+  main,
 }

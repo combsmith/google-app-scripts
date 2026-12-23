@@ -6,6 +6,7 @@ const {
   checkBrandingUrls,
   runCheck,
   parseArgs,
+  main,
 } = require('../check-oauth-config')
 
 describe('check-oauth-config', () => {
@@ -160,11 +161,17 @@ describe('check-oauth-config', () => {
 
   describe('parseArgs', () => {
     it('parses flags and defaults cleanly', () => {
-      expect(parseArgs([])).toEqual({
-        deployHtmlPath: path.resolve(process.cwd(), 'deploy', 'index.html'),
-        expectedClientId: '',
-        skipNetwork: false,
-      })
+      const saved = process.env.OAUTH_CLIENT_ID
+      delete process.env.OAUTH_CLIENT_ID
+      try {
+        expect(parseArgs([])).toEqual({
+          deployHtmlPath: path.resolve(process.cwd(), 'deploy', 'index.html'),
+          expectedClientId: '',
+          skipNetwork: false,
+        })
+      } finally {
+        if (saved !== undefined) process.env.OAUTH_CLIENT_ID = saved
+      }
       expect(
         parseArgs([
           '--file',
@@ -178,6 +185,53 @@ describe('check-oauth-config', () => {
         expectedClientId: SAMPLE_CLIENT_ID,
         skipNetwork: true,
       })
+    })
+  })
+
+  describe('extractOAuthConfig anchoring', () => {
+    it('ignores commented-out OAUTH_CLIENT_ID', () => {
+      const html = `// const OAUTH_CLIENT_ID = '${SAMPLE_CLIENT_ID}'`
+      expect(extractOAuthConfig(html).clientId).toBeNull()
+    })
+
+    it('captures malformed PICKER_APP_ID and fails validation', () => {
+      const html = `const OAUTH_CLIENT_ID = '${SAMPLE_CLIENT_ID}'\nconst PICKER_APP_ID = 'not-a-number'`
+      const config = extractOAuthConfig(html)
+      expect(config.pickerAppIdLiteral).toBe('not-a-number')
+      expect(validateOAuthConfig(config, '').errors[0]).toContain(
+        'PICKER_APP_ID'
+      )
+    })
+  })
+
+  describe('main', () => {
+    const io = () => ({ log: jest.fn(), warn: jest.fn(), error: jest.fn() })
+
+    it('returns 0 and logs on success', async () => {
+      const o = io()
+      const run = jest
+        .fn()
+        .mockResolvedValue({ exitCode: 0, errors: [], warnings: ['w'] })
+      expect(await main([], { ...o, run })).toBe(0)
+      expect(o.warn).toHaveBeenCalledWith('w')
+      expect(o.log).toHaveBeenCalledWith('OAuth configuration check passed.')
+    })
+
+    it('returns 1 and reports errors', async () => {
+      const o = io()
+      const run = jest
+        .fn()
+        .mockResolvedValue({ exitCode: 1, errors: ['bad'], warnings: [] })
+      expect(await main([], { ...o, run })).toBe(1)
+      expect(o.error).toHaveBeenCalledWith('ERROR: bad')
+      expect(o.log).not.toHaveBeenCalled()
+    })
+
+    it('returns 1 when the check throws', async () => {
+      const o = io()
+      const run = jest.fn().mockRejectedValue(new Error('boom'))
+      expect(await main([], { ...o, run })).toBe(1)
+      expect(o.error).toHaveBeenCalledWith('ERROR: boom')
     })
   })
 

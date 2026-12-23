@@ -6,7 +6,7 @@ set -euo pipefail
 #
 # Creates (idempotently):
 #   - GCP project under the combsmith.com organization (and links billing if given)
-#   - Required bootstrap APIs (iam, iamcredentials, sts, serviceusage, storage)
+#   - Required bootstrap APIs (cloudresourcemanager, iam, iamcredentials, sts, serviceusage, storage)
 #   - GCS bucket for Terraform remote state (uniform access + versioning)
 #   - organizerbot-ci service account with least-privilege IAM roles
 #   - github-actions WIF pool + GitHub OIDC provider permitting BOTH
@@ -101,6 +101,9 @@ SA_NAME="organizerbot-ci"
 SA_EMAIL="${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
 WIF_POOL="github-actions"
 WIF_PROVIDER="github"
+# Pull-request OIDC tokens (untrusted, PR-controlled code) must never impersonate
+# the state-writing CI service account.
+WIF_CONDITION="assertion.repository_owner == 'combsmith' && (assertion.repository == 'combsmith/google-app-scripts' || assertion.repository == 'combsmith/organizerbot') && assertion.event_name != 'pull_request'"
 
 run_cmd() {
   if [[ "${DRY_RUN}" == "true" ]]; then
@@ -144,7 +147,12 @@ if [[ "${DRY_RUN}" == "true" ]] || ! gcloud projects describe "${PROJECT_ID}" >/
     --organization="${ORG_ID}" \
     --name="OrganizerBot"
 else
-  echo "    Project ${PROJECT_ID} already exists."
+  PROJECT_PARENT="$(gcloud projects describe "${PROJECT_ID}" --format='value(parent.type,parent.id)' | tr '\t' ':')"
+  if [[ "${PROJECT_PARENT}" != "organization:${ORG_ID}" ]]; then
+    echo "Error: existing project ${PROJECT_ID} has parent '${PROJECT_PARENT:-none}', expected 'organization:${ORG_ID}'. Refusing to modify it." >&2
+    exit 1
+  fi
+  echo "    Project ${PROJECT_ID} already exists in organization ${ORG_ID}."
 fi
 
 if [[ -n "${BILLING_ACCOUNT}" ]]; then
@@ -160,6 +168,7 @@ fi
 
 echo "==> Enabling bootstrap APIs"
 run_cmd gcloud services enable \
+  cloudresourcemanager.googleapis.com \
   iam.googleapis.com \
   iamcredentials.googleapis.com \
   sts.googleapis.com \
@@ -177,6 +186,10 @@ if [[ "${DRY_RUN}" == "true" ]] || ! gcloud storage buckets describe "gs://${STA
     --project="${PROJECT_ID}" \
     --versioning
 else
+  run_cmd gcloud storage buckets update "gs://${STATE_BUCKET}" \
+    --project="${PROJECT_ID}" \
+    --uniform-bucket-level-access \
+    --versioning
   echo "    Bucket gs://${STATE_BUCKET} already exists."
 fi
 
@@ -218,14 +231,14 @@ if [[ "${DRY_RUN}" == "true" ]] || ! gcloud iam workload-identity-pools provider
     --display-name="GitHub" \
     --issuer-uri="https://token.actions.githubusercontent.com" \
     --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.repository_owner=assertion.repository_owner" \
-    --attribute-condition="assertion.repository_owner == 'combsmith' && (assertion.repository == 'combsmith/google-app-scripts' || assertion.repository == 'combsmith/organizerbot')"
+    --attribute-condition="${WIF_CONDITION}"
 else
   echo "    WIF provider ${WIF_PROVIDER} already exists; updating attribute condition."
   run_cmd gcloud iam workload-identity-pools providers update-oidc "${WIF_PROVIDER}" \
     --project="${PROJECT_ID}" \
     --location="global" \
     --workload-identity-pool="${WIF_POOL}" \
-    --attribute-condition="assertion.repository_owner == 'combsmith' && (assertion.repository == 'combsmith/google-app-scripts' || assertion.repository == 'combsmith/organizerbot')"
+    --attribute-condition="${WIF_CONDITION}"
 fi
 
 echo "==> Binding WIF principalSets for both combsmith/google-app-scripts and combsmith/organizerbot"
@@ -276,5 +289,5 @@ screens or External Web Client Authorized JavaScript Origins. Complete these onc
 
 5. Sync the new OAuth Client ID into GitHub:
    gh variable set OAUTH_CLIENT_ID --repo ${REPO} --body "<CLIENT_ID>"
-   Then update OAUTH_CLIENT_ID in deploy/index.html (PICKER_APP_ID derives automatically).
+   Then update OAUTH_CLIENT_ID in deploy/index.html.
 EOF

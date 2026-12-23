@@ -27,13 +27,9 @@ jobs:
     permissions:
       contents: read
       id-token: write
-      pull-requests: write
     defaults:
       run:
         working-directory: infra/terraform
-    env:
-      TF_VAR_project_id: ${{ secrets.GCP_PROJECT_ID }}
-      TF_VAR_ci_service_account_email: ${{ secrets.GCP_SERVICE_ACCOUNT }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -59,7 +55,10 @@ jobs:
           WIF_SA: ${{ secrets.GCP_SERVICE_ACCOUNT }}
           TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
         run: |
-          if [ -z "${PROJECT_ID}" ] || [ -z "${WIF_PROVIDER}" ] || [ -z "${WIF_SA}" ] || [ -z "${TF_STATE_BUCKET}" ]; then
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            echo "configured=false" >> "${GITHUB_OUTPUT}"
+            echo "Pull request: validation only. GCP credentials are never issued to PR-controlled Terraform."
+          elif [ -z "${PROJECT_ID}" ] || [ -z "${WIF_PROVIDER}" ] || [ -z "${WIF_SA}" ] || [ -z "${TF_STATE_BUCKET}" ]; then
             echo "configured=false" >> "${GITHUB_OUTPUT}"
             echo "::warning::Skipping Terraform plan/apply — GCP WIF secrets not configured yet. Run scripts/bootstrap-gcp-organizerbot.sh first."
           else
@@ -83,47 +82,11 @@ jobs:
       - name: Terraform Plan
         if: steps.prereqs.outputs.configured == 'true'
         id: plan
+        env:
+          TF_VAR_project_id: ${{ secrets.GCP_PROJECT_ID }}
+          TF_VAR_ci_service_account_email: ${{ secrets.GCP_SERVICE_ACCOUNT }}
         run: terraform plan -no-color -out=tfplan 2>&1 | tee /tmp/tfplan.txt; exit ${PIPESTATUS[0]}
         continue-on-error: true
-
-      - name: Comment plan on PR
-        if: steps.prereqs.outputs.configured == 'true' && github.event_name == 'pull_request'
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        env:
-          PLAN_OUTCOME: ${{ steps.plan.outcome }}
-        with:
-          script: |
-            const fs = require('fs')
-            const plan = (
-              fs.existsSync('/tmp/tfplan.txt')
-                ? fs.readFileSync('/tmp/tfplan.txt', 'utf8')
-                : ''
-            ).substring(0, 60000)
-            const body = `### Terraform Plan\n\`\`\`\n${plan}\n\`\`\`\n*Plan: ${process.env.PLAN_OUTCOME}*`
-
-            const { data: comments } = await github.rest.issues.listComments({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.issue.number,
-            })
-            const existing = comments.find((c) =>
-              c.body?.includes('### Terraform Plan')
-            )
-            if (existing) {
-              await github.rest.issues.updateComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                comment_id: existing.id,
-                body,
-              })
-            } else {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: context.issue.number,
-                body,
-              })
-            }
 
       - name: Terraform Plan Status
         if: steps.prereqs.outputs.configured == 'true' && steps.plan.outcome == 'failure'
