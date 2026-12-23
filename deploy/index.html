@@ -1794,14 +1794,20 @@
           const q = encodeURIComponent(
             "mimeType='application/vnd.google-apps.script' and name contains 'Petry-Projects' and trashed=false"
           )
-          const res = await fetch(
-            `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)&pageSize=50`,
-            { headers: { Authorization: `Bearer ${accessToken}` } }
-          )
-          // A failed listing (e.g. 403 when Drive scope is declined) still
-          // falls through to the localStorage lookup below.
-          const data = res.ok ? await res.json() : {}
-          const files = data.files || []
+          // A failed listing (e.g. 403 when Drive scope is declined, network
+          // error, or invalid JSON) still falls through to the localStorage
+          // lookup below.
+          let files = []
+          try {
+            const res = await fetch(
+              `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)&pageSize=50`,
+              { headers: { Authorization: `Bearer ${accessToken}` } }
+            )
+            const data = res.ok ? await res.json() : {}
+            files = data.files || []
+          } catch {
+            files = []
+          }
 
           // Match Drive files to our catalog entries by title
           const found = []
@@ -1840,7 +1846,7 @@
           if (recovered.length > 0) {
             renderScriptList()
             setDeployEnabled()
-            renderConfigCards([...found, ...recovered])
+            renderConfigCards(recovered)
             for (const p of recovered) {
               checkProjectVersion(p.scriptId, p.catalogId)
             }
@@ -1864,27 +1870,19 @@
             if (!scriptId) return null
             try {
               const res = await fetch(
-                `${APPS_SCRIPT_API}/projects/${scriptId}`,
+                `${APPS_SCRIPT_API}/projects/${scriptId}/content`,
                 {
                   headers: { Authorization: `Bearer ${accessToken}` },
                 }
               )
               if (!res.ok) {
-                if (res.status === 404) {
-                  // Project no longer exists; drop the dead entry.
-                  try {
-                    const map = JSON.parse(
-                      localStorage.getItem(DEPLOY_STORAGE_KEY) || '{}'
-                    )
-                    delete map[s.id + '\n' + title]
-                    localStorage.setItem(
-                      DEPLOY_STORAGE_KEY,
-                      JSON.stringify(map)
-                    )
-                  } catch {
-                    /* best-effort */
-                  }
-                }
+                // localStorage is shared across Google accounts in this browser
+                // and a concurrent redeploy may have stored a replacement ID
+                // while this lookup was in flight, so do not delete on 404.
+                return null
+              }
+              const data = await res.json()
+              if (!(data.files || []).some((f) => f.name === 'code')) {
                 return null
               }
             } catch {

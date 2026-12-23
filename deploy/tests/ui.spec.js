@@ -543,6 +543,102 @@ test.describe('deploy index.html', () => {
     await signIn(page)
     await lookup
     await expect(page.locator('#step3-card')).toBeHidden()
+    // localStorage is shared across accounts and concurrent redeploys, so a 404
+    // must not erase the stored entry.
+    const stored = await page.evaluate(() =>
+      JSON.parse(localStorage.getItem('gas_copilot_deployed') || '{}')
+    )
+    expect(
+      stored[
+        'gmail-to-drive-by-labels\nPetry-Projects \u2013 Gmail to Drive By Labels'
+      ]
+    ).toBe('gone-script-id')
+  })
+
+  test('recovers a stored deployment when Drive listing request rejects', async ({
+    page,
+  }) => {
+    await page.evaluate(() => {
+      localStorage.setItem(
+        'gas_copilot_deployed',
+        JSON.stringify({
+          'gmail-to-drive-by-labels\nPetry-Projects \u2013 Gmail to Drive By Labels':
+            'recovered-after-drive-err',
+        })
+      )
+    })
+    await page.route(
+      'https://www.googleapis.com/drive/v3/**',
+      async (route) => {
+        await route.abort('failed')
+      }
+    )
+    await page.route('https://script.googleapis.com/**', async (route) => {
+      if (
+        route
+          .request()
+          .url()
+          .includes('/projects/recovered-after-drive-err/content')
+      ) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                name: 'code',
+                type: 'SERVER_JS',
+                source: '// @version 1.0.0\nfunction main() {}',
+              },
+            ],
+          }),
+        })
+      } else {
+        await route.continue()
+      }
+    })
+
+    await signIn(page)
+    await expect(page.locator('#step3-card')).toBeVisible()
+    await expect(
+      page.locator('#btn-configure-recovered-after-drive-err')
+    ).toBeVisible()
+  })
+
+  test('ignores a stored deployment whose content has no code file', async ({
+    page,
+  }) => {
+    await page.evaluate(() => {
+      localStorage.setItem(
+        'gas_copilot_deployed',
+        JSON.stringify({
+          'gmail-to-drive-by-labels\nPetry-Projects \u2013 Gmail to Drive By Labels':
+            'empty-project-id',
+        })
+      )
+    })
+    const lookup = page.waitForResponse((resp) =>
+      resp.url().includes('/projects/empty-project-id/content')
+    )
+    await page.route('https://script.googleapis.com/**', async (route) => {
+      if (
+        route.request().url().includes('/projects/empty-project-id/content')
+      ) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [{ name: 'appsscript', type: 'JSON', source: '{}' }],
+          }),
+        })
+      } else {
+        await route.continue()
+      }
+    })
+
+    await signIn(page)
+    await lookup
+    await expect(page.locator('#step3-card')).toBeHidden()
   })
 
   test('handleSignIn uses the hardcoded Petry-Projects client ID', async ({
