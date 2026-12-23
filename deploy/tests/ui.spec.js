@@ -209,12 +209,19 @@ test.describe('deploy index.html', () => {
     await expect(page.locator('#step3-card')).toBeHidden()
   })
 
-  test('footer names the app and links to the repo and support email', async ({
+  test('footer names OrganizerBot and links homepage, privacy policy, repo, and support email', async ({
     page,
   }) => {
     const footer = page.locator('footer.site-footer')
     await expect(footer).toBeVisible()
-    await expect(footer).toContainText('CombSmith Script Deployer')
+    await expect(footer).toContainText('OrganizerBot')
+    await expect(footer).not.toContainText('CombSmith Script Deployer')
+    await expect(
+      footer.locator('a[href="https://combsmith.com/organizerbot/"]')
+    ).toBeVisible()
+    await expect(
+      footer.locator('a[href="https://combsmith.com/organizerbot/privacy"]')
+    ).toBeVisible()
     await expect(
       footer.locator(
         'a[href="https://github.com/combsmith/google-app-scripts"]'
