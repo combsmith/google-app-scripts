@@ -1898,7 +1898,12 @@
             return { scriptId, title, catalogId: s.id }
           }
         )
-        return (await Promise.all(checks)).filter(Boolean)
+        const results = (await Promise.all(checks)).filter(Boolean)
+        // Another lookup may have been pending while a project was deleted and
+        // redeployed; drop descriptors whose stored ID is no longer current.
+        return results.filter(
+          (p) => getStoredScriptId(p.catalogId, p.title) === p.scriptId
+        )
       }
 
       /**
