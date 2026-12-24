@@ -80,10 +80,12 @@ Google Cloud does not provide a public REST or Terraform API for **External** OA
    - Developer contact email: `support@combsmith.com`
 3. **Google Auth Platform → Data Access (Scopes):**
    - `https://www.googleapis.com/auth/script.projects`
-   - `https://www.googleapis.com/auth/drive.readonly`
+   - `https://www.googleapis.com/auth/drive.file`
    - `https://www.googleapis.com/auth/gmail.labels`
    - `https://www.googleapis.com/auth/calendar.readonly`
    - `email`
+
+   _(Note: only add `drive.readonly` temporarily if deploying before PR #697 merges; PR #697 removes it to avoid CASA verification.)_
 
 4. **Google Auth Platform → Clients → Create Client (`Web application`):**
    - Add **both** Authorized JavaScript Origins so the Phase 2 cutover never hits `origin_mismatch`:
