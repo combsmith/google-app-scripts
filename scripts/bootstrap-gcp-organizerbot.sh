@@ -314,6 +314,7 @@ screens or External Web Client Authorized JavaScript Origins. Complete these onc
 3. Google Auth Platform -> Data Access (Scopes):
    - https://www.googleapis.com/auth/script.projects
    - https://www.googleapis.com/auth/drive.file
+   - https://www.googleapis.com/auth/drive.readonly
    - https://www.googleapis.com/auth/gmail.labels
    - https://www.googleapis.com/auth/calendar.readonly
    - email
