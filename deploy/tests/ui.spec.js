@@ -652,14 +652,22 @@ test.describe('deploy index.html', () => {
   }) => {
     const key =
       'gmail-to-drive-by-labels\nPetry-Projects \u2013 Gmail to Drive By Labels'
+    let verificationRequestSeen = false
     await page.route('https://script.googleapis.com/**', async (route) => {
-      // Simulate a concurrent deploy storing a replacement ID mid-verification
-      await page.evaluate((k) => {
-        localStorage.setItem(
-          'gas_copilot_deployed',
-          JSON.stringify({ [k]: 'replacement-id' })
-        )
-      }, key)
+      // Simulate a concurrent deploy storing a replacement ID mid-verification,
+      // only on the first verification request for the linked project
+      if (
+        route.request().url().includes('/projects/stale-linked-id/content') &&
+        !verificationRequestSeen
+      ) {
+        verificationRequestSeen = true
+        await page.evaluate((k) => {
+          localStorage.setItem(
+            'gas_copilot_deployed',
+            JSON.stringify({ [k]: 'replacement-id' })
+          )
+        }, key)
+      }
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
