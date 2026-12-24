@@ -2186,6 +2186,15 @@
             )
             return
           }
+          // Refuse unrelated non-suite projects that do not define this entry's
+          // expected trigger function.
+          if (!source.includes(entry.triggerFn)) {
+            showStatus(
+              'error',
+              `❌ Project <code>${escapeHtml(scriptId)}</code> does not contain expected entry point <code>${escapeHtml(entry.triggerFn)}</code> for <strong>${escapeHtml(entry.name)}</strong>.`
+            )
+            return
+          }
         } catch (err) {
           showStatus(
             'error',

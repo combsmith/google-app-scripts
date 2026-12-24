@@ -672,7 +672,14 @@ test.describe('deploy index.html', () => {
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify({
-          files: [{ name: 'code', type: 'SERVER_JS', source: '// code' }],
+          files: [
+            {
+              name: 'code',
+              type: 'SERVER_JS',
+              source:
+                '// @version 1.0.0\nfunction storeEmailsAndAttachments() {}',
+            },
+          ],
         }),
       })
     })
@@ -2869,7 +2876,8 @@ test.describe('deploy index.html', () => {
               {
                 name: 'code',
                 type: 'SERVER_JS',
-                source: '// @version 1.0.0\nfunction main() {}',
+                source:
+                  '// @version 1.0.0\nfunction storeEmailsAndAttachments() {}',
               },
             ],
           }),
@@ -2937,5 +2945,46 @@ test.describe('deploy index.html', () => {
     expect(
       putContentUrls.some((u) => u.includes('/projects/linked-existing-123/'))
     ).toBe(true)
+  })
+
+  test('link existing project rejects unrelated non-suite projects', async ({
+    page,
+  }) => {
+    await page.route('https://script.googleapis.com/**', async (route) => {
+      if (
+        route.request().url().includes('/projects/unrelated-proj-1/content')
+      ) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                name: 'code',
+                type: 'SERVER_JS',
+                source: 'function main() {}',
+              },
+            ],
+          }),
+        })
+      } else {
+        await route.continue()
+      }
+    })
+
+    await signIn(page)
+    await page.evaluate(() => {
+      document.getElementById('recover-catalog-id').value =
+        'gmail-to-drive-by-labels'
+      document.getElementById('recover-script-id').value = 'unrelated-proj-1'
+    })
+    await page.evaluate(() => window.linkExistingProject())
+    await expect(page.locator('.status-error')).toContainText(
+      'does not contain expected entry point'
+    )
+    const stored = await page.evaluate(() =>
+      localStorage.getItem('gas_copilot_deployed')
+    )
+    expect(stored || '{}').not.toContain('unrelated-proj-1')
   })
 })
