@@ -188,7 +188,9 @@ if [[ "${DRY_RUN}" == "true" ]] || ! gcloud storage buckets describe "gs://${STA
 else
   run_cmd gcloud storage buckets update "gs://${STATE_BUCKET}" \
     --project="${PROJECT_ID}" \
-    --uniform-bucket-level-access \
+    --uniform-bucket-level-access
+  run_cmd gcloud storage buckets update "gs://${STATE_BUCKET}" \
+    --project="${PROJECT_ID}" \
     --versioning
   echo "    Bucket gs://${STATE_BUCKET} already exists."
 fi
