@@ -268,7 +268,10 @@ describe('bootstrap-gcp-organizerbot.sh', () => {
           (c) =>
             c.includes(
               'workload-identity-pools providers create-oidc github'
-            ) && c.includes("assertion.event_name != 'pull_request'")
+            ) &&
+            c.includes('attribute.ref=assertion.ref') &&
+            c.includes("assertion.ref == 'refs/heads/main'") &&
+            c.includes("assertion.event_name != 'pull_request'")
         )
       ).toBe(true)
       expect(
@@ -364,8 +367,11 @@ describe('bootstrap-gcp-organizerbot.sh', () => {
             c.includes(
               'workload-identity-pools providers update-oidc github'
             ) &&
+            c.includes('--attribute-mapping=') &&
+            c.includes('attribute.ref=assertion.ref') &&
             c.includes('--attribute-condition=') &&
             c.includes("assertion.repository_owner == 'combsmith'") &&
+            c.includes("assertion.ref == 'refs/heads/main'") &&
             c.includes("assertion.event_name != 'pull_request'")
         )
       ).toBe(true)

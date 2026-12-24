@@ -104,9 +104,10 @@ SA_NAME="organizerbot-ci"
 SA_EMAIL="${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
 WIF_POOL="github-actions"
 WIF_PROVIDER="github"
-# Pull-request OIDC tokens (untrusted, PR-controlled code) must never impersonate
+# Pull-request OIDC tokens and non-main branch tokens must never impersonate
 # the state-writing CI service account.
-WIF_CONDITION="assertion.repository_owner == 'combsmith' && (assertion.repository == 'combsmith/google-app-scripts' || assertion.repository == 'combsmith/organizerbot') && assertion.event_name != 'pull_request'"
+WIF_ATTRIBUTE_MAPPING="google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.repository_owner=assertion.repository_owner,attribute.ref=assertion.ref"
+WIF_CONDITION="assertion.repository_owner == 'combsmith' && (assertion.repository == 'combsmith/google-app-scripts' || assertion.repository == 'combsmith/organizerbot') && assertion.ref == 'refs/heads/main' && assertion.event_name != 'pull_request'"
 
 run_cmd() {
   if [[ "${DRY_RUN}" == "true" ]]; then
@@ -308,14 +309,15 @@ if [[ "${DRY_RUN}" == "true" ]] || ! gcloud iam workload-identity-pools provider
     --workload-identity-pool="${WIF_POOL}" \
     --display-name="GitHub" \
     --issuer-uri="https://token.actions.githubusercontent.com" \
-    --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.repository_owner=assertion.repository_owner" \
+    --attribute-mapping="${WIF_ATTRIBUTE_MAPPING}" \
     --attribute-condition="${WIF_CONDITION}"
 else
-  echo "    WIF provider ${WIF_PROVIDER} already exists; updating attribute condition."
+  echo "    WIF provider ${WIF_PROVIDER} already exists; updating attribute mapping and condition."
   run_cmd gcloud iam workload-identity-pools providers update-oidc "${WIF_PROVIDER}" \
     --project="${PROJECT_ID}" \
     --location="global" \
     --workload-identity-pool="${WIF_POOL}" \
+    --attribute-mapping="${WIF_ATTRIBUTE_MAPPING}" \
     --attribute-condition="${WIF_CONDITION}"
 fi
 

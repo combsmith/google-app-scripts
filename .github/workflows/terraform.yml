@@ -102,15 +102,9 @@ jobs:
 
       - name: Terraform Plan
         if: steps.prereqs.outputs.configured == 'true'
-        id: plan
         env:
           TF_VAR_project_id: ${{ secrets.GCP_PROJECT_ID }}
-        run: terraform plan -no-color -out=tfplan 2>&1 | tee /tmp/tfplan.txt; exit ${PIPESTATUS[0]}
-        continue-on-error: true
-
-      - name: Terraform Plan Status
-        if: steps.prereqs.outputs.configured == 'true' && steps.plan.outcome == 'failure'
-        run: exit 1
+        run: terraform plan -no-color -out=tfplan
 
       - name: Terraform Apply
         if: steps.prereqs.outputs.configured == 'true' && (github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')

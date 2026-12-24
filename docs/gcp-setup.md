@@ -62,7 +62,7 @@ What this script creates idempotently:
 Once `GCP_PROJECT_ID`, `GCP_WORKLOAD_IDENTITY_PROVIDER`, and `GCP_SERVICE_ACCOUNT` exist, `.github/workflows/terraform.yml` automatically:
 
 - Runs `terraform fmt -check -recursive`, `terraform init -backend=false`, and `terraform validate` on every PR touching `infra/terraform/**` (even before bootstrap).
-- Does not authenticate to GCP on pull requests (PR-controlled Terraform must not receive credentials); the WIF provider also rejects `pull_request` tokens. Plan and apply run only on `main` pushes or manual dispatch targeting `main`; dispatches on other branches are validation only.
+- Does not authenticate to GCP on pull requests (PR-controlled Terraform must not receive credentials); the WIF provider restricts impersonation to `refs/heads/main` (rejecting both `pull_request` and non-`main` branch runs). Plan and apply run only on `main` pushes or manual dispatch targeting `main`; dispatches on other branches are validation only.
 - Uses ephemeral local state until `TF_STATE_BUCKET` is configured (after billing is linked), then automatically injects `backend_override.tf` to upgrade to GCS remote state.
 - Runs `terraform plan` + `terraform apply` on a `main` push or a manual dispatch targeting `main`, managing the 8 required APIs (`script`, `gmail`, `calendar-json`, `drive`, `picker`, `iam`, `iamcredentials`, `sts`). CI IAM bindings are owned solely by the bootstrap script, not Terraform.
 
