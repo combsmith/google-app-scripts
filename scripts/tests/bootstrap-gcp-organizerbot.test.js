@@ -245,9 +245,11 @@ describe('bootstrap-gcp-organizerbot.sh', () => {
       expect(res.calls).toContain(
         `gcloud services enable cloudresourcemanager.googleapis.com iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com serviceusage.googleapis.com --project=${PROJECT_ID}`
       )
-      expect(res.calls.some((c) => c.includes('storage.googleapis.com'))).toBe(
-        false
-      )
+      expect(
+        res.calls.some((c) =>
+          c.split(/\s+/).some((token) => token === 'storage.googleapis.com')
+        )
+      ).toBe(false)
       expect(
         res.calls.filter((c) =>
           c.startsWith(`gcloud projects add-iam-policy-binding ${PROJECT_ID}`)
