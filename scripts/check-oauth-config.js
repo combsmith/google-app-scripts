@@ -120,9 +120,12 @@ async function checkJsOriginAllowed(clientId, origin, fetchImpl = fetch) {
       ]
     }
     const body = await res.text()
-    if (/origin_mismatch|redirect_uri_mismatch|invalid_request/i.test(body)) {
+    const match = body.match(
+      /origin_mismatch|redirect_uri_mismatch|invalid_request/i
+    )
+    if (match) {
       return [
-        `OAuth JS origin ${parsed.origin} is rejected by client ${clientId} (origin_mismatch).`,
+        `OAuth JS origin ${parsed.origin} is rejected by client ${clientId} (${match[0].toLowerCase()}).`,
       ]
     }
     return []

@@ -341,6 +341,23 @@ describe('check-oauth-config', () => {
       )
     })
 
+    it('reports the actual matched error type from the response body', async () => {
+      for (const type of ['redirect_uri_mismatch', 'invalid_request']) {
+        const f = jest.fn().mockResolvedValue({
+          status: 200,
+          text: async () => `<div>Error 400: ${type.toUpperCase()}</div>`,
+        })
+        const errors = await checkJsOriginAllowed(
+          SAMPLE_CLIENT_ID,
+          'https://organizerbot.combsmith.com',
+          f
+        )
+        expect(errors).toHaveLength(1)
+        expect(errors[0]).toContain(`(${type})`)
+        expect(errors[0]).not.toContain('origin_mismatch')
+      }
+    })
+
     it('reports origin_mismatch, non-200 status, invalid URL, and fetch failure', async () => {
       const mismatchFetch = jest.fn().mockResolvedValue({
         status: 200,
