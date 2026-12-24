@@ -281,6 +281,10 @@ test.describe('deploy index.html', () => {
     )
     await signIn(page)
     await driveLookup
+    await expect(page.locator('body')).toHaveAttribute(
+      'data-deployments-loaded',
+      'true'
+    )
     await expect(page.locator('#step3-card')).toBeHidden()
   })
 
