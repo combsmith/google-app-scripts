@@ -31,7 +31,15 @@ Then run for real (both `--org-id` and `--billing-account` are optional — on a
   --project-id combsmith-organizerbot
 ```
 
-To place the project inside an organization or enable GCS remote state right away (or later once billing is linked):
+To enable GCS remote state later on an existing standalone project (omit `--org-id`):
+
+```bash
+./scripts/bootstrap-gcp-organizerbot.sh \
+  --project-id combsmith-organizerbot \
+  --billing-account <BILLING_ACCOUNT_ID>
+```
+
+To provision a new project inside a GCP organization instead:
 
 ```bash
 ./scripts/bootstrap-gcp-organizerbot.sh \
@@ -76,6 +84,9 @@ Google Cloud does not provide a public REST or Terraform API for **External** OA
    - `https://www.googleapis.com/auth/gmail.labels`
    - `https://www.googleapis.com/auth/calendar.readonly`
    - `email`
+
+   _(Note: only add `drive.readonly` temporarily if deploying before PR #697 merges; PR #697 removes it to avoid CASA verification.)_
+
 4. **Google Auth Platform → Clients → Create Client (`Web application`):**
    - Add **both** Authorized JavaScript Origins so the Phase 2 cutover never hits `origin_mismatch`:
      - `https://organizerbot.combsmith.com`

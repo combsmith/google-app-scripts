@@ -24,6 +24,8 @@ REGION="us-central1"
 DRY_RUN="false"
 ALLOW_ANY_ACCOUNT="false"
 EXPECTED_ACCOUNT="owner@combsmith.com"
+IAM_PROPAGATION_MAX_ATTEMPTS="${IAM_PROPAGATION_MAX_ATTEMPTS:-6}"
+IAM_PROPAGATION_RETRY_DELAY="${IAM_PROPAGATION_RETRY_DELAY:-5}"
 
 usage() {
   cat <<'EOF'
@@ -114,6 +116,37 @@ run_cmd() {
   fi
 }
 
+grant_project_role() {
+  local role="$1"
+  if [[ "${DRY_RUN}" == "true" ]]; then
+    run_cmd gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+      --member="serviceAccount:${SA_EMAIL}" \
+      --role="${role}"
+    return 0
+  fi
+
+  local attempt=1
+  local err_file
+  err_file="$(mktemp)"
+  while true; do
+    if gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+      --member="serviceAccount:${SA_EMAIL}" \
+      --role="${role}" 2>"${err_file}"; then
+      rm -f "${err_file}"
+      return 0
+    fi
+    if grep -q "does not exist" "${err_file}" && (( attempt < IAM_PROPAGATION_MAX_ATTEMPTS )); then
+      echo "    Waiting for service account IAM propagation (attempt ${attempt}/${IAM_PROPAGATION_MAX_ATTEMPTS})..." >&2
+      attempt=$((attempt + 1))
+      sleep "${IAM_PROPAGATION_RETRY_DELAY}"
+      continue
+    fi
+    cat "${err_file}" >&2
+    rm -f "${err_file}"
+    return 1
+  done
+}
+
 if [[ "${DRY_RUN}" != "true" ]]; then
   for bin in gcloud gh; do
     if ! command -v "${bin}" >/dev/null 2>&1; then
@@ -132,12 +165,18 @@ if [[ "${DRY_RUN}" != "true" ]]; then
   fi
 
   if [[ -z "${ORG_ID}" ]]; then
-    ORG_ID="$(gcloud organizations list --filter='displayName:combsmith.com' --format='value(name)' 2>/dev/null | head -n1 | sed 's|organizations/||' || true)"
+    if ! ORG_OUTPUT="$(gcloud organizations list --filter='displayName:combsmith.com' --format='value(name)')"; then
+      echo "Error: failed to query GCP organizations. Fix gcloud permissions or pass --org-id <id>." >&2
+      exit 1
+    fi
+    ORG_ID="$(printf '%s\n' "${ORG_OUTPUT}" | sed -n '1p' | sed 's|organizations/||')"
   fi
 fi
 
 if [[ -n "${ORG_ID}" ]]; then
   echo "==> Project: ${PROJECT_ID} (org: ${ORG_ID})"
+elif [[ "${DRY_RUN}" == "true" ]]; then
+  echo "==> Project: ${PROJECT_ID} (org: auto-detect combsmith.com, or standalone if none)"
 else
   echo "==> Project: ${PROJECT_ID} (standalone account — no organization)"
 fi
@@ -148,6 +187,9 @@ if [[ "${DRY_RUN}" == "true" ]] || ! gcloud projects describe "${PROJECT_ID}" >/
       --organization="${ORG_ID}" \
       --name="OrganizerBot"
   else
+    if [[ "${DRY_RUN}" == "true" ]]; then
+      echo "    (live run will add --organization=<id> if a combsmith.com org is detected)"
+    fi
     run_cmd gcloud projects create "${PROJECT_ID}" \
       --name="OrganizerBot"
   fi
@@ -174,7 +216,10 @@ if [[ -n "${BILLING_ACCOUNT}" ]]; then
     --billing-account="${BILLING_ACCOUNT}"
   HAS_BILLING="true"
 elif [[ "${DRY_RUN}" != "true" ]]; then
-  BILLING_ENABLED="$(gcloud billing projects describe "${PROJECT_ID}" --format='value(billingEnabled)' 2>/dev/null || true)"
+  if ! BILLING_ENABLED="$(gcloud billing projects describe "${PROJECT_ID}" --format='value(billingEnabled)')"; then
+    echo "Error: failed to query billing status for ${PROJECT_ID}. Pass --billing-account <id> or fix gcloud billing permissions." >&2
+    exit 1
+  fi
   if [[ "${BILLING_ENABLED}" == "True" || "${BILLING_ENABLED}" == "true" ]]; then
     HAS_BILLING="true"
   fi
@@ -206,9 +251,7 @@ fi
 
 echo "==> Granting least-privilege IAM roles"
 for role in roles/serviceusage.serviceUsageAdmin roles/iam.workloadIdentityPoolViewer; do
-  run_cmd gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
-    --member="serviceAccount:${SA_EMAIL}" \
-    --role="${role}"
+  grant_project_role "${role}"
 done
 
 if [[ "${HAS_BILLING}" == "true" ]]; then
@@ -292,6 +335,15 @@ run_cmd gh secret set GCP_WORKLOAD_IDENTITY_PROVIDER --repo "${REPO}" --body "${
 run_cmd gh secret set GCP_SERVICE_ACCOUNT --repo "${REPO}" --body "${SA_EMAIL}"
 if [[ "${HAS_BILLING}" == "true" ]]; then
   run_cmd gh secret set TF_STATE_BUCKET --repo "${REPO}" --body "${STATE_BUCKET}"
+elif [[ "${DRY_RUN}" != "true" ]]; then
+  if ! SECRET_LIST="$(gh secret list --repo "${REPO}")"; then
+    echo "Error: failed to list GitHub secrets on ${REPO} to check for stale TF_STATE_BUCKET." >&2
+    exit 1
+  fi
+  if printf '%s\n' "${SECRET_LIST}" | awk '{print $1}' | grep -qx "TF_STATE_BUCKET"; then
+    echo "==> Billing is disabled; removing stale TF_STATE_BUCKET secret from ${REPO}"
+    run_cmd gh secret delete TF_STATE_BUCKET --repo "${REPO}"
+  fi
 fi
 
 cat <<EOF
@@ -314,10 +366,10 @@ screens or External Web Client Authorized JavaScript Origins. Complete these onc
 3. Google Auth Platform -> Data Access (Scopes):
    - https://www.googleapis.com/auth/script.projects
    - https://www.googleapis.com/auth/drive.file
-   - https://www.googleapis.com/auth/drive.readonly
    - https://www.googleapis.com/auth/gmail.labels
    - https://www.googleapis.com/auth/calendar.readonly
    - email
+   (Note: only add drive.readonly temporarily if deploying before PR #697 merges; PR #697 removes it to avoid CASA verification.)
 
 4. Google Auth Platform -> Clients -> Create Client (Web application):
    - Authorized JavaScript origins (add BOTH so cutover never causes origin_mismatch):
