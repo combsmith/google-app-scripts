@@ -359,11 +359,14 @@ describe('bootstrap-gcp-organizerbot.sh', () => {
         `gcloud storage buckets update gs://${STATE_BUCKET} --project=${PROJECT_ID} --versioning`
       )
       expect(
-        res.calls.some((c) =>
-          c.includes('workload-identity-pools providers update-oidc github') &&
-          c.includes('--attribute-condition=') &&
-          c.includes("assertion.repository_owner == 'combsmith'") &&
-          c.includes("assertion.event_name != 'pull_request'")
+        res.calls.some(
+          (c) =>
+            c.includes(
+              'workload-identity-pools providers update-oidc github'
+            ) &&
+            c.includes('--attribute-condition=') &&
+            c.includes("assertion.repository_owner == 'combsmith'") &&
+            c.includes("assertion.event_name != 'pull_request'")
         )
       ).toBe(true)
       expect(res.calls).toContain(
