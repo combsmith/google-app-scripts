@@ -58,6 +58,9 @@ jobs:
           if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
             echo "configured=false" >> "${GITHUB_OUTPUT}"
             echo "Pull request: validation only. GCP credentials are never issued to PR-controlled Terraform."
+          elif [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "configured=false" >> "${GITHUB_OUTPUT}"
+            echo "::warning::Manual dispatch on ${GITHUB_REF}: GCP credentials are only issued for refs/heads/main."
           elif [ -z "${PROJECT_ID}" ] || [ -z "${WIF_PROVIDER}" ] || [ -z "${WIF_SA}" ] || [ -z "${TF_STATE_BUCKET}" ]; then
             echo "configured=false" >> "${GITHUB_OUTPUT}"
             echo "::warning::Skipping Terraform plan/apply — GCP WIF secrets not configured yet. Run scripts/bootstrap-gcp-organizerbot.sh first."

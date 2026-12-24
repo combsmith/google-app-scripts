@@ -46,8 +46,8 @@ What this script creates idempotently:
 Once those four secrets exist, `.github/workflows/terraform.yml` automatically:
 
 - Runs `terraform fmt -check -recursive`, `terraform init -backend=false`, and `terraform validate` on every PR touching `infra/terraform/**` (even before bootstrap).
-- Does not authenticate to GCP on pull requests (PR-controlled Terraform must not receive credentials); the WIF provider also rejects `pull_request` tokens. Plan and apply run only on `main` pushes or manual dispatch.
-- Runs `terraform plan` + `terraform apply` on merge to `main` (or manual dispatch), managing the 8 required APIs (`script`, `gmail`, `calendar-json`, `drive`, `picker`, `iam`, `iamcredentials`, `sts`). CI IAM bindings are owned solely by the bootstrap script, not Terraform.
+- Does not authenticate to GCP on pull requests (PR-controlled Terraform must not receive credentials); the WIF provider also rejects `pull_request` tokens. Plan and apply run only on `main` pushes or manual dispatch targeting `main`; dispatches on other branches are validation only.
+- Runs `terraform plan` + `terraform apply` on a `main` push or a manual dispatch targeting `main`, managing the 8 required APIs (`script`, `gmail`, `calendar-json`, `drive`, `picker`, `iam`, `iamcredentials`, `sts`). CI IAM bindings are owned solely by the bootstrap script, not Terraform.
 
 ## 3. Manual Google Search Console & OAuth Consent Screen Steps
 
@@ -63,6 +63,7 @@ Google Cloud does not provide a public REST or Terraform API for **External** OA
    - Developer contact email: `support@combsmith.com`
 3. **Google Auth Platform → Data Access (Scopes):**
    - `https://www.googleapis.com/auth/script.projects`
+   - `https://www.googleapis.com/auth/drive.file`
    - `https://www.googleapis.com/auth/drive.readonly`
    - `https://www.googleapis.com/auth/gmail.labels`
    - `https://www.googleapis.com/auth/calendar.readonly`
