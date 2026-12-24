@@ -480,14 +480,12 @@
 
       // Required OAuth scopes:
       //   script.projects  — create, read, and update Apps Script projects
-      //   drive.file       — trash projects this app deployed (deleteScript)
       //   drive.readonly   — detect existing projects + browse via Picker API
       //   gmail.labels     — list Gmail labels for config dropdowns
       //   calendar.readonly — list calendars for config dropdowns
       //   email            — get user's email for default recipient
       const OAUTH_SCOPE =
         'https://www.googleapis.com/auth/script.projects ' +
-        'https://www.googleapis.com/auth/drive.file ' +
         'https://www.googleapis.com/auth/drive.readonly ' +
         'https://www.googleapis.com/auth/gmail.labels ' +
         'https://www.googleapis.com/auth/calendar.readonly ' +

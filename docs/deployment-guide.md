@@ -27,7 +27,6 @@ Scripts deploy into the **user's own Google Apps Script environment**. There is 
 | Scope               | Purpose                                                    |
 | ------------------- | ---------------------------------------------------------- |
 | `script.projects`   | Create and update Apps Script projects                     |
-| `drive.file`        | Reserved for trashing deployed scripts (not exposed in UI) |
 | `drive.readonly`    | Drive Picker to browse and select existing files/folders   |
 | `gmail.labels`      | Read existing Gmail labels and create new ones             |
 | `calendar.readonly` | Read calendar list for dropdowns                           |
@@ -83,7 +82,7 @@ If you fork this repository and want the browser deployment to work:
    - Type: Web application
    - Add authorized JavaScript origins (GitHub Pages URL or localhost)
    - Copy Client ID into `deploy/index.html` (`OAUTH_CLIENT_ID` constant)
-   - Ensure scopes match: `script.projects`, `drive.file`, `drive.readonly`, `gmail.labels`, `calendar.readonly`, `email`
+   - Ensure scopes match: `script.projects`, `drive.readonly`, `gmail.labels`, `calendar.readonly`, `email`
 
 ## CI/CD Pipeline
 
