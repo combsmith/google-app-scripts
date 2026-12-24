@@ -2079,7 +2079,21 @@
         }
       }
 
+      let linkExistingInFlight = false
       async function linkExistingProject() {
+        if (linkExistingInFlight) return
+        linkExistingInFlight = true
+        const linkBtn = document.getElementById('btn-link-project')
+        if (linkBtn) linkBtn.disabled = true
+        try {
+          await linkExistingProjectImpl()
+        } finally {
+          linkExistingInFlight = false
+          if (linkBtn) linkBtn.disabled = false
+        }
+      }
+
+      async function linkExistingProjectImpl() {
         const selectEl = document.getElementById('recover-catalog-id')
         const inputEl = document.getElementById('recover-script-id')
         const catalogId = selectEl ? selectEl.value : ''

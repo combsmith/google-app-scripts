@@ -2614,9 +2614,11 @@ test.describe('deploy index.html', () => {
         })
       )
     })
+    let driveForbiddenCount = 0
     await page.route(
       'https://www.googleapis.com/drive/v3/files**',
       async (route) => {
+        driveForbiddenCount += 1
         await route.fulfill({
           status: 403,
           contentType: 'application/json',
@@ -2656,6 +2658,7 @@ test.describe('deploy index.html', () => {
     await expect(
       page.locator('#btn-configure-stored-after-403-id')
     ).toBeVisible()
+    expect(driveForbiddenCount).toBeGreaterThan(0)
   })
 
   test('preserves Drive-listed card when also recovering another project from localStorage', async ({
