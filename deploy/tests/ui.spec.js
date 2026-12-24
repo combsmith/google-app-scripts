@@ -2406,25 +2406,21 @@ test.describe('deploy index.html', () => {
     )
   })
 
-  test('includes CombSmith GA4 tag and queues config in dataLayer', async ({
+  test('bootstraps CombSmith GTM container and queues gtm.js start event', async ({
     page,
   }) => {
     await page.goto(PAGE_URL)
-    const gtagSrc = await page
+    const gtmSrc = await page
       .locator(
-        'script[src="https://www.googletagmanager.com/gtag/js?id=G-RKM2V4WQ9D"]'
+        'script[src="https://www.googletagmanager.com/gtm.js?id=GTM-TMXX4M9D"]'
       )
       .getAttribute('src')
-    expect(gtagSrc).toBe(
-      'https://www.googletagmanager.com/gtag/js?id=G-RKM2V4WQ9D'
+    expect(gtmSrc).toBe(
+      'https://www.googletagmanager.com/gtm.js?id=GTM-TMXX4M9D'
     )
-    const gaState = await page.evaluate(() => ({
-      hasGtag: typeof window.gtag === 'function',
-      events: Array.from(window.dataLayer || []).map((entry) =>
-        Array.from(entry)
-      ),
-    }))
-    expect(gaState.hasGtag).toBe(true)
-    expect(gaState.events).toContainEqual(['config', 'G-RKM2V4WQ9D'])
+    const events = await page.evaluate(() =>
+      Array.from(window.dataLayer || []).map((entry) => entry.event)
+    )
+    expect(events).toContain('gtm.js')
   })
 })
