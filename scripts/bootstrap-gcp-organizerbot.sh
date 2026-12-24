@@ -226,7 +226,7 @@ if [[ "${HAS_BILLING}" == "true" ]]; then
       --project="${PROJECT_ID}" \
       --versioning
   else
-    BUCKET_PROJECT_NUMBER="$(gcloud storage buckets describe "gs://${STATE_BUCKET}" --format='value(projectNumber)')"
+    BUCKET_PROJECT_NUMBER="$(gcloud storage buckets describe "gs://${STATE_BUCKET}" --raw --format='value(projectNumber)')"
     if [[ "${BUCKET_PROJECT_NUMBER}" != "${PROJECT_NUMBER}" ]]; then
       echo "ERROR: gs://${STATE_BUCKET} belongs to project ${BUCKET_PROJECT_NUMBER}, not ${PROJECT_ID} (${PROJECT_NUMBER}); refusing to modify it." >&2
       exit 1
