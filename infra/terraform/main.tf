@@ -1,7 +1,10 @@
 terraform {
   required_version = ">= 1.5"
 
-  backend "gcs" {}
+  # Remote state backend is injected dynamically by .github/workflows/terraform.yml
+  # via backend_override.tf when TF_STATE_BUCKET is configured (after GCP billing is
+  # linked). Without TF_STATE_BUCKET, CI uses ephemeral local state — safe because
+  # google_project_service with disable_on_destroy = false is idempotent.
 
   required_providers {
     google = {

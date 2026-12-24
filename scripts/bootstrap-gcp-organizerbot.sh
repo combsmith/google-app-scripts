@@ -2,17 +2,18 @@
 set -euo pipefail
 
 # One-time bootstrap script for the OrganizerBot Google Cloud project under
-# owner@combsmith.com (combsmith.com organization).
+# owner@combsmith.com (standalone account or combsmith.com organization).
 #
 # Creates (idempotently):
-#   - GCP project under the combsmith.com organization (and links billing if given)
-#   - Required bootstrap APIs (cloudresourcemanager, iam, iamcredentials, sts, serviceusage, storage)
-#   - GCS bucket for Terraform remote state (uniform access + versioning)
+#   - GCP project (standalone if no org exists, or under --org-id / combsmith.com)
+#   - Free bootstrap APIs (cloudresourcemanager, iam, iamcredentials, sts, serviceusage)
 #   - organizerbot-ci service account with least-privilege IAM roles
+#   - If billing is linked: enables storage.googleapis.com, creates GCS state bucket
+#     (uniform access + versioning), grants roles/storage.objectAdmin, and sets TF_STATE_BUCKET
 #   - github-actions WIF pool + GitHub OIDC provider permitting BOTH
 #     combsmith/google-app-scripts and combsmith/organizerbot (rename-safe)
 #   - GitHub Actions secrets: GCP_PROJECT_ID, GCP_WORKLOAD_IDENTITY_PROVIDER,
-#     GCP_SERVICE_ACCOUNT, TF_STATE_BUCKET
+#     GCP_SERVICE_ACCOUNT (and TF_STATE_BUCKET when billing is linked)
 
 PROJECT_ID=""
 ORG_ID=""
@@ -30,7 +31,7 @@ Usage: scripts/bootstrap-gcp-organizerbot.sh --project-id <id> [options]
 
 Options:
   --project-id <id>         Target GCP project ID (required)
-  --org-id <id>             GCP organization ID (auto-detected for combsmith.com if omitted)
+  --org-id <id>             Optional GCP organization ID (auto-detected for combsmith.com if present; standalone if none)
   --billing-account <id>    Optional billing account ID to link to the project
   --repo <owner/name>       GitHub repo to store secrets on (default: combsmith/google-app-scripts)
   --state-bucket <name>     GCS bucket for Terraform state (default: organizerbot-tfstate-<project-id>)
@@ -131,33 +132,52 @@ if [[ "${DRY_RUN}" != "true" ]]; then
   fi
 
   if [[ -z "${ORG_ID}" ]]; then
-    ORG_ID="$(gcloud organizations list --filter='displayName:combsmith.com' --format='value(name)' | head -n1 | sed 's|organizations/||')"
-    if [[ -z "${ORG_ID}" ]]; then
-      echo "Error: could not auto-detect combsmith.com organization ID. Pass --org-id <id>." >&2
-      exit 1
-    fi
+    ORG_ID="$(gcloud organizations list --filter='displayName:combsmith.com' --format='value(name)' 2>/dev/null | head -n1 | sed 's|organizations/||' || true)"
   fi
-else
-  ORG_ID="${ORG_ID:-<ORG_ID>}"
 fi
 
-echo "==> Project: ${PROJECT_ID} (org: ${ORG_ID})"
+if [[ -n "${ORG_ID}" ]]; then
+  echo "==> Project: ${PROJECT_ID} (org: ${ORG_ID})"
+else
+  echo "==> Project: ${PROJECT_ID} (standalone account — no organization)"
+fi
+
 if [[ "${DRY_RUN}" == "true" ]] || ! gcloud projects describe "${PROJECT_ID}" >/dev/null 2>&1; then
-  run_cmd gcloud projects create "${PROJECT_ID}" \
-    --organization="${ORG_ID}" \
-    --name="OrganizerBot"
+  if [[ -n "${ORG_ID}" ]]; then
+    run_cmd gcloud projects create "${PROJECT_ID}" \
+      --organization="${ORG_ID}" \
+      --name="OrganizerBot"
+  else
+    run_cmd gcloud projects create "${PROJECT_ID}" \
+      --name="OrganizerBot"
+  fi
 else
   PROJECT_PARENT="$(gcloud projects describe "${PROJECT_ID}" --format='value(parent.type,parent.id)' | tr '\t' ':')"
-  if [[ "${PROJECT_PARENT}" != "organization:${ORG_ID}" ]]; then
-    echo "Error: existing project ${PROJECT_ID} has parent '${PROJECT_PARENT:-none}', expected 'organization:${ORG_ID}'. Refusing to modify it." >&2
-    exit 1
+  if [[ -n "${ORG_ID}" ]]; then
+    if [[ "${PROJECT_PARENT}" != "organization:${ORG_ID}" ]]; then
+      echo "Error: existing project ${PROJECT_ID} has parent '${PROJECT_PARENT:-none}', expected 'organization:${ORG_ID}'. Refusing to modify it." >&2
+      exit 1
+    fi
+    echo "    Project ${PROJECT_ID} already exists in organization ${ORG_ID}."
+  else
+    if [[ -n "${PROJECT_PARENT}" && "${PROJECT_PARENT}" != ":" ]]; then
+      echo "Error: existing project ${PROJECT_ID} has parent '${PROJECT_PARENT}', expected standalone (no parent). Pass --org-id to target an org project." >&2
+      exit 1
+    fi
+    echo "    Project ${PROJECT_ID} already exists as a standalone project."
   fi
-  echo "    Project ${PROJECT_ID} already exists in organization ${ORG_ID}."
 fi
 
+HAS_BILLING="false"
 if [[ -n "${BILLING_ACCOUNT}" ]]; then
   run_cmd gcloud billing projects link "${PROJECT_ID}" \
     --billing-account="${BILLING_ACCOUNT}"
+  HAS_BILLING="true"
+elif [[ "${DRY_RUN}" != "true" ]]; then
+  BILLING_ENABLED="$(gcloud billing projects describe "${PROJECT_ID}" --format='value(billingEnabled)' 2>/dev/null || true)"
+  if [[ "${BILLING_ENABLED}" == "True" || "${BILLING_ENABLED}" == "true" ]]; then
+    HAS_BILLING="true"
+  fi
 fi
 
 if [[ "${DRY_RUN}" == "true" ]]; then
@@ -166,39 +186,14 @@ else
   PROJECT_NUMBER="$(gcloud projects describe "${PROJECT_ID}" --format='value(projectNumber)')"
 fi
 
-echo "==> Enabling bootstrap APIs"
+echo "==> Enabling free bootstrap APIs"
 run_cmd gcloud services enable \
   cloudresourcemanager.googleapis.com \
   iam.googleapis.com \
   iamcredentials.googleapis.com \
   sts.googleapis.com \
   serviceusage.googleapis.com \
-  storage.googleapis.com \
   --project="${PROJECT_ID}"
-
-echo "==> Ensuring GCS Terraform state bucket gs://${STATE_BUCKET}"
-if [[ "${DRY_RUN}" == "true" ]] || ! gcloud storage buckets describe "gs://${STATE_BUCKET}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
-  run_cmd gcloud storage buckets create "gs://${STATE_BUCKET}" \
-    --project="${PROJECT_ID}" \
-    --location="${REGION}" \
-    --uniform-bucket-level-access
-  run_cmd gcloud storage buckets update "gs://${STATE_BUCKET}" \
-    --project="${PROJECT_ID}" \
-    --versioning
-else
-  BUCKET_PROJECT_NUMBER="$(gcloud storage buckets describe "gs://${STATE_BUCKET}" --format='value(projectNumber)')"
-  if [[ "${BUCKET_PROJECT_NUMBER}" != "${PROJECT_NUMBER}" ]]; then
-    echo "ERROR: gs://${STATE_BUCKET} belongs to project ${BUCKET_PROJECT_NUMBER}, not ${PROJECT_ID} (${PROJECT_NUMBER}); refusing to modify it." >&2
-    exit 1
-  fi
-  run_cmd gcloud storage buckets update "gs://${STATE_BUCKET}" \
-    --project="${PROJECT_ID}" \
-    --uniform-bucket-level-access
-  run_cmd gcloud storage buckets update "gs://${STATE_BUCKET}" \
-    --project="${PROJECT_ID}" \
-    --versioning
-  echo "    Bucket gs://${STATE_BUCKET} already exists."
-fi
 
 echo "==> Ensuring CI service account ${SA_EMAIL}"
 if [[ "${DRY_RUN}" == "true" ]] || ! gcloud iam service-accounts describe "${SA_EMAIL}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
@@ -216,9 +211,42 @@ for role in roles/serviceusage.serviceUsageAdmin roles/iam.workloadIdentityPoolV
     --role="${role}"
 done
 
-run_cmd gcloud storage buckets add-iam-policy-binding "gs://${STATE_BUCKET}" \
-  --member="serviceAccount:${SA_EMAIL}" \
-  --role="roles/storage.objectAdmin"
+if [[ "${HAS_BILLING}" == "true" ]]; then
+  echo "==> Enabling storage.googleapis.com and ensuring GCS Terraform state bucket gs://${STATE_BUCKET}"
+  run_cmd gcloud services enable \
+    storage.googleapis.com \
+    --project="${PROJECT_ID}"
+
+  if [[ "${DRY_RUN}" == "true" ]] || ! gcloud storage buckets describe "gs://${STATE_BUCKET}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+    run_cmd gcloud storage buckets create "gs://${STATE_BUCKET}" \
+      --project="${PROJECT_ID}" \
+      --location="${REGION}" \
+      --uniform-bucket-level-access
+    run_cmd gcloud storage buckets update "gs://${STATE_BUCKET}" \
+      --project="${PROJECT_ID}" \
+      --versioning
+  else
+    BUCKET_PROJECT_NUMBER="$(gcloud storage buckets describe "gs://${STATE_BUCKET}" --format='value(projectNumber)')"
+    if [[ "${BUCKET_PROJECT_NUMBER}" != "${PROJECT_NUMBER}" ]]; then
+      echo "ERROR: gs://${STATE_BUCKET} belongs to project ${BUCKET_PROJECT_NUMBER}, not ${PROJECT_ID} (${PROJECT_NUMBER}); refusing to modify it." >&2
+      exit 1
+    fi
+    run_cmd gcloud storage buckets update "gs://${STATE_BUCKET}" \
+      --project="${PROJECT_ID}" \
+      --uniform-bucket-level-access
+    run_cmd gcloud storage buckets update "gs://${STATE_BUCKET}" \
+      --project="${PROJECT_ID}" \
+      --versioning
+    echo "    Bucket gs://${STATE_BUCKET} already exists."
+  fi
+
+  run_cmd gcloud storage buckets add-iam-policy-binding "gs://${STATE_BUCKET}" \
+    --member="serviceAccount:${SA_EMAIL}" \
+    --role="roles/storage.objectAdmin"
+else
+  echo "==> Billing not linked yet; skipping storage.googleapis.com, GCS state bucket, and TF_STATE_BUCKET."
+  echo "    Re-run with --billing-account <ID> later to enable GCS remote state automatically."
+fi
 
 echo "==> Ensuring Workload Identity Pool (${WIF_POOL}) and GitHub OIDC Provider (${WIF_PROVIDER})"
 if [[ "${DRY_RUN}" == "true" ]] || ! gcloud iam workload-identity-pools describe "${WIF_POOL}" --project="${PROJECT_ID}" --location="global" >/dev/null 2>&1; then
@@ -262,7 +290,9 @@ echo "==> Setting GitHub Actions secrets on ${REPO}"
 run_cmd gh secret set GCP_PROJECT_ID --repo "${REPO}" --body "${PROJECT_ID}"
 run_cmd gh secret set GCP_WORKLOAD_IDENTITY_PROVIDER --repo "${REPO}" --body "${WIF_PROVIDER_PATH}"
 run_cmd gh secret set GCP_SERVICE_ACCOUNT --repo "${REPO}" --body "${SA_EMAIL}"
-run_cmd gh secret set TF_STATE_BUCKET --repo "${REPO}" --body "${STATE_BUCKET}"
+if [[ "${HAS_BILLING}" == "true" ]]; then
+  run_cmd gh secret set TF_STATE_BUCKET --repo "${REPO}" --body "${STATE_BUCKET}"
+fi
 
 cat <<EOF
 
@@ -284,7 +314,6 @@ screens or External Web Client Authorized JavaScript Origins. Complete these onc
 3. Google Auth Platform -> Data Access (Scopes):
    - https://www.googleapis.com/auth/script.projects
    - https://www.googleapis.com/auth/drive.file
-   - https://www.googleapis.com/auth/drive.readonly
    - https://www.googleapis.com/auth/gmail.labels
    - https://www.googleapis.com/auth/calendar.readonly
    - email

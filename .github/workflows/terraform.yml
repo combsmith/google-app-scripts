@@ -61,11 +61,17 @@ jobs:
           elif [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ "${GITHUB_REF}" != "refs/heads/main" ]; then
             echo "configured=false" >> "${GITHUB_OUTPUT}"
             echo "::warning::Manual dispatch on ${GITHUB_REF}: GCP credentials are only issued for refs/heads/main."
-          elif [ -z "${PROJECT_ID}" ] || [ -z "${WIF_PROVIDER}" ] || [ -z "${WIF_SA}" ] || [ -z "${TF_STATE_BUCKET}" ]; then
+          elif [ -z "${PROJECT_ID}" ] || [ -z "${WIF_PROVIDER}" ] || [ -z "${WIF_SA}" ]; then
             echo "configured=false" >> "${GITHUB_OUTPUT}"
+            echo "use_gcs_backend=false" >> "${GITHUB_OUTPUT}"
             echo "::warning::Skipping Terraform plan/apply — GCP WIF secrets not configured yet. Run scripts/bootstrap-gcp-organizerbot.sh first."
+          elif [ -z "${TF_STATE_BUCKET}" ]; then
+            echo "configured=true" >> "${GITHUB_OUTPUT}"
+            echo "use_gcs_backend=false" >> "${GITHUB_OUTPUT}"
+            echo "TF_STATE_BUCKET is not configured yet (billing not linked) — using ephemeral local state."
           else
             echo "configured=true" >> "${GITHUB_OUTPUT}"
+            echo "use_gcs_backend=true" >> "${GITHUB_OUTPUT}"
           fi
 
       - name: Authenticate to Google Cloud
@@ -76,18 +82,29 @@ jobs:
           workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
 
-      - name: Terraform Init (GCS backend)
+      - name: Terraform Init
         if: steps.prereqs.outputs.configured == 'true'
         env:
           TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
-        run: terraform init -reconfigure -backend-config="bucket=${TF_STATE_BUCKET}"
+          USE_GCS_BACKEND: ${{ steps.prereqs.outputs.use_gcs_backend }}
+        run: |
+          if [ "${USE_GCS_BACKEND}" = "true" ]; then
+            cat > backend_override.tf <<'EOF'
+          terraform {
+            backend "gcs" {}
+          }
+          EOF
+            terraform init -reconfigure -backend-config="bucket=${TF_STATE_BUCKET}"
+          else
+            echo "Using ephemeral local state until TF_STATE_BUCKET is configured."
+            terraform init -reconfigure
+          fi
 
       - name: Terraform Plan
         if: steps.prereqs.outputs.configured == 'true'
         id: plan
         env:
           TF_VAR_project_id: ${{ secrets.GCP_PROJECT_ID }}
-          TF_VAR_ci_service_account_email: ${{ secrets.GCP_SERVICE_ACCOUNT }}
         run: terraform plan -no-color -out=tfplan 2>&1 | tee /tmp/tfplan.txt; exit ${PIPESTATUS[0]}
         continue-on-error: true
 

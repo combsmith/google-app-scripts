@@ -1,6 +1,6 @@
 # OrganizerBot GCP & OAuth Setup Guide (`owner@combsmith.com`)
 
-This guide documents how to provision the dedicated **OrganizerBot** Google Cloud project under the `combsmith.com` organization using keyless Workload Identity Federation (WIF) and Terraform (`infra/terraform/`), replacing the legacy `Petry-Projects` GCP project (`873060687431`).
+This guide documents how to provision the dedicated **OrganizerBot** Google Cloud project under `owner@combsmith.com` (standalone Google Account or `combsmith.com` organization) using keyless Workload Identity Federation (WIF) and Terraform (`infra/terraform/`), replacing the legacy `Petry-Projects` GCP project (`873060687431`).
 
 ## Prerequisites
 
@@ -20,33 +20,42 @@ Preview the exact commands first:
 
 ```bash
 ./scripts/bootstrap-gcp-organizerbot.sh \
-  --project-id organizerbot-prod \
+  --project-id combsmith-organizerbot \
   --dry-run
 ```
 
-Then run for real (pass `--billing-account <ID>` if linking billing immediately, or `--org-id <ID>` if auto-detection cannot see `combsmith.com`):
+Then run for real (both `--org-id` and `--billing-account` are optional — on a standalone `owner@combsmith.com` account without billing linked yet, the script creates the project with no organization and skips GCS remote state until you re-run with `--billing-account <ID>`):
 
 ```bash
 ./scripts/bootstrap-gcp-organizerbot.sh \
-  --project-id organizerbot-prod \
+  --project-id combsmith-organizerbot
+```
+
+To place the project inside an organization or enable GCS remote state right away (or later once billing is linked):
+
+```bash
+./scripts/bootstrap-gcp-organizerbot.sh \
+  --project-id combsmith-organizerbot \
+  --org-id <ORG_ID> \
   --billing-account <BILLING_ACCOUNT_ID>
 ```
 
 What this script creates idempotently:
 
-- GCP project under the `combsmith.com` organization
-- Bootstrap APIs (`cloudresourcemanager`, `iam`, `iamcredentials`, `sts`, `serviceusage`, `storage`)
-- Versioned GCS remote state bucket (`organizerbot-tfstate-<project-id>`) with uniform bucket-level access
-- Service account `organizerbot-ci@<project-id>.iam.gserviceaccount.com` with `roles/serviceusage.serviceUsageAdmin`, `roles/iam.workloadIdentityPoolViewer`, and `roles/storage.objectAdmin` on the state bucket
+- GCP project (standalone when no org exists, or under `--org-id` / auto-detected `combsmith.com`)
+- Free bootstrap APIs (`cloudresourcemanager`, `iam`, `iamcredentials`, `sts`, `serviceusage`)
+- Service account `organizerbot-ci@<project-id>.iam.gserviceaccount.com` with `roles/serviceusage.serviceUsageAdmin` and `roles/iam.workloadIdentityPoolViewer`
+- When billing is linked: enables `storage.googleapis.com`, creates the versioned GCS remote state bucket (`organizerbot-tfstate-<project-id>`) with uniform bucket-level access, grants `roles/storage.objectAdmin`, and sets `TF_STATE_BUCKET`
 - Workload Identity Pool `github-actions` + GitHub OIDC provider `github`, bound to **both** `combsmith/google-app-scripts` and `combsmith/organizerbot` so the Phase 2 repo rename does not break OIDC auth
-- GitHub Actions secrets: `GCP_PROJECT_ID`, `GCP_WORKLOAD_IDENTITY_PROVIDER`, `GCP_SERVICE_ACCOUNT`, and `TF_STATE_BUCKET`
+- GitHub Actions secrets: `GCP_PROJECT_ID`, `GCP_WORKLOAD_IDENTITY_PROVIDER`, `GCP_SERVICE_ACCOUNT` (plus `TF_STATE_BUCKET` once billing is linked)
 
 ## 2. Terraform CI (`.github/workflows/terraform.yml`)
 
-Once those four secrets exist, `.github/workflows/terraform.yml` automatically:
+Once `GCP_PROJECT_ID`, `GCP_WORKLOAD_IDENTITY_PROVIDER`, and `GCP_SERVICE_ACCOUNT` exist, `.github/workflows/terraform.yml` automatically:
 
 - Runs `terraform fmt -check -recursive`, `terraform init -backend=false`, and `terraform validate` on every PR touching `infra/terraform/**` (even before bootstrap).
 - Does not authenticate to GCP on pull requests (PR-controlled Terraform must not receive credentials); the WIF provider also rejects `pull_request` tokens. Plan and apply run only on `main` pushes or manual dispatch targeting `main`; dispatches on other branches are validation only.
+- Uses ephemeral local state until `TF_STATE_BUCKET` is configured (after billing is linked), then automatically injects `backend_override.tf` to upgrade to GCS remote state.
 - Runs `terraform plan` + `terraform apply` on a `main` push or a manual dispatch targeting `main`, managing the 8 required APIs (`script`, `gmail`, `calendar-json`, `drive`, `picker`, `iam`, `iamcredentials`, `sts`). CI IAM bindings are owned solely by the bootstrap script, not Terraform.
 
 ## 3. Manual Google Search Console & OAuth Consent Screen Steps
@@ -64,7 +73,6 @@ Google Cloud does not provide a public REST or Terraform API for **External** OA
 3. **Google Auth Platform → Data Access (Scopes):**
    - `https://www.googleapis.com/auth/script.projects`
    - `https://www.googleapis.com/auth/drive.file`
-   - `https://www.googleapis.com/auth/drive.readonly`
    - `https://www.googleapis.com/auth/gmail.labels`
    - `https://www.googleapis.com/auth/calendar.readonly`
    - `email`
