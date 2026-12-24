@@ -30,6 +30,7 @@ function injectGisMock() {
   window.__authMode = 'success'
   window.__clientIdUsed = null
   window.__scopeUsed = null
+  window.__includeGrantedScopesUsed = null
 
   window.google = {
     accounts: {
@@ -37,6 +38,7 @@ function injectGisMock() {
         initTokenClient(config) {
           window.__clientIdUsed = config.client_id
           window.__scopeUsed = config.scope
+          window.__includeGrantedScopesUsed = config.include_granted_scopes
           return {
             requestAccessToken() {
               if (window.__authMode === 'success') {
@@ -500,6 +502,10 @@ test.describe('deploy index.html', () => {
     expect(scopes).not.toContain(
       'https://www.googleapis.com/auth/drive.readonly'
     )
+    const includeGranted = await page.evaluate(
+      () => window.__includeGrantedScopesUsed
+    )
+    expect(includeGranted).toBe(false)
   })
 
   test('detects a deployment stored in localStorage when Drive returns none', async ({
@@ -2594,5 +2600,256 @@ test.describe('deploy index.html', () => {
     await expect(page.locator('#btn-deploy')).toHaveText(
       'Re-deploy to my account'
     )
+  })
+
+  test('falls back to localStorage recovery when Drive listing returns 403', async ({
+    page,
+  }) => {
+    await page.evaluate(() => {
+      localStorage.setItem(
+        'gas_copilot_deployed',
+        JSON.stringify({
+          'gmail-to-drive-by-labels\nPetry-Projects \u2013 Gmail to Drive By Labels':
+            'stored-after-403-id',
+        })
+      )
+    })
+    await page.route(
+      'https://www.googleapis.com/drive/v3/files**',
+      async (route) => {
+        await route.fulfill({
+          status: 403,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: { message: 'Insufficient perms' } }),
+        })
+      }
+    )
+    await page.route('https://script.googleapis.com/**', async (route) => {
+      if (
+        route.request().url().includes('/projects/stored-after-403-id/content')
+      ) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                name: 'code',
+                type: 'SERVER_JS',
+                source: '// @version 1.0.0\nfunction main() {}',
+              },
+            ],
+          }),
+        })
+      } else {
+        await route.continue()
+      }
+    })
+
+    await signIn(page)
+    await page.waitForFunction(
+      () => document.body.dataset.deploymentsLoaded === 'true'
+    )
+    await expect(
+      page.locator('label[for="script-gmail-to-drive-by-labels"] .deploy-badge')
+    ).toHaveText('Deployed')
+    await expect(
+      page.locator('#btn-configure-stored-after-403-id')
+    ).toBeVisible()
+  })
+
+  test('preserves Drive-listed card when also recovering another project from localStorage', async ({
+    page,
+  }) => {
+    await page.evaluate(() => {
+      localStorage.setItem(
+        'gas_copilot_deployed',
+        JSON.stringify({
+          'calendar-to-sheets\nPetry-Projects \u2013 Calendar to Sheets':
+            'stored-cal-id',
+        })
+      )
+    })
+    await page.route(
+      'https://www.googleapis.com/drive/v3/files**',
+      async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                id: 'drive-gmail-id',
+                name: 'Petry-Projects \u2013 Gmail to Drive By Labels',
+              },
+            ],
+          }),
+        })
+      }
+    )
+    await page.route('https://script.googleapis.com/**', async (route) => {
+      const url = route.request().url()
+      if (url.includes('/projects/drive-gmail-id/content')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                name: 'code',
+                type: 'SERVER_JS',
+                source: '// @version 1.0.0\nfunction main() {}',
+              },
+            ],
+          }),
+        })
+      } else if (url.includes('/projects/stored-cal-id/content')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                name: 'code',
+                type: 'SERVER_JS',
+                source: '// @version 1.0.0\nfunction main() {}',
+              },
+            ],
+          }),
+        })
+      } else {
+        await route.continue()
+      }
+    })
+
+    await signIn(page)
+    await page.waitForFunction(
+      () => document.body.dataset.deploymentsLoaded === 'true'
+    )
+    await expect(
+      page.locator('label[for="script-gmail-to-drive-by-labels"] .deploy-badge')
+    ).toHaveText('Deployed')
+    await expect(
+      page.locator('label[for="script-calendar-to-sheets"] .deploy-badge')
+    ).toHaveText('Deployed')
+    await expect(page.locator('#btn-configure-drive-gmail-id')).toBeVisible()
+    await expect(page.locator('#btn-configure-stored-cal-id')).toBeVisible()
+  })
+
+  test('links an existing project by URL on empty Drive and empty storage, rejecting invalid IDs without fetch', async ({
+    page,
+  }) => {
+    let postProjectsCount = 0
+    let putContentUrls = []
+    let linkLookupCount = 0
+
+    await page.route(
+      'https://www.googleapis.com/drive/v3/files**',
+      async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ files: [] }),
+        })
+      }
+    )
+    await page.route('https://raw.githubusercontent.com/**', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'text/plain',
+        body: '// @version 1.0.0\nfunction main() {}',
+      })
+    })
+    await page.route('https://script.googleapis.com/**', async (route) => {
+      const url = route.request().url()
+      const method = route.request().method()
+      if (method === 'POST' && url.endsWith('/projects')) {
+        postProjectsCount += 1
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ scriptId: 'should-not-be-created' }),
+        })
+      } else if (
+        method === 'GET' &&
+        url.includes('/projects/linked-existing-123/content')
+      ) {
+        linkLookupCount += 1
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                name: 'code',
+                type: 'SERVER_JS',
+                source: '// @version 1.0.0\nfunction main() {}',
+              },
+            ],
+          }),
+        })
+      } else if (
+        method === 'GET' &&
+        url.endsWith('/projects/linked-existing-123')
+      ) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ scriptId: 'linked-existing-123' }),
+        })
+      } else if (method === 'PUT' && url.includes('/content')) {
+        putContentUrls.push(url)
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({}),
+        })
+      } else {
+        linkLookupCount += 1
+        await route.continue()
+      }
+    })
+
+    await signIn(page)
+    await page.waitForFunction(
+      () => document.body.dataset.deploymentsLoaded === 'true'
+    )
+
+    await page.locator('#recover-existing-details summary').click()
+    await page
+      .locator('#recover-catalog-id')
+      .selectOption('gmail-to-drive-by-labels')
+    await page
+      .locator('#recover-script-id')
+      .fill('https://script.google.com/d/bad!id/edit')
+    await page.locator('#btn-link-project').click()
+    await expect(page.locator('.status-error')).toContainText(
+      'Invalid Apps Script project ID'
+    )
+    expect(linkLookupCount).toBe(0)
+
+    await page
+      .locator('#recover-script-id')
+      .fill('https://script.google.com/d/linked-existing-123/edit')
+    await page.locator('#btn-link-project').click()
+    await expect(page.locator('.status-ok')).toContainText(
+      'linked-existing-123'
+    )
+    await expect(
+      page.locator('label[for="script-gmail-to-drive-by-labels"] .deploy-badge')
+    ).toHaveText('Deployed')
+    await expect(
+      page.locator('#btn-configure-linked-existing-123')
+    ).toBeVisible()
+
+    await page
+      .locator('#script-list input[value="gmail-to-drive-by-labels"]')
+      .click()
+    await page.locator('#btn-deploy').click()
+    await expect(page.locator('.status-ok')).toContainText('deployed')
+    expect(postProjectsCount).toBe(0)
+    expect(
+      putContentUrls.some((u) => u.includes('/projects/linked-existing-123/'))
+    ).toBe(true)
   })
 })
