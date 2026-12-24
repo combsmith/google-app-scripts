@@ -1,0 +1,36 @@
+name: OAuth Config Check
+
+permissions: {}
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'deploy/index.html'
+      - 'scripts/check-oauth-config.js'
+      - '.github/workflows/oauth-config-check.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'deploy/index.html'
+      - 'scripts/check-oauth-config.js'
+      - '.github/workflows/oauth-config-check.yml'
+  workflow_dispatch:
+
+jobs:
+  oauth-config-check:
+    name: Validate OAuth Config & Branding URLs
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
+        with:
+          node-version: '20'
+
+      - name: Run OAuth config check
+        env:
+          OAUTH_CLIENT_ID: ${{ vars.OAUTH_CLIENT_ID }}
+        run: node scripts/check-oauth-config.js
