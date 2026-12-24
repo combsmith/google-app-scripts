@@ -194,6 +194,11 @@ describe('check-oauth-config', () => {
       expect(extractOAuthConfig(html).clientId).toBeNull()
     })
 
+    it('ignores block-commented OAUTH_CLIENT_ID declarations', () => {
+      const html = `/*\nconst OAUTH_CLIENT_ID = '999-old.apps.googleusercontent.com'\n*/\nconst OAUTH_CLIENT_ID = '${SAMPLE_CLIENT_ID}'`
+      expect(extractOAuthConfig(html).clientId).toBe(SAMPLE_CLIENT_ID)
+    })
+
     it('captures malformed PICKER_APP_ID and fails validation', () => {
       const html = `const OAUTH_CLIENT_ID = '${SAMPLE_CLIENT_ID}'\nconst PICKER_APP_ID = 'not-a-number'`
       const config = extractOAuthConfig(html)

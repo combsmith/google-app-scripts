@@ -10,7 +10,9 @@ const BRANDING_URLS = [
 
 const CLIENT_ID_PATTERN = /^\d+-[a-z0-9-]+\.apps\.googleusercontent\.com$/i
 
-function extractOAuthConfig(html) {
+function extractOAuthConfig(source) {
+  // Drop /* ... */ block comments so stale declarations inside them are ignored.
+  const html = source.replace(/\/\*[\s\S]*?\*\//g, '')
   const clientMatch = html.match(
     /^\s*const\s+OAUTH_CLIENT_ID\s*=\s*['"]([^'"]+)['"]/m
   )
