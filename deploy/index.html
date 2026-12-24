@@ -2120,6 +2120,8 @@
           showStatus('error', '❌ Please sign in with Google first.')
           return
         }
+        const title = `Petry-Projects \u2013 ${entry.name}`
+        const storedBefore = getStoredScriptId(catalogId, title)
         try {
           const res = await fetch(
             `${APPS_SCRIPT_API}/projects/${encodeURIComponent(scriptId)}/content`,
@@ -2147,7 +2149,15 @@
           )
           return
         }
-        const title = `Petry-Projects \u2013 ${entry.name}`
+        // A deploy in this tab or another tab may have stored a replacement ID
+        // while verification was in flight; do not overwrite it with a stale ID.
+        if (getStoredScriptId(catalogId, title) !== storedBefore) {
+          showStatus(
+            'error',
+            '❌ The stored project changed while linking. Please try again.'
+          )
+          return
+        }
         deployedScripts.set(catalogId, { scriptId, title })
         storeScriptId(catalogId, title, scriptId)
         renderScriptList()

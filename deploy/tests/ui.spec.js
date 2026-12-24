@@ -647,6 +647,42 @@ test.describe('deploy index.html', () => {
     ).toBeVisible()
   })
 
+  test('link existing project does not overwrite an ID stored during verification', async ({
+    page,
+  }) => {
+    const key =
+      'gmail-to-drive-by-labels\nPetry-Projects \u2013 Gmail to Drive By Labels'
+    await page.route('https://script.googleapis.com/**', async (route) => {
+      // Simulate a concurrent deploy storing a replacement ID mid-verification
+      await page.evaluate((k) => {
+        localStorage.setItem(
+          'gas_copilot_deployed',
+          JSON.stringify({ [k]: 'replacement-id' })
+        )
+      }, key)
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          files: [{ name: 'code', type: 'SERVER_JS', source: '// code' }],
+        }),
+      })
+    })
+
+    await signIn(page)
+    await page.evaluate(() => {
+      document.getElementById('recover-catalog-id').value =
+        'gmail-to-drive-by-labels'
+      document.getElementById('recover-script-id').value = 'stale-linked-id'
+    })
+    await page.evaluate(() => window.linkExistingProject())
+
+    const stored = await page.evaluate(() =>
+      JSON.parse(localStorage.getItem('gas_copilot_deployed') || '{}')
+    )
+    expect(stored[key]).toBe('replacement-id')
+  })
+
   test('ignores a stored deployment whose content has no code file', async ({
     page,
   }) => {
