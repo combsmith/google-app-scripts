@@ -126,6 +126,13 @@ test.describe('deploy index.html', () => {
   test.beforeEach(async ({ page }) => {
     // Block the real GIS script so it cannot overwrite our mock
     await page.route('https://accounts.google.com/**', (route) => route.abort())
+    // Block Google Analytics network requests during offline Playwright runs
+    await page.route('https://www.googletagmanager.com/**', (route) =>
+      route.abort()
+    )
+    await page.route('https://*.google-analytics.com/**', (route) =>
+      route.abort()
+    )
 
     // Mock Google APIs (Calendar + userinfo + Drive)
     await page.route('https://www.googleapis.com/**', async (route) => {
@@ -2986,5 +2993,23 @@ test.describe('deploy index.html', () => {
       localStorage.getItem('gas_copilot_deployed')
     )
     expect(stored || '{}').not.toContain('unrelated-proj-1')
+  })
+
+  test('bootstraps CombSmith GTM container and queues gtm.js start event', async ({
+    page,
+  }) => {
+    await page.goto(PAGE_URL)
+    const gtmSrc = await page
+      .locator(
+        'script[src="https://www.googletagmanager.com/gtm.js?id=GTM-TMXX4M9D"]'
+      )
+      .getAttribute('src')
+    expect(gtmSrc).toBe(
+      'https://www.googletagmanager.com/gtm.js?id=GTM-TMXX4M9D'
+    )
+    const events = await page.evaluate(() =>
+      Array.from(window.dataLayer || []).map((entry) => entry.event)
+    )
+    expect(events).toContain('gtm.js')
   })
 })
