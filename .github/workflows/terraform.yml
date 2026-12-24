@@ -1,0 +1,111 @@
+name: Terraform
+
+permissions: {}
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'infra/terraform/**'
+      - '.github/workflows/terraform.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'infra/terraform/**'
+      - '.github/workflows/terraform.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: terraform-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  terraform:
+    name: Terraform
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: infra/terraform
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: '~> 1.5'
+
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive
+
+      - name: Terraform Validate (backendless)
+        run: |
+          terraform init -backend=false
+          terraform validate
+
+      - name: Check WIF bootstrap prerequisites
+        id: prereqs
+        working-directory: ${{ github.workspace }}
+        env:
+          PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          WIF_PROVIDER: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          WIF_SA: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+          TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            echo "configured=false" >> "${GITHUB_OUTPUT}"
+            echo "Pull request: validation only. GCP credentials are never issued to PR-controlled Terraform."
+          elif [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "configured=false" >> "${GITHUB_OUTPUT}"
+            echo "::warning::Manual dispatch on ${GITHUB_REF}: GCP credentials are only issued for refs/heads/main."
+          elif [ -z "${PROJECT_ID}" ] || [ -z "${WIF_PROVIDER}" ] || [ -z "${WIF_SA}" ]; then
+            echo "configured=false" >> "${GITHUB_OUTPUT}"
+            echo "use_gcs_backend=false" >> "${GITHUB_OUTPUT}"
+            echo "::warning::Skipping Terraform plan/apply — GCP WIF secrets not configured yet. Run scripts/bootstrap-gcp-organizerbot.sh first."
+          elif [ -z "${TF_STATE_BUCKET}" ]; then
+            echo "configured=true" >> "${GITHUB_OUTPUT}"
+            echo "use_gcs_backend=false" >> "${GITHUB_OUTPUT}"
+            echo "TF_STATE_BUCKET is not configured yet (billing not linked) — using ephemeral local state."
+          else
+            echo "configured=true" >> "${GITHUB_OUTPUT}"
+            echo "use_gcs_backend=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Authenticate to Google Cloud
+        if: steps.prereqs.outputs.configured == 'true'
+        id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Terraform Init
+        if: steps.prereqs.outputs.configured == 'true'
+        env:
+          TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+          USE_GCS_BACKEND: ${{ steps.prereqs.outputs.use_gcs_backend }}
+        run: |
+          if [ "${USE_GCS_BACKEND}" = "true" ]; then
+            cat > backend_override.tf <<'EOF'
+          terraform {
+            backend "gcs" {}
+          }
+          EOF
+            terraform init -reconfigure -backend-config="bucket=${TF_STATE_BUCKET}"
+          else
+            echo "Using ephemeral local state until TF_STATE_BUCKET is configured."
+            terraform init -reconfigure
+          fi
+
+      - name: Terraform Plan
+        if: steps.prereqs.outputs.configured == 'true'
+        env:
+          TF_VAR_project_id: ${{ secrets.GCP_PROJECT_ID }}
+        run: terraform plan -no-color -out=tfplan
+
+      - name: Terraform Apply
+        if: steps.prereqs.outputs.configured == 'true' && (github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+        run: terraform apply -auto-approve tfplan
