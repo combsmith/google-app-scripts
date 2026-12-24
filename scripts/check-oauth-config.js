@@ -89,10 +89,53 @@ async function checkBrandingUrls(urls, fetchImpl = fetch) {
   return errors
 }
 
+async function checkJsOriginAllowed(clientId, origin, fetchImpl = fetch) {
+  let parsed
+  try {
+    parsed = new URL(origin)
+  } catch {
+    return [`OAuth JS origin check failed: invalid origin URL (${origin}).`]
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return [`OAuth JS origin check failed: invalid origin URL (${origin}).`]
+  }
+  const scheme = parsed.protocol.slice(0, -1)
+  const params = new URLSearchParams({
+    client_id: clientId,
+    origin: parsed.origin,
+    redirect_uri: `storagerelay://${scheme}/${parsed.host}?id=oauthcheck`,
+    response_type: 'token',
+    scope: 'email',
+    gsiwebsdk: '3',
+  })
+  const url = `https://accounts.google.com/o/oauth2/auth?${params.toString()}`
+  try {
+    const res = await fetchImpl(url, {
+      method: 'GET',
+      signal: AbortSignal.timeout(5000),
+    })
+    if (res.status !== 200) {
+      return [
+        `OAuth JS origin check for ${parsed.origin} returned HTTP ${res.status}.`,
+      ]
+    }
+    const body = await res.text()
+    if (/origin_mismatch|redirect_uri_mismatch|invalid_request/i.test(body)) {
+      return [
+        `OAuth JS origin ${parsed.origin} is rejected by client ${clientId} (origin_mismatch).`,
+      ]
+    }
+    return []
+  } catch (err) {
+    return [`OAuth JS origin check for ${parsed.origin} failed: ${err.message}`]
+  }
+}
+
 function parseArgs(argv) {
   let deployHtmlPath = path.resolve(process.cwd(), 'deploy', 'index.html')
   let expectedClientId = (process.env.OAUTH_CLIENT_ID || '').trim()
   let skipNetwork = false
+  const requiredOrigins = []
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
@@ -100,18 +143,21 @@ function parseArgs(argv) {
       deployHtmlPath = path.resolve(process.cwd(), argv[++i])
     } else if (arg === '--expected-client-id' && argv[i + 1]) {
       expectedClientId = argv[++i].trim()
+    } else if (arg === '--require-origin' && argv[i + 1]) {
+      requiredOrigins.push(argv[++i].trim())
     } else if (arg === '--skip-network') {
       skipNetwork = true
     }
   }
 
-  return { deployHtmlPath, expectedClientId, skipNetwork }
+  return { deployHtmlPath, expectedClientId, skipNetwork, requiredOrigins }
 }
 
 async function runCheck({
   deployHtmlPath,
   expectedClientId = '',
   skipNetwork = false,
+  requiredOrigins = [],
   readFile = (p) => fs.readFileSync(p, 'utf8'),
   fetchImpl = fetch,
 }) {
@@ -122,6 +168,16 @@ async function runCheck({
   if (!skipNetwork) {
     const urlErrors = await checkBrandingUrls(BRANDING_URLS, fetchImpl)
     errors.push(...urlErrors)
+    if (config.clientId) {
+      for (const origin of requiredOrigins) {
+        const originErrors = await checkJsOriginAllowed(
+          config.clientId,
+          origin,
+          fetchImpl
+        )
+        errors.push(...originErrors)
+      }
+    }
   }
 
   return {
@@ -161,6 +217,7 @@ module.exports = {
   extractOAuthConfig,
   validateOAuthConfig,
   checkBrandingUrls,
+  checkJsOriginAllowed,
   parseArgs,
   runCheck,
   main,
