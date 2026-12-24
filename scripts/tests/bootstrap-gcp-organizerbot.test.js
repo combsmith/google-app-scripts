@@ -89,7 +89,11 @@ case "$*" in
   "iam workload-identity-pools providers describe github --project=${PROJECT_ID} --location=global --workload-identity-pool=github-actions")
     [[ "\${MOCK_PROVIDER_EXISTS:-0}" == "1" ]]
     ;;
+  "projects create"*|"billing projects link"*|"services enable"*|"iam service-accounts create"*|"storage buckets create"*|"storage buckets update"*|"storage buckets add-iam-policy-binding"*|"iam workload-identity-pools create"*|"iam workload-identity-pools providers create-oidc"*|"iam workload-identity-pools providers update-oidc"*|"iam service-accounts add-iam-policy-binding"*)
+    ;;
   *)
+    echo "ERROR: unexpected gcloud command: $*" >&2
+    exit 1
     ;;
 esac
 `
@@ -108,7 +112,11 @@ case "$*" in
       printf '%b' "\${MOCK_GH_SECRETS}"
     fi
     ;;
+  "secret set"*|"secret delete"*)
+    ;;
   *)
+    echo "ERROR: unexpected gh command: $*" >&2
+    exit 1
     ;;
 esac
 `
