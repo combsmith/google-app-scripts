@@ -122,6 +122,13 @@ test.describe('deploy index.html', () => {
   test.beforeEach(async ({ page }) => {
     // Block the real GIS script so it cannot overwrite our mock
     await page.route('https://accounts.google.com/**', (route) => route.abort())
+    // Block Google Analytics network requests during offline Playwright runs
+    await page.route('https://www.googletagmanager.com/**', (route) =>
+      route.abort()
+    )
+    await page.route('https://*.google-analytics.com/**', (route) =>
+      route.abort()
+    )
 
     // Mock Google APIs (Calendar + userinfo + Drive)
     await page.route('https://www.googleapis.com/**', async (route) => {
@@ -2397,5 +2404,27 @@ test.describe('deploy index.html', () => {
     await expect(page.locator('#btn-deploy')).toHaveText(
       'Re-deploy to my account'
     )
+  })
+
+  test('includes CombSmith GA4 tag and queues config in dataLayer', async ({
+    page,
+  }) => {
+    await page.goto(PAGE_URL)
+    const gtagSrc = await page
+      .locator(
+        'script[src="https://www.googletagmanager.com/gtag/js?id=G-RKM2V4WQ9D"]'
+      )
+      .getAttribute('src')
+    expect(gtagSrc).toBe(
+      'https://www.googletagmanager.com/gtag/js?id=G-RKM2V4WQ9D'
+    )
+    const gaState = await page.evaluate(() => ({
+      hasGtag: typeof window.gtag === 'function',
+      events: Array.from(window.dataLayer || []).map((entry) =>
+        Array.from(entry)
+      ),
+    }))
+    expect(gaState.hasGtag).toBe(true)
+    expect(gaState.events).toContainEqual(['config', 'G-RKM2V4WQ9D'])
   })
 })
