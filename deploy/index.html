@@ -418,7 +418,8 @@
             <strong>Deployed</strong> above (for example, in a new browser or
             after clearing storage), paste its Apps Script Project ID or
             <code>script.google.com/d/&lt;ID&gt;/edit</code> URL before
-            deploying to avoid creating a duplicate project and triggers.
+            deploying to avoid creating a duplicate project and triggers. Link
+            only projects you own: deploying overwrites the project's code.
           </p>
           <div
             style="
@@ -695,6 +696,9 @@
 
       let tokenClient = null
       let accessToken = null
+      // Incremented whenever sign-in replaces accessToken so in-flight lookups
+      // started under a previous session can discard their results.
+      let authGeneration = 0
       let isDeploying = false
       let userCalendars = [] // populated after sign-in
       let userEmail = '' // populated after sign-in
@@ -731,8 +735,10 @@
           )
           map[catalogId + '\n' + title] = scriptId
           localStorage.setItem(DEPLOY_STORAGE_KEY, JSON.stringify(map))
+          return true
         } catch {
-          // best-effort; ignore storage errors
+          // best-effort; callers that must know can check the result
+          return false
         }
       }
 
@@ -865,7 +871,7 @@
         }
         const state = computeDeployButtonState({
           hasToken: !!accessToken,
-          isDeploying,
+          isDeploying: isDeploying || linkExistingInFlight,
           checkedIds,
           deployedIds: deployedScripts.keys(),
           needsUpdateIds,
@@ -1977,14 +1983,16 @@
        * returns.
        */
       async function findStoredDeployments(found) {
+        const gen = authGeneration
         const seen = new Set(found.map((p) => p.catalogId))
         const checks = SCRIPT_CATALOG.filter((s) => !seen.has(s.id)).map(
           async (s) => {
             const title = `Petry-Projects \u2013 ${s.name}`
             const rawId = getStoredScriptId(s.id, title)
             if (!rawId || !/^[A-Za-z0-9_-]+$/.test(rawId)) return null
-            const scriptId = validateScriptId(rawId)
+            let scriptId
             try {
+              scriptId = validateScriptId(rawId)
               const res = await fetch(
                 `${APPS_SCRIPT_API}/projects/${encodeURIComponent(scriptId)}/content`,
                 {
@@ -2007,6 +2015,7 @@
             // A concurrent redeploy may have stored a replacement ID while the
             // lookup was in flight; do not resurrect the stale project.
             if (getStoredScriptId(s.id, title) !== scriptId) return null
+            if (gen !== authGeneration) return null
             deployedScripts.set(s.id, { scriptId, title })
             return { scriptId, title, catalogId: s.id }
           }
@@ -2014,9 +2023,20 @@
         const results = (await Promise.all(checks)).filter(Boolean)
         // Another lookup may have been pending while a project was deleted and
         // redeployed; drop descriptors whose stored ID is no longer current.
-        return results.filter(
-          (p) => getStoredScriptId(p.catalogId, p.title) === p.scriptId
+        const current = results.filter(
+          (p) =>
+            gen === authGeneration &&
+            getStoredScriptId(p.catalogId, p.title) === p.scriptId
         )
+        for (const p of results) {
+          if (
+            !current.includes(p) &&
+            deployedScripts.get(p.catalogId)?.scriptId === p.scriptId
+          ) {
+            deployedScripts.delete(p.catalogId)
+          }
+        }
+        return current
       }
 
       /**
@@ -2082,14 +2102,23 @@
       let linkExistingInFlight = false
       async function linkExistingProject() {
         if (linkExistingInFlight) return
+        if (isDeploying) {
+          showStatus(
+            'error',
+            '❌ A deployment is in progress. Wait for it to finish before linking a project.'
+          )
+          return
+        }
         linkExistingInFlight = true
         const linkBtn = document.getElementById('btn-link-project')
         if (linkBtn) linkBtn.disabled = true
+        setDeployEnabled()
         try {
           await linkExistingProjectImpl()
         } finally {
           linkExistingInFlight = false
           if (linkBtn) linkBtn.disabled = false
+          setDeployEnabled()
         }
       }
 
@@ -2098,7 +2127,7 @@
         const inputEl = document.getElementById('recover-script-id')
         const catalogId = selectEl ? selectEl.value : ''
         const rawInput = inputEl ? inputEl.value.trim() : ''
-        const urlMatch = rawInput.match(/\/d\/([^/?#]+)/)
+        const urlMatch = rawInput.match(/\/(?:d|projects)\/([^/?#]+)/)
         const candidateId = urlMatch ? urlMatch[1] : rawInput
         const entry = SCRIPT_CATALOG.find((s) => s.id === catalogId)
         if (!entry) {
@@ -2122,6 +2151,7 @@
         }
         const title = `Petry-Projects \u2013 ${entry.name}`
         const storedBefore = getStoredScriptId(catalogId, title)
+        const gen = authGeneration
         try {
           const res = await fetch(
             `${APPS_SCRIPT_API}/projects/${encodeURIComponent(scriptId)}/content`,
@@ -2135,10 +2165,24 @@
             return
           }
           const data = await res.json()
-          if (!(data.files || []).some((f) => f.name === 'code')) {
+          const codeFile = (data.files || []).find((f) => f.name === 'code')
+          if (!codeFile) {
             showStatus(
               'error',
               `❌ Project <code>${escapeHtml(scriptId)}</code> does not contain a code file.`
+            )
+            return
+          }
+          // Refuse a project whose code clearly belongs to a different catalog
+          // script (it names another entry's trigger function but not this one's).
+          const source = String(codeFile.source || '')
+          const owner = SCRIPT_CATALOG.find(
+            (s) => s.id !== catalogId && source.includes(s.triggerFn)
+          )
+          if (owner && !source.includes(entry.triggerFn)) {
+            showStatus(
+              'error',
+              `❌ Project <code>${escapeHtml(scriptId)}</code> looks like <strong>${escapeHtml(owner.name)}</strong>, not <strong>${escapeHtml(entry.name)}</strong>. Choose the matching script type.`
             )
             return
           }
@@ -2151,15 +2195,35 @@
         }
         // A deploy in this tab or another tab may have stored a replacement ID
         // while verification was in flight; do not overwrite it with a stale ID.
-        if (getStoredScriptId(catalogId, title) !== storedBefore) {
+        if (
+          getStoredScriptId(catalogId, title) !== storedBefore ||
+          gen !== authGeneration
+        ) {
           showStatus(
             'error',
-            '❌ The stored project changed while linking. Please try again.'
+            '❌ The stored project or signed-in account changed while linking. Please try again.'
+          )
+          return
+        }
+        const existingId =
+          storedBefore || (deployedScripts.get(catalogId) || {}).scriptId
+        if (
+          existingId &&
+          existingId !== scriptId &&
+          !confirm(
+            `Replace the current project (${existingId}) for ${entry.name} with ${scriptId}? Future deploys will update the new project.`
+          )
+        ) {
+          return
+        }
+        if (!storeScriptId(catalogId, title, scriptId)) {
+          showStatus(
+            'error',
+            '❌ Could not save the link in this browser (storage unavailable), so Deploy would not use it. Nothing was linked.'
           )
           return
         }
         deployedScripts.set(catalogId, { scriptId, title })
-        storeScriptId(catalogId, title, scriptId)
         renderScriptList()
         setDeployEnabled()
         renderConfigCards([{ scriptId, title, catalogId }])
@@ -2186,6 +2250,7 @@
               return
             }
             accessToken = tokenResponse.access_token
+            authGeneration++
             document.getElementById('auth-status').textContent = '✅ Signed in'
             document.getElementById('btn-signin').textContent =
               '✅ Signed in — click to re-authenticate'
@@ -2429,6 +2494,13 @@
           return
         }
 
+        if (linkExistingInFlight) {
+          showStatus(
+            'error',
+            '⚠️ A project link is being verified. Wait for it to finish, then deploy.'
+          )
+          return
+        }
         const btn = document.getElementById('btn-deploy')
         isDeploying = true
         btn.disabled = true

@@ -691,6 +691,45 @@ test.describe('deploy index.html', () => {
     expect(stored[key]).toBe('replacement-id')
   })
 
+  test('link existing project refuses a project of a different script type', async ({
+    page,
+  }) => {
+    await page.route('https://script.googleapis.com/**', async (route) => {
+      if (route.request().url().includes('/projects/wrong-type-id/content')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                name: 'code',
+                type: 'SERVER_JS',
+                source: 'function generateWeeklyBriefing() {}',
+              },
+            ],
+          }),
+        })
+      } else {
+        await route.continue()
+      }
+    })
+    await signIn(page)
+    await page.evaluate(() => {
+      document.getElementById('recover-catalog-id').value =
+        'gmail-to-drive-by-labels'
+      document.getElementById('recover-script-id').value =
+        'https://script.google.com/home/projects/wrong-type-id/edit'
+    })
+    await page.evaluate(() => window.linkExistingProject())
+    await expect(page.locator('.status-error')).toContainText(
+      'Calendar to Briefing Doc'
+    )
+    const stored = await page.evaluate(() =>
+      localStorage.getItem('gas_copilot_deployed')
+    )
+    expect(stored || '{}').not.toContain('wrong-type-id')
+  })
+
   test('ignores a stored deployment whose content has no code file', async ({
     page,
   }) => {
