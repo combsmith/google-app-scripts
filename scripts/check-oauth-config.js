@@ -99,16 +99,15 @@ async function checkJsOriginAllowed(clientId, origin, fetchImpl = fetch) {
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     return [`OAuth JS origin check failed: invalid origin URL (${origin}).`]
   }
-  const scheme = parsed.protocol.slice(0, -1)
   const params = new URLSearchParams({
     client_id: clientId,
     origin: parsed.origin,
-    redirect_uri: `storagerelay://${scheme}/${parsed.host}?id=oauthcheck`,
+    redirect_uri: 'postmessage',
     response_type: 'token',
     scope: 'email',
     gsiwebsdk: '3',
   })
-  const url = `https://accounts.google.com/o/oauth2/auth?${params.toString()}`
+  const url = `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`
   try {
     const res = await fetchImpl(url, {
       method: 'GET',
