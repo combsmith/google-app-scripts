@@ -429,6 +429,66 @@
         <div class="script-list" id="script-list">
           <!-- populated by JS -->
         </div>
+        <details
+          id="recover-existing-details"
+          style="margin-top: 12px; font-size: 13px; color: #3c4043"
+        >
+          <summary style="cursor: pointer; font-weight: 500">
+            Deployed earlier from another browser? Link an existing project
+          </summary>
+          <p style="margin: 8px 0">
+            Under <code>drive.file</code>, Google Drive only lists projects
+            created with this app. If an existing project is not marked
+            <strong>Deployed</strong> above (for example, in a new browser or
+            after clearing storage), paste its Apps Script Project ID or
+            <code>script.google.com/d/&lt;ID&gt;/edit</code> URL before
+            deploying to avoid creating a duplicate project and triggers. Link
+            only projects you own: deploying overwrites the project's code.
+          </p>
+          <div
+            style="
+              display: flex;
+              flex-wrap: wrap;
+              gap: 8px;
+              align-items: center;
+              margin-top: 8px;
+            "
+          >
+            <select
+              id="recover-catalog-id"
+              aria-label="Script type"
+              style="
+                padding: 8px 10px;
+                border: 1px solid #dadce0;
+                border-radius: 4px;
+                font-size: 13px;
+              "
+            ></select>
+            <input
+              type="text"
+              id="recover-script-id"
+              aria-label="Apps Script project ID or URL"
+              placeholder="Project ID or https://script.google.com/d/.../edit"
+              style="
+                flex: 1;
+                min-width: 240px;
+                padding: 8px 10px;
+                border: 1px solid #dadce0;
+                border-radius: 4px;
+                font-size: 13px;
+              "
+            />
+            <button
+              type="button"
+              class="btn btn-outline"
+              id="btn-link-project"
+              onclick="linkExistingProject()"
+              style="padding: 8px 14px; font-size: 13px"
+            >
+              Link project
+            </button>
+          </div>
+        </details>
         <div style="text-align: right; margin-top: 16px">
           <button
             class="btn btn-primary"
@@ -502,15 +562,21 @@
       const OAUTH_CLIENT_ID =
         '873060687431-smmudbpd5rlogt0r7immp0u3tdqb2t3p.apps.googleusercontent.com'
 
+      // Google Cloud project number (the numeric prefix of the client ID).
+      // Required by Picker's setAppId() when using the drive.file scope.
+      const PICKER_APP_ID = OAUTH_CLIENT_ID.split('-')[0]
+
       // Required OAuth scopes:
       //   script.projects  — create, read, and update Apps Script projects
-      //   drive.readonly   — detect existing projects + browse via Picker API
+      //   drive.file       — Picker selections and projects this app created
+      //                      (non-sensitive; replaces the restricted
+      //                      drive.readonly, which needs a security assessment)
       //   gmail.labels     — list Gmail labels for config dropdowns
       //   calendar.readonly — list calendars for config dropdowns
       //   email            — get user's email for default recipient
       const OAUTH_SCOPE =
         'https://www.googleapis.com/auth/script.projects ' +
-        'https://www.googleapis.com/auth/drive.readonly ' +
+        'https://www.googleapis.com/auth/drive.file ' +
         'https://www.googleapis.com/auth/gmail.labels ' +
         'https://www.googleapis.com/auth/calendar.readonly ' +
         'email'
@@ -621,6 +687,7 @@
             .addView(view)
             .addView(sharedView)
             .enableFeature(google.picker.Feature.SUPPORT_DRIVES)
+            .setAppId(PICKER_APP_ID)
             .setOAuthToken(accessToken)
             .setCallback((data) => {
               if (
@@ -653,6 +720,9 @@
 
       let tokenClient = null
       let accessToken = null
+      // Incremented whenever sign-in replaces accessToken so in-flight lookups
+      // started under a previous session can discard their results.
+      let authGeneration = 0
       let isDeploying = false
       let userCalendars = [] // populated after sign-in
       let userEmail = '' // populated after sign-in
@@ -689,8 +759,10 @@
           )
           map[catalogId + '\n' + title] = scriptId
           localStorage.setItem(DEPLOY_STORAGE_KEY, JSON.stringify(map))
+          return true
         } catch {
-          // best-effort; ignore storage errors
+          // best-effort; callers that must know can check the result
+          return false
         }
       }
 
@@ -823,7 +895,7 @@
         }
         const state = computeDeployButtonState({
           hasToken: !!accessToken,
-          isDeploying,
+          isDeploying: isDeploying || linkExistingInFlight,
           checkedIds,
           deployedIds: deployedScripts.keys(),
           needsUpdateIds,
@@ -1490,7 +1562,7 @@
 
           // Get current project content (preserves user's config.gs)
           const project = await apiFetch(
-            `${APPS_SCRIPT_API}/projects/${scriptId}/content`
+            `${APPS_SCRIPT_API}/projects/${encodeURIComponent(scriptId)}/content`
           )
           const updatedFiles = project.files.map((f) => {
             if (f.name === 'code') return { ...f, source: latestCode.source }
@@ -1608,7 +1680,7 @@
 
           // Fetch current project content
           const project = await apiFetch(
-            `${APPS_SCRIPT_API}/projects/${scriptId}/content`
+            `${APPS_SCRIPT_API}/projects/${encodeURIComponent(scriptId)}/content`
           )
           const files = project.files.map((f) => {
             if (f.name === 'config') return { ...f, source: configSource }
@@ -1864,13 +1936,20 @@
           const q = encodeURIComponent(
             "mimeType='application/vnd.google-apps.script' and name contains 'Petry-Projects' and trashed=false"
           )
-          const res = await fetch(
-            `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)&pageSize=50`,
-            { headers: { Authorization: `Bearer ${accessToken}` } }
-          )
-          if (!res.ok) return
-          const data = await res.json()
-          const files = data.files || []
+          // A failed listing (e.g. 403 when Drive scope is declined, network
+          // error, or invalid JSON) still falls through to the localStorage
+          // lookup below.
+          let files = []
+          try {
+            const res = await fetch(
+              `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)&pageSize=50`,
+              { headers: { Authorization: `Bearer ${accessToken}` } }
+            )
+            const data = res.ok ? await res.json() : {}
+            files = data.files || []
+          } catch {
+            files = []
+          }
 
           // Match Drive files to our catalog entries by title
           const found = []
@@ -1894,21 +1973,94 @@
             }
           }
 
-          // Refresh Step 2 badges immediately (before version check)
+          // Render confirmed Drive results first, without waiting on lookups.
           renderScriptList()
           setDeployEnabled()
-
-          if (found.length > 0) {
-            renderConfigCards(found)
-          }
-
-          // Check versions in background (don't block UI)
+          if (found.length > 0) renderConfigCards(found)
           for (const p of found) {
             checkProjectVersion(p.scriptId, p.catalogId)
           }
+
+          // drive.file only lists files this app can see, so also verify
+          // project IDs this browser recorded on earlier deploys, then add
+          // any recovered ones.
+          const recovered = await findStoredDeployments(found)
+          if (recovered.length > 0) {
+            renderScriptList()
+            setDeployEnabled()
+            renderConfigCards(recovered)
+            for (const p of recovered) {
+              checkProjectVersion(p.scriptId, p.catalogId)
+            }
+          }
         } catch {
           // best-effort; ignore errors
+        } finally {
+          // Completion signal (used by UI tests to await the stored lookup).
+          document.body.dataset.deploymentsLoaded = 'true'
         }
+      }
+
+      /**
+       * Returns deployments recorded in localStorage for catalog entries not
+       * already in `found`, keeping only projects the Apps Script API still
+       * returns.
+       */
+      async function findStoredDeployments(found) {
+        const gen = authGeneration
+        const seen = new Set(found.map((p) => p.catalogId))
+        const checks = SCRIPT_CATALOG.filter((s) => !seen.has(s.id)).map(
+          async (s) => {
+            const title = `Petry-Projects \u2013 ${s.name}`
+            const rawId = getStoredScriptId(s.id, title)
+            if (!rawId || !/^[A-Za-z0-9_-]+$/.test(rawId)) return null
+            let scriptId
+            try {
+              scriptId = validateScriptId(rawId)
+              const res = await fetch(
+                `${APPS_SCRIPT_API}/projects/${encodeURIComponent(scriptId)}/content`,
+                {
+                  headers: { Authorization: `Bearer ${accessToken}` },
+                }
+              )
+              if (!res.ok) {
+                // localStorage is shared across Google accounts in this browser
+                // and a concurrent redeploy may have stored a replacement ID
+                // while this lookup was in flight, so do not delete on 404.
+                return null
+              }
+              const data = await res.json()
+              if (!(data.files || []).some((f) => f.name === 'code')) {
+                return null
+              }
+            } catch {
+              return null
+            }
+            // A concurrent redeploy may have stored a replacement ID while the
+            // lookup was in flight; do not resurrect the stale project.
+            if (getStoredScriptId(s.id, title) !== scriptId) return null
+            if (gen !== authGeneration) return null
+            deployedScripts.set(s.id, { scriptId, title })
+            return { scriptId, title, catalogId: s.id }
+          }
+        )
+        const results = (await Promise.all(checks)).filter(Boolean)
+        // Another lookup may have been pending while a project was deleted and
+        // redeployed; drop descriptors whose stored ID is no longer current.
+        const current = results.filter(
+          (p) =>
+            gen === authGeneration &&
+            getStoredScriptId(p.catalogId, p.title) === p.scriptId
+        )
+        for (const p of results) {
+          if (
+            !current.includes(p) &&
+            deployedScripts.get(p.catalogId)?.scriptId === p.scriptId
+          ) {
+            deployedScripts.delete(p.catalogId)
+          }
+        }
+        return current
       }
 
       /**
@@ -1919,7 +2071,7 @@
         const epochAtStart = versionEpoch.get(catalogId) || 0
         try {
           const project = await apiFetch(
-            `${APPS_SCRIPT_API}/projects/${scriptId}/content`
+            `${APPS_SCRIPT_API}/projects/${encodeURIComponent(scriptId)}/content`
           )
           const codeFile = (project.files || []).find((f) => f.name === 'code')
           const deployedVersion = parseDeployedVersion(
@@ -1960,10 +2112,168 @@
         }
       }
 
+      function populateRecoverCatalog() {
+        const select = document.getElementById('recover-catalog-id')
+        if (!select || select.options.length > 0) return
+        for (const s of SCRIPT_CATALOG) {
+          const opt = document.createElement('option')
+          opt.value = s.id
+          opt.textContent = s.name
+          select.appendChild(opt)
+        }
+      }
+
+      let linkExistingInFlight = false
+      async function linkExistingProject() {
+        if (linkExistingInFlight) return
+        if (isDeploying) {
+          showStatus(
+            'error',
+            '❌ A deployment is in progress. Wait for it to finish before linking a project.'
+          )
+          return
+        }
+        linkExistingInFlight = true
+        const linkBtn = document.getElementById('btn-link-project')
+        if (linkBtn) linkBtn.disabled = true
+        setDeployEnabled()
+        try {
+          await linkExistingProjectImpl()
+        } finally {
+          linkExistingInFlight = false
+          if (linkBtn) linkBtn.disabled = false
+          setDeployEnabled()
+        }
+      }
+
+      async function linkExistingProjectImpl() {
+        const selectEl = document.getElementById('recover-catalog-id')
+        const inputEl = document.getElementById('recover-script-id')
+        const catalogId = selectEl ? selectEl.value : ''
+        const rawInput = inputEl ? inputEl.value.trim() : ''
+        const urlMatch = rawInput.match(/\/(?:d|projects)\/([^/?#]+)/)
+        const candidateId = urlMatch ? urlMatch[1] : rawInput
+        const entry = SCRIPT_CATALOG.find((s) => s.id === catalogId)
+        if (!entry) {
+          showStatus('error', '❌ Please choose a script type.')
+          return
+        }
+        let scriptId
+        try {
+          if (!candidateId) throw new Error('Empty project ID')
+          scriptId = validateScriptId(candidateId)
+        } catch {
+          showStatus(
+            'error',
+            '❌ Invalid Apps Script project ID. Paste the ID or a https://script.google.com/d/&lt;ID&gt;/edit URL.'
+          )
+          return
+        }
+        if (!accessToken) {
+          showStatus('error', '❌ Please sign in with Google first.')
+          return
+        }
+        const title = `Petry-Projects \u2013 ${entry.name}`
+        const storedBefore = getStoredScriptId(catalogId, title)
+        const gen = authGeneration
+        try {
+          const res = await fetch(
+            `${APPS_SCRIPT_API}/projects/${encodeURIComponent(scriptId)}/content`,
+            { headers: { Authorization: `Bearer ${accessToken}` } }
+          )
+          if (!res.ok) {
+            showStatus(
+              'error',
+              `❌ Could not verify project <code>${escapeHtml(scriptId)}</code> (HTTP ${res.status}).`
+            )
+            return
+          }
+          const data = await res.json()
+          const codeFile = (data.files || []).find((f) => f.name === 'code')
+          if (!codeFile) {
+            showStatus(
+              'error',
+              `❌ Project <code>${escapeHtml(scriptId)}</code> does not contain a code file.`
+            )
+            return
+          }
+          // Refuse a project whose code clearly belongs to a different catalog
+          // script (it names another entry's trigger function but not this one's).
+          const source = String(codeFile.source || '')
+          const owner = SCRIPT_CATALOG.find(
+            (s) => s.id !== catalogId && source.includes(s.triggerFn)
+          )
+          if (owner && !source.includes(entry.triggerFn)) {
+            showStatus(
+              'error',
+              `❌ Project <code>${escapeHtml(scriptId)}</code> looks like <strong>${escapeHtml(owner.name)}</strong>, not <strong>${escapeHtml(entry.name)}</strong>. Choose the matching script type.`
+            )
+            return
+          }
+          // Refuse unrelated non-suite projects that do not define this entry's
+          // expected trigger function.
+          if (!source.includes(entry.triggerFn)) {
+            showStatus(
+              'error',
+              `❌ Project <code>${escapeHtml(scriptId)}</code> does not contain expected entry point <code>${escapeHtml(entry.triggerFn)}</code> for <strong>${escapeHtml(entry.name)}</strong>.`
+            )
+            return
+          }
+        } catch (err) {
+          showStatus(
+            'error',
+            `❌ Could not verify project <code>${escapeHtml(scriptId)}</code>: ${escapeHtml(err.message)}`
+          )
+          return
+        }
+        // A deploy in this tab or another tab may have stored a replacement ID
+        // while verification was in flight; do not overwrite it with a stale ID.
+        if (
+          getStoredScriptId(catalogId, title) !== storedBefore ||
+          gen !== authGeneration
+        ) {
+          showStatus(
+            'error',
+            '❌ The stored project or signed-in account changed while linking. Please try again.'
+          )
+          return
+        }
+        const existingId =
+          storedBefore || (deployedScripts.get(catalogId) || {}).scriptId
+        if (
+          existingId &&
+          existingId !== scriptId &&
+          !confirm(
+            `Replace the current project (${existingId}) for ${entry.name} with ${scriptId}? Future deploys will update the new project.`
+          )
+        ) {
+          return
+        }
+        if (!storeScriptId(catalogId, title, scriptId)) {
+          showStatus(
+            'error',
+            '❌ Could not save the link in this browser (storage unavailable), so Deploy would not use it. Nothing was linked.'
+          )
+          return
+        }
+        deployedScripts.set(catalogId, { scriptId, title })
+        renderScriptList()
+        setDeployEnabled()
+        renderConfigCards([{ scriptId, title, catalogId }])
+        checkProjectVersion(scriptId, catalogId)
+        if (inputEl) inputEl.value = ''
+        showStatus(
+          'ok',
+          `✅ Linked existing project <strong>${escapeHtml(title)}</strong> (<code>${escapeHtml(scriptId)}</code>).`
+        )
+      }
+      window.linkExistingProject = linkExistingProject
+
       function handleSignIn() {
         tokenClient = google.accounts.oauth2.initTokenClient({
           client_id: OAUTH_CLIENT_ID,
           scope: OAUTH_SCOPE,
+          include_granted_scopes: false,
           callback: (tokenResponse) => {
             if (tokenResponse.error) {
               showStatus(
@@ -1973,6 +2283,7 @@
               return
             }
             accessToken = tokenResponse.access_token
+            authGeneration++
             document.getElementById('auth-status').textContent = '✅ Signed in'
             document.getElementById('btn-signin').textContent =
               '✅ Signed in — click to re-authenticate'
@@ -2216,6 +2527,13 @@
           return
         }
 
+        if (linkExistingInFlight) {
+          showStatus(
+            'error',
+            '⚠️ A project link is being verified. Wait for it to finish, then deploy.'
+          )
+          return
+        }
         const btn = document.getElementById('btn-deploy')
         isDeploying = true
         btn.disabled = true
@@ -2327,6 +2645,7 @@
 
       // ── Init ──────────────────────────────────────────────────────────────────────
 
+      populateRecoverCatalog()
       renderScriptList()
     </script>
   </body>
