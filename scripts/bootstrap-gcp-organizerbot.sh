@@ -18,7 +18,7 @@ set -euo pipefail
 PROJECT_ID=""
 ORG_ID=""
 BILLING_ACCOUNT=""
-REPO="combsmith/organizerbot"
+REPO=""
 STATE_BUCKET=""
 REGION="us-central1"
 DRY_RUN="false"
@@ -35,7 +35,7 @@ Options:
   --project-id <id>         Target GCP project ID (required)
   --org-id <id>             Optional GCP organization ID (auto-detected for combsmith.com if present; standalone if none)
   --billing-account <id>    Optional billing account ID to link to the project
-  --repo <owner/name>       GitHub repo to store secrets on (default: combsmith/organizerbot)
+  --repo <owner/name>       GitHub repo to store secrets on (auto-detected: tries organizerbot first, then google-app-scripts)
   --state-bucket <name>     GCS bucket for Terraform state (default: organizerbot-tfstate-<project-id>)
   --region <region>         GCS bucket region (default: us-central1)
   --dry-run                 Print commands without executing any mutations
@@ -94,6 +94,22 @@ if [[ -z "${PROJECT_ID}" ]]; then
   echo "Error: --project-id is required." >&2
   usage >&2
   exit 2
+fi
+
+if [[ -z "${REPO}" ]]; then
+  # Auto-detect which repository exists. Try organizerbot first (post-rename),
+  # then fall back to google-app-scripts (pre-rename) for cutover safety.
+  # Skip detection in dry-run since it's informational only.
+  REPO="combsmith/organizerbot"
+  if [[ "${DRY_RUN}" != "true" ]] && command -v gh >/dev/null 2>&1; then
+    if gh repo view combsmith/organizerbot >/dev/null 2>&1; then
+      REPO="combsmith/organizerbot"
+      echo "Auto-detected: ${REPO}" >&2
+    elif gh repo view combsmith/google-app-scripts >/dev/null 2>&1; then
+      REPO="combsmith/google-app-scripts"
+      echo "Auto-detected: ${REPO}" >&2
+    fi
+  fi
 fi
 
 if [[ -z "${STATE_BUCKET}" ]]; then

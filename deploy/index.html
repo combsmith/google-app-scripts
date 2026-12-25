@@ -625,10 +625,6 @@
         },
       ]
 
-      // Base URL for fetching raw script files from this repository on GitHub.
-      const GITHUB_RAW_BASE =
-        'https://raw.githubusercontent.com/combsmith/organizerbot/main/src'
-
       // Default Apps Script manifest required by the API for every project.
       // oauthScopes is intentionally omitted — Google infers required scopes
       // from the uploaded code so the project's runtime permissions are never
@@ -2692,19 +2688,35 @@
       /**
        * Fetches the code.gs and config.gs source files for `scriptId` from GitHub.
        * Returns an array of `{ name, source }` objects ready for the API.
+       * Tries the new organizerbot repo first; falls back to google-app-scripts
+       * during cutover so deployments work regardless of rename timing.
        */
       async function fetchScriptFiles(scriptId) {
         const fileNames = ['code', 'config']
-        const results = await Promise.all(
-          fileNames.map(async (name) => {
-            const url = `${GITHUB_RAW_BASE}/${scriptId}/${name}.gs`
-            const res = await fetch(url)
-            if (!res.ok)
-              throw new Error(`Could not fetch ${name}.gs (${res.status})`)
-            return { name, source: await res.text() }
-          })
+        const repos = [
+          'https://raw.githubusercontent.com/combsmith/organizerbot/main/src',
+          'https://raw.githubusercontent.com/combsmith/google-app-scripts/main/src',
+        ]
+
+        for (const baseUrl of repos) {
+          try {
+            const results = await Promise.all(
+              fileNames.map(async (name) => {
+                const url = `${baseUrl}/${scriptId}/${name}.gs`
+                const res = await fetch(url)
+                if (!res.ok)
+                  throw new Error(`Could not fetch ${name}.gs from ${baseUrl}`)
+                return { name, source: await res.text() }
+              })
+            )
+            return results
+          } catch (err) {
+            // Continue to next repo if this one fails
+          }
+        }
+        throw new Error(
+          `Could not fetch script files for ${scriptId} from any repository`
         )
-        return results
       }
 
       /**
