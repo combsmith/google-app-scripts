@@ -784,13 +784,13 @@ test.describe('deploy index.html', () => {
     await expect(page.locator('#step3-card')).toBeHidden()
   })
 
-  test('handleSignIn uses the hardcoded Petry-Projects client ID', async ({
+  test('handleSignIn uses the hardcoded OrganizerBot client ID', async ({
     page,
   }) => {
     await signIn(page)
     const clientId = await page.evaluate(() => window.__clientIdUsed)
     expect(clientId).toBe(
-      '873060687431-smmudbpd5rlogt0r7immp0u3tdqb2t3p.apps.googleusercontent.com'
+      '474503461026-2skhlcvo0ab9du61eer131vqdhis344e.apps.googleusercontent.com'
     )
   })
 
