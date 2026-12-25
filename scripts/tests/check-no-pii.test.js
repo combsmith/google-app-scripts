@@ -620,10 +620,10 @@ describe('check-no-pii.js', () => {
         'utf8'
       )
       expect(scannerSource).toContain(
-        'Strict No-PII Scanner for OrganizerBot (combsmith/google-app-scripts)'
+        'Strict No-PII Scanner for OrganizerBot (combsmith/organizerbot)'
       )
       expect(scannerSource).toContain(
-        'The OrganizerBot (combsmith/google-app-scripts) repository is a generic open-source'
+        'The OrganizerBot (combsmith/organizerbot) repository is a generic open-source'
       )
       expect(scannerSource).not.toContain(
         'Strict No-PII Scanner for petry-projects/google-app-scripts'

@@ -6,14 +6,18 @@ on:
   pull_request:
     branches: [main]
     paths:
+      - 'CNAME'
       - 'deploy/index.html'
       - 'scripts/check-oauth-config.js'
+      - 'scripts/tests/check-oauth-config.test.js'
       - '.github/workflows/oauth-config-check.yml'
   push:
     branches: [main]
     paths:
+      - 'CNAME'
       - 'deploy/index.html'
       - 'scripts/check-oauth-config.js'
+      - 'scripts/tests/check-oauth-config.test.js'
       - '.github/workflows/oauth-config-check.yml'
   workflow_dispatch:
 
@@ -33,4 +37,4 @@ jobs:
       - name: Run OAuth config check
         env:
           OAUTH_CLIENT_ID: ${{ vars.OAUTH_CLIENT_ID }}
-        run: node scripts/check-oauth-config.js
+        run: node scripts/check-oauth-config.js --require-origin https://organizerbot.combsmith.com --require-origin https://combsmith.github.io

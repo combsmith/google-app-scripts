@@ -1,0 +1,43 @@
+name: OrganizerBot Phase 2 Cutover
+
+permissions: {}
+
+on:
+  workflow_dispatch:
+    inputs:
+      execute:
+        description: 'Execute live cutover (false = preflight + dry-run only)'
+        type: boolean
+        required: true
+        default: false
+
+jobs:
+  cutover:
+    name: Run Phase 2 Cutover
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Guard live execution to main branch
+        if: ${{ inputs.execute == true }}
+        env:
+          GITHUB_REF: ${{ github.ref }}
+        run: |
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::Live cutover may only run from refs/heads/main (got ${GITHUB_REF})."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
+        with:
+          node-version: '20'
+
+      - name: Run cutover script
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          GH_ADMIN_TOKEN: ${{ secrets.GH_PAT_DON_PETRY || secrets.GH_PAT_WORKFLOWS }}
+          OAUTH_CLIENT_ID: ${{ vars.OAUTH_CLIENT_ID }}
+        run: node scripts/organizerbot-cutover.js ${{ inputs.execute && '--execute' || '--dry-run' }}

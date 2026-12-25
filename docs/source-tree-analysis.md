@@ -5,7 +5,7 @@
 ## Directory Tree
 
 ```text
-google-app-scripts/
+organizerbot/
 ├── deploy/                              # Browser-based deployment UI
 │   ├── index.html                       # ★ Static SPA — OAuth, deploy, configure (~2000 lines)
 │   └── tests/

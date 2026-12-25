@@ -9,7 +9,7 @@ inputDocuments:
   - 'src/gmail-ai-classifier/config.gs'
   - 'src/gmail-ai-classifier/TAXONOMY_PLAN.md'
 workflowType: 'architecture'
-project_name: 'OrganizerBot (google-app-scripts)'
+project_name: 'OrganizerBot (combsmith/organizerbot)'
 user_name: 'combsmith maintainers'
 date: '2026-12-08'
 ---
@@ -19,7 +19,7 @@ date: '2026-12-08'
 - **Status:** Accepted
 - **Date:** 2026-12-08
 - **Epic:** #727 · **Story:** #729
-- **Source:** [Discussion #726](https://github.com/combsmith/google-app-scripts/discussions/726), Revision 2, "Decisions (locked in, per the architect's advisory)"
+- **Source:** [Discussion #726](https://github.com/combsmith/organizerbot/discussions/726), Revision 2, "Decisions (locked in, per the architect's advisory)"
 - **Template:** `_bmad/bmm/workflows/3-solutioning/bmad-create-architecture/architecture-decision-template.md`
 
 This ADR must merge before the Phase 2 registry refactor (#731, #732). That ordering is decision 6. It is documentation only and changes no code.

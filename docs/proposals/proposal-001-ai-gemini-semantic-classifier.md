@@ -2,7 +2,7 @@
 
 ## Executive Summary
 
-This proposal introduces a native **Gemini AI Semantic Email Classifier & Standard Taxonomy Engine** into the `google-app-scripts` suite.
+This proposal introduces a native **Gemini AI Semantic Email Classifier & Standard Taxonomy Engine** into the `organizerbot` suite.
 
 By calling the Gemini REST API (`gemini-1.5-flash`) natively via Google Apps Script's `UrlFetchApp.fetch()`, incoming unclassified emails are semantically categorized into **7 Standard Canonical Domains**, and high-confidence classifications automatically generate permanent Gmail filter rules via the Advanced Gmail Service.
 
@@ -170,7 +170,7 @@ When Gemini classifies a new sender with high confidence (>= 95%), the script au
 
 ## Code Module Design
 
-Target file structure in `google-app-scripts`:
+Target file structure in `organizerbot`:
 
 ```text
 src/gmail-ai-classifier/
@@ -188,6 +188,6 @@ src/gmail-ai-classifier/
 
 ## Discussion & Tracking
 
-- Issue Tracked: [#491](https://github.com/combsmith/google-app-scripts/issues/491)
-- Pull Request Tracked: [#492](https://github.com/combsmith/google-app-scripts/pull/492)
-- Repository: `combsmith/google-app-scripts`
+- Issue Tracked: [#491](https://github.com/combsmith/organizerbot/issues/491)
+- Pull Request Tracked: [#492](https://github.com/combsmith/organizerbot/pull/492)
+- Repository: `combsmith/organizerbot`
