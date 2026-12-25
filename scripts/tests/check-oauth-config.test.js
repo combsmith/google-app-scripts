@@ -4,6 +4,7 @@ const {
   extractOAuthConfig,
   validateOAuthConfig,
   checkBrandingUrls,
+  checkJsOriginAllowed,
   runCheck,
   parseArgs,
   main,
@@ -168,6 +169,7 @@ describe('check-oauth-config', () => {
           deployHtmlPath: path.resolve(process.cwd(), 'deploy', 'index.html'),
           expectedClientId: '',
           skipNetwork: false,
+          requiredOrigins: [],
         })
       } finally {
         if (saved !== undefined) process.env.OAUTH_CLIENT_ID = saved
@@ -179,11 +181,19 @@ describe('check-oauth-config', () => {
           '--expected-client-id',
           SAMPLE_CLIENT_ID,
           '--skip-network',
+          '--require-origin',
+          'https://organizerbot.combsmith.com',
+          '--require-origin',
+          'https://combsmith.github.io',
         ])
       ).toEqual({
         deployHtmlPath: path.resolve(process.cwd(), 'custom.html'),
         expectedClientId: SAMPLE_CLIENT_ID,
         skipNetwork: true,
+        requiredOrigins: [
+          'https://organizerbot.combsmith.com',
+          'https://combsmith.github.io',
+        ],
       })
     })
   })
@@ -269,6 +279,132 @@ describe('check-oauth-config', () => {
       expect(result.exitCode).toBe(1)
       expect(result.warnings).toHaveLength(1)
       expect(result.errors).toHaveLength(2)
+    })
+
+    it('checks requiredOrigins when skipNetwork is false and skips them when true', async () => {
+      const readFile = () => `const OAUTH_CLIENT_ID = '${SAMPLE_CLIENT_ID}'`
+      const fetchImpl = jest.fn(async (url) => {
+        if (url.startsWith('https://accounts.google.com/o/oauth2/auth')) {
+          return {
+            status: 200,
+            text: async () => '<html>origin_mismatch</html>',
+          }
+        }
+        return { status: 200, text: async () => 'ok' }
+      })
+      const checked = await runCheck({
+        deployHtmlPath: 'deploy/index.html',
+        expectedClientId: SAMPLE_CLIENT_ID,
+        skipNetwork: false,
+        requiredOrigins: ['https://organizerbot.combsmith.com'],
+        readFile,
+        fetchImpl,
+      })
+      expect(checked.exitCode).toBe(1)
+      expect(checked.errors).toHaveLength(1)
+      expect(checked.errors[0]).toContain('origin_mismatch')
+
+      const skippedFetch = jest.fn()
+      const skipped = await runCheck({
+        deployHtmlPath: 'deploy/index.html',
+        expectedClientId: SAMPLE_CLIENT_ID,
+        skipNetwork: true,
+        requiredOrigins: ['https://organizerbot.combsmith.com'],
+        readFile,
+        fetchImpl: skippedFetch,
+      })
+      expect(skipped.exitCode).toBe(0)
+      expect(skippedFetch).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('checkJsOriginAllowed', () => {
+    it('returns no errors when Google accepts the JS origin', async () => {
+      const fetchImpl = jest.fn().mockResolvedValue({
+        status: 200,
+        text: async () => '<html>Sign in with Google</html>',
+      })
+      const errors = await checkJsOriginAllowed(
+        SAMPLE_CLIENT_ID,
+        'https://organizerbot.combsmith.com',
+        fetchImpl
+      )
+      expect(errors).toEqual([])
+      const reqUrl = new URL(fetchImpl.mock.calls[0][0])
+      expect(reqUrl.origin).toBe('https://accounts.google.com')
+      expect(reqUrl.searchParams.get('client_id')).toBe(SAMPLE_CLIENT_ID)
+      expect(reqUrl.searchParams.get('origin')).toBe(
+        'https://organizerbot.combsmith.com'
+      )
+      expect(reqUrl.searchParams.get('redirect_uri')).toBe(
+        'storagerelay://https/organizerbot.combsmith.com?id=oauthcheck'
+      )
+    })
+
+    it('reports the actual matched error type from the response body', async () => {
+      for (const type of ['redirect_uri_mismatch', 'invalid_request']) {
+        const f = jest.fn().mockResolvedValue({
+          status: 200,
+          text: async () => `<div>Error 400: ${type.toUpperCase()}</div>`,
+        })
+        const errors = await checkJsOriginAllowed(
+          SAMPLE_CLIENT_ID,
+          'https://organizerbot.combsmith.com',
+          f
+        )
+        expect(errors).toHaveLength(1)
+        expect(errors[0]).toContain(`(${type})`)
+        expect(errors[0]).not.toContain('origin_mismatch')
+      }
+    })
+
+    it('reports origin_mismatch, non-200 status, invalid URL, and fetch failure', async () => {
+      const mismatchFetch = jest.fn().mockResolvedValue({
+        status: 200,
+        text: async () => '<div>Error 400: origin_mismatch</div>',
+      })
+      const mismatchErrors = await checkJsOriginAllowed(
+        SAMPLE_CLIENT_ID,
+        'https://organizerbot.combsmith.com',
+        mismatchFetch
+      )
+      expect(mismatchErrors).toHaveLength(1)
+      expect(mismatchErrors[0]).toContain('origin_mismatch')
+
+      const statusFetch = jest.fn().mockResolvedValue({
+        status: 500,
+        text: async () => 'err',
+      })
+      const statusErrors = await checkJsOriginAllowed(
+        SAMPLE_CLIENT_ID,
+        'https://organizerbot.combsmith.com',
+        statusFetch
+      )
+      expect(statusErrors[0]).toContain('HTTP 500')
+
+      const invalidErrors = await checkJsOriginAllowed(
+        SAMPLE_CLIENT_ID,
+        'not-a-url',
+        jest.fn()
+      )
+      expect(invalidErrors[0]).toContain('invalid origin URL')
+
+      const rejectFetch = jest.fn().mockRejectedValue(new Error('timeout'))
+      const rejectErrors = await checkJsOriginAllowed(
+        SAMPLE_CLIENT_ID,
+        'https://organizerbot.combsmith.com',
+        rejectFetch
+      )
+      expect(rejectErrors[0]).toContain('timeout')
+    })
+
+    it('rejects non-http(s) origin protocols', async () => {
+      const errors = await checkJsOriginAllowed(
+        SAMPLE_CLIENT_ID,
+        'ftp://organizerbot.combsmith.com',
+        jest.fn()
+      )
+      expect(errors[0]).toContain('invalid origin URL')
     })
   })
 })
