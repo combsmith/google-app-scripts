@@ -11,7 +11,7 @@ const ORG_ID = '123456789012'
 const OTHER_ORG_ID = '111111111111'
 const BILLING_ACCOUNT = '012345-6789AB-CDEF01'
 const EXPECTED_ACCOUNT = 'owner@combsmith.com'
-const REPO = 'combsmith/organizerbot'
+const REPO = 'combsmith/google-app-scripts'
 const STATE_BUCKET = `organizerbot-tfstate-${PROJECT_ID}`
 const SA_EMAIL = `organizerbot-ci@${PROJECT_ID}.iam.gserviceaccount.com`
 

@@ -100,7 +100,31 @@ async function checkSonarProject(key, token, fetchImpl) {
   throw new Error(`SonarCloud lookup for ${key} returned HTTP ${res.status}.`)
 }
 
-async function runPreflight({ deployHtmlPath, env, fetchImpl, readFile, log }) {
+async function getPagesConfig(repoName, ghHdrs, fetchImpl) {
+  const res = await fetchImpl(
+    `https://api.github.com/repos/${ORG}/${repoName}/pages`,
+    {
+      method: 'GET',
+      headers: ghHdrs,
+      signal: AbortSignal.timeout(10000),
+    }
+  )
+  if (res.status !== 200) {
+    throw new Error(
+      `GitHub Pages GET on ${ORG}/${repoName} returned HTTP ${res.status}.`
+    )
+  }
+  return res.json()
+}
+
+async function runPreflight({
+  deployHtmlPath,
+  env,
+  fetchImpl,
+  readFile,
+  log,
+  warn = console.warn,
+}) {
   const errors = []
   const ghToken = (env.GH_ADMIN_TOKEN || env.GITHUB_TOKEN || '').trim()
   const sonarToken = (env.SONAR_TOKEN || '').trim()
@@ -124,19 +148,39 @@ async function runPreflight({ deployHtmlPath, env, fetchImpl, readFile, log }) {
   }
 
   // 2. OAuth Client ID format, non-legacy, env match, and live JS origin check
-  const html = readFile(deployHtmlPath)
-  const oauthConfig = extractOAuthConfig(html)
-  const validation = validateOAuthConfig(oauthConfig, expectedClientId)
+  let html = ''
+  try {
+    html = readFile(deployHtmlPath)
+  } catch (err) {
+    errors.push(
+      `Failed to read deploy HTML file at ${deployHtmlPath}: ${err.message}`
+    )
+  }
+  const oauthConfig = html
+    ? extractOAuthConfig(html)
+    : { clientId: null, pickerAppIdDerived: false, pickerAppIdLiteral: null }
+  const validation = html
+    ? validateOAuthConfig(oauthConfig, expectedClientId)
+    : { errors: [], warnings: [] }
+  for (const w of validation.warnings) warn(w)
   errors.push(...validation.errors)
-  if (
-    oauthConfig.clientId &&
+  if (!expectedClientId) {
+    errors.push('OAUTH_CLIENT_ID environment variable is required.')
+  }
+  const isLegacyClient =
+    Boolean(oauthConfig.clientId) &&
     oauthConfig.clientId.startsWith(LEGACY_PROJECT_PREFIX)
-  ) {
+  if (isLegacyClient) {
     errors.push(
       `OAUTH_CLIENT_ID (${oauthConfig.clientId}) still points to the legacy project (${LEGACY_PROJECT_PREFIX}*).`
     )
   }
-  if (validation.errors.length === 0 && oauthConfig.clientId) {
+  if (
+    validation.errors.length === 0 &&
+    Boolean(expectedClientId) &&
+    Boolean(oauthConfig.clientId) &&
+    !isLegacyClient
+  ) {
     log(`[preflight] OK OAuth client ID: ${oauthConfig.clientId}`)
     for (const origin of REQUIRED_ORIGINS) {
       const originErrors = await checkJsOriginAllowed(
@@ -152,7 +196,7 @@ async function runPreflight({ deployHtmlPath, env, fetchImpl, readFile, log }) {
     }
   }
 
-  // 3. GitHub repo resolution & prerequisite PRs merged
+  // 3. GitHub repo resolution, admin permission, & prerequisite PRs merged
   let activeRepo = null
   if (!ghToken) {
     errors.push('GH_ADMIN_TOKEN (or GITHUB_TOKEN) is required.')
@@ -160,6 +204,11 @@ async function runPreflight({ deployHtmlPath, env, fetchImpl, readFile, log }) {
     try {
       activeRepo = await resolveActiveRepo(ghToken, fetchImpl)
       log(`[preflight] OK active GitHub repo: ${ORG}/${activeRepo.name}`)
+      if (activeRepo.data.permissions?.admin !== true) {
+        errors.push(
+          `GH_ADMIN_TOKEN lacks admin permission on ${ORG}/${activeRepo.name} (required for Pages CNAME and repo rename).`
+        )
+      }
       const headers = githubHeaders(ghToken)
       for (const prNumber of REQUIRED_MERGED_PRS) {
         const res = await fetchImpl(
@@ -188,7 +237,7 @@ async function runPreflight({ deployHtmlPath, env, fetchImpl, readFile, log }) {
     }
   }
 
-  // 4. SonarCloud token auth & project presence
+  // 4. SonarCloud token auth & project presence (fail closed on collision)
   let sonarState = { oldExists: false, newExists: false }
   if (!sonarToken) {
     errors.push('SONAR_TOKEN is required.')
@@ -208,6 +257,10 @@ async function runPreflight({ deployHtmlPath, env, fetchImpl, readFile, log }) {
       if (!oldExists && !newExists) {
         errors.push(
           `Neither SonarCloud project ${OLD_SONAR_KEY} nor ${NEW_SONAR_KEY} was found.`
+        )
+      } else if (oldExists && newExists) {
+        errors.push(
+          `Both SonarCloud projects ${OLD_SONAR_KEY} and ${NEW_SONAR_KEY} exist; resolve collision before cutover.`
         )
       } else {
         log(
@@ -237,6 +290,7 @@ async function runCutover({
     fetchImpl,
     readFile,
     log,
+    warn,
   })
   if (preflight.errors.length > 0) {
     return {
@@ -250,8 +304,23 @@ async function runCutover({
   const { ghToken, sonarToken, activeRepo, sonarState } = preflight
   const actions = []
   const warnings = []
+  const ghHdrs = githubHeaders(ghToken)
+
+  let currentPages
+  try {
+    currentPages = await getPagesConfig(activeRepo.name, ghHdrs, fetchImpl)
+  } catch (err) {
+    return {
+      exitCode: 1,
+      errors: [err.message],
+      warnings,
+      actions,
+    }
+  }
 
   const needsSonarRename = sonarState.oldExists && !sonarState.newExists
+  const needsCnameUpdate = currentPages.cname !== PAGES_CNAME
+  const needsHttpsUpdate = currentPages.https_enforced !== true
   const needsRepoUpdate =
     activeRepo.name !== NEW_REPO ||
     activeRepo.data.homepage !== TARGET_HOMEPAGE ||
@@ -266,9 +335,15 @@ async function runCutover({
     } else {
       log(`  - Skip SonarCloud rename (${NEW_SONAR_KEY} already exists)`)
     }
-    const pagesMsg = `Configure GitHub Pages CNAME ${PAGES_CNAME} on ${ORG}/${activeRepo.name} (and enable https_enforced when TLS is ready)`
-    actions.push(pagesMsg)
-    log(`  - ${pagesMsg}`)
+    if (needsCnameUpdate || needsHttpsUpdate) {
+      const pagesMsg = `Configure GitHub Pages CNAME ${PAGES_CNAME} on ${ORG}/${activeRepo.name} (and enable https_enforced when TLS is ready)`
+      actions.push(pagesMsg)
+      log(`  - ${pagesMsg}`)
+    } else {
+      log(
+        `  - Skip GitHub Pages update (${PAGES_CNAME} and https_enforced=true already configured)`
+      )
+    }
     if (needsRepoUpdate) {
       const repoMsg = `PATCH ${ORG}/${activeRepo.name} -> name=${NEW_REPO}, homepage=${TARGET_HOMEPAGE}`
       actions.push(repoMsg)
@@ -325,56 +400,63 @@ async function runCutover({
   }
 
   // 2. GitHub Pages custom domain (must run before repo rename)
-  const ghHdrs = githubHeaders(ghToken)
   const pagesUrl = `https://api.github.com/repos/${ORG}/${activeRepo.name}/pages`
-  const cnameRes = await fetchImpl(pagesUrl, {
-    method: 'PUT',
-    headers: ghHdrs,
-    body: JSON.stringify({
-      cname: PAGES_CNAME,
-      source: { branch: 'main', path: '/' },
-    }),
-    signal: AbortSignal.timeout(15000),
-  })
-  if (cnameRes.status < 200 || cnameRes.status >= 300) {
-    return {
-      exitCode: 1,
-      errors: [
-        `GitHub Pages CNAME update on ${ORG}/${activeRepo.name} returned HTTP ${cnameRes.status}.`,
-      ],
-      warnings,
-      actions,
+  if (needsCnameUpdate) {
+    const cnameRes = await fetchImpl(pagesUrl, {
+      method: 'PUT',
+      headers: ghHdrs,
+      body: JSON.stringify({
+        cname: PAGES_CNAME,
+        source: currentPages.source || { branch: 'main', path: '/' },
+      }),
+      signal: AbortSignal.timeout(15000),
+    })
+    if (cnameRes.status < 200 || cnameRes.status >= 300) {
+      return {
+        exitCode: 1,
+        errors: [
+          `GitHub Pages CNAME update on ${ORG}/${activeRepo.name} returned HTTP ${cnameRes.status}.`,
+        ],
+        warnings,
+        actions,
+      }
     }
+    actions.push(`Set GitHub Pages CNAME to ${PAGES_CNAME}`)
+    log(`[execute] Set GitHub Pages CNAME to ${PAGES_CNAME}`)
+  } else {
+    log(`[execute] Skip GitHub Pages CNAME (already ${PAGES_CNAME})`)
   }
-  actions.push(`Set GitHub Pages CNAME to ${PAGES_CNAME}`)
-  log(`[execute] Set GitHub Pages CNAME to ${PAGES_CNAME}`)
 
-  const httpsRes = await fetchImpl(pagesUrl, {
-    method: 'PUT',
-    headers: ghHdrs,
-    body: JSON.stringify({
-      cname: PAGES_CNAME,
-      https_enforced: true,
-      source: { branch: 'main', path: '/' },
-    }),
-    signal: AbortSignal.timeout(15000),
-  })
-  if (httpsRes.status === 400 || httpsRes.status === 422) {
-    const msg = `Pages https_enforced returned HTTP ${httpsRes.status} (TLS certificate likely still provisioning); enable https_enforced once cert is ready.`
-    warnings.push(msg)
-    warn(`::warning::${msg}`)
-  } else if (httpsRes.status < 200 || httpsRes.status >= 300) {
-    return {
-      exitCode: 1,
-      errors: [
-        `GitHub Pages https_enforced update returned HTTP ${httpsRes.status}.`,
-      ],
-      warnings,
-      actions,
+  if (needsHttpsUpdate) {
+    const httpsRes = await fetchImpl(pagesUrl, {
+      method: 'PUT',
+      headers: ghHdrs,
+      body: JSON.stringify({
+        cname: PAGES_CNAME,
+        https_enforced: true,
+        source: currentPages.source || { branch: 'main', path: '/' },
+      }),
+      signal: AbortSignal.timeout(15000),
+    })
+    if (httpsRes.status === 400 || httpsRes.status === 422) {
+      const msg = `Pages https_enforced returned HTTP ${httpsRes.status} (TLS certificate likely still provisioning); enable https_enforced once cert is ready.`
+      warnings.push(msg)
+      warn(`::warning::${msg}`)
+    } else if (httpsRes.status < 200 || httpsRes.status >= 300) {
+      return {
+        exitCode: 1,
+        errors: [
+          `GitHub Pages https_enforced update returned HTTP ${httpsRes.status}.`,
+        ],
+        warnings,
+        actions,
+      }
+    } else {
+      actions.push('Enabled GitHub Pages https_enforced=true')
+      log('[execute] Enabled GitHub Pages https_enforced=true')
     }
   } else {
-    actions.push('Enabled GitHub Pages https_enforced=true')
-    log('[execute] Enabled GitHub Pages https_enforced=true')
+    log('[execute] Skip GitHub Pages https_enforced (already true)')
   }
 
   // 3. GitHub repo rename & metadata update
@@ -430,12 +512,34 @@ async function runCutover({
   const verifiedRepo = await verifyRes.json()
   if (
     verifiedRepo.full_name !== `${ORG}/${NEW_REPO}` ||
-    verifiedRepo.homepage !== TARGET_HOMEPAGE
+    verifiedRepo.homepage !== TARGET_HOMEPAGE ||
+    verifiedRepo.description !== TARGET_DESCRIPTION
   ) {
     return {
       exitCode: 1,
       errors: [
-        `Post-cutover verification mismatch: full_name=${verifiedRepo.full_name}, homepage=${verifiedRepo.homepage}.`,
+        `Post-cutover verification mismatch: full_name=${verifiedRepo.full_name}, homepage=${verifiedRepo.homepage}, description=${verifiedRepo.description}.`,
+      ],
+      warnings,
+      actions,
+    }
+  }
+  let verifiedPages
+  try {
+    verifiedPages = await getPagesConfig(NEW_REPO, ghHdrs, fetchImpl)
+  } catch (err) {
+    return {
+      exitCode: 1,
+      errors: [err.message],
+      warnings,
+      actions,
+    }
+  }
+  if (verifiedPages.cname !== PAGES_CNAME) {
+    return {
+      exitCode: 1,
+      errors: [
+        `Post-cutover Pages verification mismatch: cname=${verifiedPages.cname}.`,
       ],
       warnings,
       actions,
@@ -458,6 +562,9 @@ async function main(
   try {
     const args = parseArgs(argv)
     const result = await run({ ...args, log, warn })
+    if (result.warnings && result.warnings.length > 0 && run !== runCutover) {
+      for (const warning of result.warnings) warn(`WARNING: ${warning}`)
+    }
     for (const err of result.errors) error(`ERROR: ${err}`)
     return result.exitCode
   } catch (err) {
@@ -481,6 +588,7 @@ module.exports = {
   parseArgs,
   resolveActiveRepo,
   checkSonarProject,
+  getPagesConfig,
   runPreflight,
   runCutover,
   main,

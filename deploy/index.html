@@ -531,7 +531,7 @@
             >Privacy policy</a
           >
           <a
-            href="https://github.com/combsmith/organizerbot"
+            href="https://github.com/combsmith/google-app-scripts"
             target="_blank"
             rel="noopener"
             >Source on GitHub</a
@@ -626,8 +626,10 @@
       ]
 
       // Base URL for fetching raw script files from this repository on GitHub.
+      // Kept on combsmith/google-app-scripts until PR B (post-rename) because
+      // GitHub redirects old -> new after rename, never new -> old.
       const GITHUB_RAW_BASE =
-        'https://raw.githubusercontent.com/combsmith/organizerbot/main/src'
+        'https://raw.githubusercontent.com/combsmith/google-app-scripts/main/src'
 
       // Default Apps Script manifest required by the API for every project.
       // oauthScopes is intentionally omitted — Google infers required scopes
@@ -936,13 +938,15 @@
 
       async function fetchUserEmail() {
         if (!accessToken) return
+        const gen = authGeneration
         try {
           const res = await fetch(
             'https://www.googleapis.com/oauth2/v2/userinfo',
             { headers: { Authorization: `Bearer ${accessToken}` } }
           )
-          if (!res.ok) return
+          if (!res.ok || gen !== authGeneration) return
           const data = await res.json()
+          if (gen !== authGeneration) return
           userEmail = data.email || ''
         } catch {
           // best-effort
@@ -953,13 +957,15 @@
 
       async function fetchUserCalendars() {
         if (!accessToken) return
+        const gen = authGeneration
         try {
           const res = await fetch(
             'https://www.googleapis.com/calendar/v3/users/me/calendarList',
             { headers: { Authorization: `Bearer ${accessToken}` } }
           )
-          if (!res.ok) return
+          if (!res.ok || gen !== authGeneration) return
           const data = await res.json()
+          if (gen !== authGeneration) return
           userCalendars = (data.items || []).map((c) => ({
             id: c.id,
             name: c.summaryOverride || c.summary || c.id,
@@ -972,13 +978,15 @@
 
       async function fetchGmailLabels() {
         if (!accessToken) return
+        const gen = authGeneration
         try {
           const res = await fetch(
             'https://gmail.googleapis.com/gmail/v1/users/me/labels',
             { headers: { Authorization: `Bearer ${accessToken}` } }
           )
-          if (!res.ok) return
+          if (!res.ok || gen !== authGeneration) return
           const data = await res.json()
+          if (gen !== authGeneration) return
           userGmailLabels = (data.labels || [])
             .filter((l) => l.type === 'user')
             .map((l) => l.name)
@@ -2104,17 +2112,12 @@
         const results = (await Promise.all(checks)).filter(Boolean)
         // Another lookup may have been pending while a project was deleted and
         // redeployed; drop descriptors whose stored ID is no longer current.
-        const current = results.filter(
-          (p) =>
-            gen === authGeneration &&
-            getStoredScriptId(
-              p.catalogId,
-              getProjectTitle(
-                (SCRIPT_CATALOG.find((s) => s.id === p.catalogId) || {}).name ||
-                  ''
-              )
-            ) === p.scriptId
-        )
+        const current = results.filter((p) => {
+          if (gen !== authGeneration) return false
+          const entry = SCRIPT_CATALOG.find((s) => s.id === p.catalogId)
+          const title = entry ? getProjectTitle(entry.name) : ''
+          return getStoredScriptId(p.catalogId, title) === p.scriptId
+        })
         for (const p of results) {
           if (
             !current.includes(p) &&
@@ -2132,10 +2135,12 @@
        */
       async function checkProjectVersion(scriptId, catalogId) {
         const epochAtStart = versionEpoch.get(catalogId) || 0
+        const gen = authGeneration
         try {
           const project = await apiFetch(
             `${APPS_SCRIPT_API}/projects/${encodeURIComponent(scriptId)}/content`
           )
+          if (gen !== authGeneration) return
           const codeFile = (project.files || []).find((f) => f.name === 'code')
           const deployedVersion = parseDeployedVersion(
             codeFile ? codeFile.source : ''
@@ -2145,8 +2150,13 @@
           const needsUpdate =
             deployedVersion !== latestVersion && latestVersion != null
 
-          // An upload happened while this lookup was in flight; drop it.
-          if ((versionEpoch.get(catalogId) || 0) !== epochAtStart) return
+          // An upload or re-sign-in happened while this lookup was in flight.
+          if (
+            gen !== authGeneration ||
+            (versionEpoch.get(catalogId) || 0) !== epochAtStart
+          ) {
+            return
+          }
 
           scriptVersions.set(catalogId, {
             deployedVersion,
@@ -2214,10 +2224,16 @@
         const inputEl = document.getElementById('recover-script-id')
         const catalogId = selectEl ? selectEl.value : ''
         const rawInput = inputEl ? inputEl.value.trim() : ''
-        if (/^https?:\/\//i.test(rawInput)) {
+        let candidateId = rawInput
+        if (/^[a-z][a-z0-9+.-]*:/i.test(rawInput) || rawInput.includes('/')) {
           let parsedUrl
           try {
-            parsedUrl = new URL(rawInput)
+            const normalized = rawInput.startsWith('//')
+              ? `https:${rawInput}`
+              : /^[a-z][a-z0-9+.-]*:/i.test(rawInput)
+                ? rawInput
+                : `https://${rawInput}`
+            parsedUrl = new URL(normalized)
           } catch {
             showStatus(
               'error',
@@ -2225,16 +2241,21 @@
             )
             return
           }
-          if (parsedUrl.hostname !== 'script.google.com') {
+          if (
+            parsedUrl.protocol !== 'https:' ||
+            parsedUrl.hostname !== 'script.google.com'
+          ) {
             showStatus(
               'error',
-              '❌ Invalid Apps Script project URL. Only script.google.com URLs are supported.'
+              '❌ Invalid Apps Script project URL. Only https://script.google.com URLs are supported.'
             )
             return
           }
+          const pathMatch = parsedUrl.pathname.match(
+            /\/(?:d|projects)\/([^/?#]+)/
+          )
+          candidateId = pathMatch ? pathMatch[1] : ''
         }
-        const urlMatch = rawInput.match(/\/(?:d|projects)\/([^/?#]+)/)
-        const candidateId = urlMatch ? urlMatch[1] : rawInput
         const entry = SCRIPT_CATALOG.find((s) => s.id === catalogId)
         if (!entry) {
           showStatus('error', '❌ Please choose a script type.')
@@ -2379,14 +2400,21 @@
             accessToken = tokenResponse.access_token
             authGeneration++
             // Clear prior account's UI/deployment state before loading fresh data.
+            userEmail = ''
+            userCalendars = []
+            userGmailLabels = []
             deployedScripts.clear()
             scriptVersions.clear()
+            for (const s of SCRIPT_CATALOG) {
+              versionEpoch.set(s.id, (versionEpoch.get(s.id) || 0) + 1)
+            }
             renderedConfigCards.clear()
             const step3Scripts = document.getElementById('step3-scripts')
             if (step3Scripts) step3Scripts.innerHTML = ''
             const step3Card = document.getElementById('step3-card')
             if (step3Card) step3Card.style.display = 'none'
             delete document.body.dataset.deploymentsLoaded
+            renderScriptList()
             document.getElementById('auth-status').textContent = '✅ Signed in'
             document.getElementById('btn-signin').textContent =
               '✅ Signed in — click to re-authenticate'
