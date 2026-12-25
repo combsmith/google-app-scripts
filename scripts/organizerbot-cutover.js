@@ -149,17 +149,19 @@ async function runPreflight({
 
   // 2. OAuth Client ID format, non-legacy, env match, and live JS origin check
   let html = ''
+  let readSucceeded = false
   try {
     html = readFile(deployHtmlPath)
+    readSucceeded = true
   } catch (err) {
     errors.push(
       `Failed to read deploy HTML file at ${deployHtmlPath}: ${err.message}`
     )
   }
-  const oauthConfig = html
+  const oauthConfig = readSucceeded
     ? extractOAuthConfig(html)
     : { clientId: null, pickerAppIdDerived: false, pickerAppIdLiteral: null }
-  const validation = html
+  const validation = readSucceeded
     ? validateOAuthConfig(oauthConfig, expectedClientId)
     : { errors: [], warnings: [] }
   for (const w of validation.warnings) warn(w)
@@ -272,7 +274,14 @@ async function runPreflight({
     }
   }
 
-  return { errors, ghToken, sonarToken, activeRepo, sonarState }
+  return {
+    errors,
+    warnings: validation.warnings,
+    ghToken,
+    sonarToken,
+    activeRepo,
+    sonarState,
+  }
 }
 
 async function runCutover({
@@ -296,14 +305,14 @@ async function runCutover({
     return {
       exitCode: 1,
       errors: preflight.errors,
-      warnings: [],
+      warnings: preflight.warnings,
       actions: [],
     }
   }
 
   const { ghToken, sonarToken, activeRepo, sonarState } = preflight
   const actions = []
-  const warnings = []
+  const warnings = [...preflight.warnings]
   const ghHdrs = githubHeaders(ghToken)
 
   let currentPages

@@ -215,7 +215,7 @@ describe('organizerbot-cutover', () => {
   })
 
   describe('preflight failures', () => {
-    it('collects an error when deploy HTML cannot be read', async () => {
+    it('collects an error when deploy HTML cannot be read or is empty', async () => {
       const res = await runCutover({
         execute: false,
         env: makeEnv(),
@@ -229,6 +229,21 @@ describe('organizerbot-cutover', () => {
       expect(res.exitCode).toBe(1)
       expect(
         res.errors.some((e) => e.includes('Failed to read deploy HTML'))
+      ).toBe(true)
+
+      const empty = await runCutover({
+        execute: false,
+        env: makeEnv(),
+        fetchImpl: createFetchMock().fetchImpl,
+        readFile: () => '',
+        log: jest.fn(),
+        warn: jest.fn(),
+      })
+      expect(empty.exitCode).toBe(1)
+      expect(
+        empty.errors.some((e) =>
+          e.includes('OAUTH_CLIENT_ID is missing from deploy/index.html')
+        )
       ).toBe(true)
     })
 

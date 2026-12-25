@@ -2120,6 +2120,7 @@
         })
         for (const p of results) {
           if (
+            gen === authGeneration &&
             !current.includes(p) &&
             deployedScripts.get(p.catalogId)?.scriptId === p.scriptId
           ) {
@@ -2243,7 +2244,7 @@
           }
           if (
             parsedUrl.protocol !== 'https:' ||
-            parsedUrl.hostname !== 'script.google.com'
+            parsedUrl.host !== 'script.google.com'
           ) {
             showStatus(
               'error',
