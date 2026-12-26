@@ -135,6 +135,19 @@ async function checkJsOriginAllowed(clientId, origin, fetchImpl = fetch) {
         `OAuth JS origin check for ${parsed.origin} returned HTTP ${res.status}.`,
       ]
     }
+    if (typeof res.url === 'string' && res.url.trim()) {
+      let finalHost = null
+      try {
+        finalHost = new URL(res.url).hostname
+      } catch {
+        finalHost = null
+      }
+      if (finalHost !== 'accounts.google.com') {
+        return [
+          `OAuth JS origin check for ${parsed.origin} redirected to unexpected host (${res.url}).`,
+        ]
+      }
+    }
     const body = await res.text()
     const match =
       body.match(ORIGIN_ERROR_PATTERN) || body.match(ORIGIN_HTTP_ERROR_PATTERN)

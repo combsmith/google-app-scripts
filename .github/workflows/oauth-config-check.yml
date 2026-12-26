@@ -39,14 +39,23 @@ jobs:
           OAUTH_CLIENT_ID: ${{ vars.OAUTH_CLIENT_ID }}
         run: |
           extra_args=()
+          if [ -L CNAME ]; then
+            echo "ERROR: CNAME must not be a symlink." >&2
+            exit 1
+          fi
           if [ -f CNAME ]; then
-            cname_host="$(tr -d '[:space:]' < CNAME)"
-            if [ -z "$cname_host" ] || [[ ! "$cname_host" =~ ^[A-Za-z0-9.-]+$ ]]; then
+            cname_host="$(cat CNAME; printf 'x')"
+            cname_host="${cname_host%x}"
+            cname_host="${cname_host%$'\n'}"
+            cname_host="${cname_host%$'\r'}"
+            host_re='^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$'
+            if [ -z "$cname_host" ] || [ "${#cname_host}" -gt 253 ] || [[ ! "$cname_host" =~ $host_re ]]; then
               echo "ERROR: CNAME must contain a valid hostname." >&2
               exit 1
             fi
-            if [ "$cname_host" != "organizerbot.combsmith.com" ]; then
-              extra_args+=(--require-origin "https://${cname_host}")
+            cname_lower="$(printf '%s' "$cname_host" | tr '[:upper:]' '[:lower:]')"
+            if [ "$cname_lower" != "organizerbot.combsmith.com" ]; then
+              extra_args+=(--require-origin "https://${cname_lower}")
             fi
           fi
           node scripts/check-oauth-config.js \

@@ -3397,8 +3397,14 @@ test.describe('deploy index.html', () => {
   test('saveConfig skips stale UI updates if user re-signs in while PUT is pending', async ({
     page,
   }) => {
-    let releasePut
+    const pageErrors = []
+    page.on('pageerror', (err) => pageErrors.push(err.message))
+    let notifyPutStarted
     const putStarted = new Promise((resolve) => {
+      notifyPutStarted = resolve
+    })
+    let releasePut
+    const putGate = new Promise((resolve) => {
       releasePut = resolve
     })
     await page.route('https://script.googleapis.com/**', async (route) => {
@@ -3427,8 +3433,8 @@ test.describe('deploy index.html', () => {
         url.includes('/projects/save-stale-id/content') &&
         method === 'PUT'
       ) {
-        releasePut()
-        await new Promise((r) => setTimeout(r, 150))
+        notifyPutStarted()
+        await putGate
         await route.fulfill({
           status: 200,
           contentType: 'application/json',
@@ -3449,20 +3455,42 @@ test.describe('deploy index.html', () => {
         },
       ])
       toggleConfigForm('save-stale-id', 'calendar-to-briefing-doc')
+      window.__oldBtn = document.querySelector(
+        '#config-form-save-stale-id .btn-primary'
+      )
       window.__staleSave = saveConfig(
         'save-stale-id',
         'calendar-to-briefing-doc'
       )
     })
     await putStarted
-    await page.evaluate(async () => {
-      // Simulate re-sign-in removing the setup section while PUT is in flight
-      document.getElementById('setup-section-save-stale-id')?.remove()
+    await page.evaluate(() => {
+      // Simulate re-sign-in mounting a fresh card and advancing authGeneration
       authGeneration += 1
-      await window.__staleSave
-      // Calling showSetupCta when the section was already removed must be a no-op
-      showSetupCta('save-stale-id')
+      renderConfigCards([
+        {
+          scriptId: 'save-stale-id',
+          catalogId: 'calendar-to-briefing-doc',
+          title: 'Test',
+        },
+      ])
     })
+    releasePut()
+    const outcome = await page.evaluate(async () => {
+      await window.__staleSave
+      showSetupCta('missing-id')
+      return {
+        oldBtnText: window.__oldBtn.textContent,
+        oldBtnBg: window.__oldBtn.style.background,
+        freshSetupHtml:
+          document.getElementById('setup-section-save-stale-id')?.innerHTML ??
+          null,
+      }
+    })
+    expect(pageErrors).toEqual([])
+    expect(outcome.oldBtnText).toBe('Saving...')
+    expect(outcome.oldBtnBg).toBe('')
+    expect(outcome.freshSetupHtml).toBe('')
     await expect(page.locator('.status-error')).toHaveCount(0)
   })
 })

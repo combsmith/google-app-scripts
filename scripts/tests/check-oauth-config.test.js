@@ -478,6 +478,34 @@ describe('check-oauth-config', () => {
       )
       expect(htmlErrors).toHaveLength(1)
       expect(htmlErrors[0]).toContain('unrecognized HTTP 200')
+
+      const captivePortal = jest.fn().mockResolvedValue({
+        status: 200,
+        url: 'https://captive.example.com/login',
+        text: async () =>
+          '<html><a href="https://accounts.google.com/">Continue</a></html>',
+      })
+      const captiveErrors = await checkJsOriginAllowed(
+        SAMPLE_CLIENT_ID,
+        'https://organizerbot.combsmith.com',
+        captivePortal
+      )
+      expect(captiveErrors).toHaveLength(1)
+      expect(captiveErrors[0]).toContain('unexpected host')
+
+      const badResUrl = jest.fn().mockResolvedValue({
+        status: 200,
+        url: 'not-a-valid-url',
+        text: async () =>
+          '<html><a href="https://accounts.google.com/">Continue</a></html>',
+      })
+      const badResUrlErrors = await checkJsOriginAllowed(
+        SAMPLE_CLIENT_ID,
+        'https://organizerbot.combsmith.com',
+        badResUrl
+      )
+      expect(badResUrlErrors).toHaveLength(1)
+      expect(badResUrlErrors[0]).toContain('unexpected host')
     })
   })
 })

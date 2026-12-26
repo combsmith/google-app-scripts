@@ -9,7 +9,7 @@ inputDocuments:
   - 'src/gmail-ai-classifier/config.gs'
   - 'src/gmail-ai-classifier/TAXONOMY_PLAN.md'
 workflowType: 'architecture'
-project_name: 'OrganizerBot (combsmith/organizerbot)'
+project_name: 'OrganizerBot (combsmith/google-app-scripts)'
 user_name: 'combsmith maintainers'
 date: '2026-12-08'
 ---

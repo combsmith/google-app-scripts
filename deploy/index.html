@@ -1730,7 +1730,9 @@
       async function saveConfig(scriptId, catalogId) {
         const gen = authGeneration
         const form = document.getElementById('config-form-' + scriptId)
+        if (!form) return
         const btn = form.querySelector('.btn-primary')
+        if (!btn) return
         btn.disabled = true
         btn.textContent = 'Saving...'
 
@@ -2094,6 +2096,7 @@
        */
       async function findStoredDeployments(found) {
         const gen = authGeneration
+        const token = accessToken
         const seen = new Set(found.map((p) => p.catalogId))
         const checks = SCRIPT_CATALOG.filter((s) => !seen.has(s.id)).map(
           async (s) => {
@@ -2101,41 +2104,47 @@
             const primaryIdAtStart = getExactStoredScriptId(s.id, primaryTitle)
             const candidates = getStoredScriptCandidates(s.id, primaryTitle)
             for (const candidate of candidates) {
+              if (gen !== authGeneration) return null
               if (!candidate.id || !/^[A-Za-z0-9_-]+$/.test(candidate.id)) {
                 continue
               }
-              let scriptId
+              const scriptId = candidate.id
+              let res
               try {
-                scriptId = validateScriptId(candidate.id)
-                const res = await fetch(
+                res = await fetch(
                   `${APPS_SCRIPT_API}/projects/${encodeURIComponent(scriptId)}/content`,
                   {
-                    headers: { Authorization: `Bearer ${accessToken}` },
+                    headers: { Authorization: `Bearer ${token}` },
                   }
                 )
-                if (!res.ok) {
-                  // localStorage is shared across Google accounts in this browser
-                  // and a concurrent redeploy may have stored a replacement ID
-                  // while this lookup was in flight, so do not delete on 404.
-                  continue
-                }
-                const data = await res.json()
-                const codeFile = (data.files || []).find(
-                  (f) => f.name === 'code'
-                )
-                if (!codeFile) {
-                  continue
-                }
-                const source = String(codeFile.source || '')
-                const otherOwner = SCRIPT_CATALOG.find(
-                  (other) =>
-                    other.id !== s.id && source.includes(other.triggerFn)
-                )
-                if (otherOwner && !source.includes(s.triggerFn)) {
-                  continue
-                }
               } catch {
                 return null
+              }
+              if (!res.ok) {
+                // localStorage is shared across Google accounts in this browser
+                // and a concurrent redeploy may have stored a replacement ID
+                // while this lookup was in flight, so do not delete on 404.
+                continue
+              }
+              let data
+              try {
+                data = await res.json()
+              } catch {
+                continue
+              }
+              if (!Array.isArray(data?.files)) {
+                continue
+              }
+              const codeFile = data.files.find((f) => f.name === 'code')
+              if (!codeFile) {
+                continue
+              }
+              const source = String(codeFile.source || '')
+              const otherOwner = SCRIPT_CATALOG.find(
+                (other) => other.id !== s.id && source.includes(other.triggerFn)
+              )
+              if (otherOwner && !source.includes(s.triggerFn)) {
+                continue
               }
               // A concurrent redeploy may have stored a replacement ID while the
               // lookup was in flight; do not resurrect the stale project.
