@@ -45,13 +45,13 @@ Only the `code.gs` and `config.gs` files in the script's root folder are needed 
 
 ### Option B — Browser-based deployment (beta)
 
-The [deployment page](https://combsmith.github.io/google-app-scripts/deploy/) creates the project, uploads the code and writes `config.gs` for you, with dropdowns and Drive pickers for your labels, calendars, Docs and folders.
+The [deployment page](https://organizerbot.combsmith.com/deploy/) creates the project, uploads the code and writes `config.gs` for you, with dropdowns and Drive pickers for your labels, calendars, Docs and folders.
 
 It signs in through a shared OAuth client. If Google shows an "unverified app" screen or refuses the sign-in, use Option A instead.
 
-The page is published as **CombSmith Script Deployer**. It runs only in your browser and never sends your Google data or sign-in token to CombSmith. [Homepage](https://combsmith.com/organizerbot/) · [Privacy policy](https://combsmith.com/organizerbot/privacy)
+The page is published as **OrganizerBot**. It runs only in your browser and never sends your Google data or sign-in token to CombSmith. [Homepage](https://combsmith.com/organizerbot/) · [Privacy policy](https://combsmith.com/organizerbot/privacy)
 
-1. **Open the deployment page** — use the hosted version at [combsmith.github.io/google-app-scripts/deploy/](https://combsmith.github.io/google-app-scripts/deploy/), or open `deploy/index.html` locally.
+1. **Open the deployment page** — use the hosted version at [organizerbot.combsmith.com/deploy/](https://organizerbot.combsmith.com/deploy/), or open `deploy/index.html` locally.
 2. **Sign in with Google** — authorise the page to create Apps Script projects and read your Gmail labels, calendars, and the Drive files you pick. Fork maintainers who want their own client ID: see the GCP setup section below.
 3. **Select a script and click Deploy** — the page fetches the latest source files from this repository and creates a new Apps Script project in your account. A direct link to the new project is shown on success.
 4. **Configure** — a **Configure** panel appears for each deployed script. Pick your resources, then click **Save Configuration** to write them to the project's `config.gs`.

@@ -196,6 +196,17 @@ describe('check-oauth-config', () => {
         ],
       })
     })
+    it('rejects empty, missing, or flag-like --require-origin values', () => {
+      expect(() => parseArgs(['--require-origin'])).toThrow(
+        '--require-origin requires'
+      )
+      expect(() => parseArgs(['--require-origin', ''])).toThrow(
+        '--require-origin requires'
+      )
+      expect(() => parseArgs(['--require-origin', '--skip-network'])).toThrow(
+        '--require-origin requires'
+      )
+    })
   })
 
   describe('extractOAuthConfig anchoring', () => {
@@ -314,7 +325,21 @@ describe('check-oauth-config', () => {
         fetchImpl: skippedFetch,
       })
       expect(skipped.exitCode).toBe(0)
+      expect(skipped.warnings.some((w) => w.includes('--skip-network'))).toBe(
+        true
+      )
       expect(skippedFetch).not.toHaveBeenCalled()
+
+      const badSkipped = await runCheck({
+        deployHtmlPath: 'deploy/index.html',
+        expectedClientId: SAMPLE_CLIENT_ID,
+        skipNetwork: true,
+        requiredOrigins: [''],
+        readFile,
+        fetchImpl: skippedFetch,
+      })
+      expect(badSkipped.exitCode).toBe(1)
+      expect(badSkipped.errors[0]).toContain('invalid origin URL')
     })
   })
 
@@ -322,7 +347,8 @@ describe('check-oauth-config', () => {
     it('returns no errors when Google accepts the JS origin', async () => {
       const fetchImpl = jest.fn().mockResolvedValue({
         status: 200,
-        text: async () => '<html>Sign in with Google</html>',
+        text: async () =>
+          '<html><a href="https://accounts.google.com/">Sign in</a></html>',
       })
       const errors = await checkJsOriginAllowed(
         SAMPLE_CLIENT_ID,
@@ -404,6 +430,82 @@ describe('check-oauth-config', () => {
         jest.fn()
       )
       expect(errors[0]).toContain('invalid origin URL')
+    })
+
+    it('rejects invalid_client, deleted_client, Error 4xx/5xx, and unrecognized 200 bodies', async () => {
+      for (const errToken of [
+        'invalid_client',
+        'deleted_client',
+        'unauthorized_client',
+        'access_denied',
+        'disallowed_useragent',
+        'Error 401',
+      ]) {
+        const f = jest.fn().mockResolvedValue({
+          status: 200,
+          text: async () =>
+            `<html><title>Sign in - Google Accounts</title><div>${errToken}</div></html>`,
+        })
+        const errors = await checkJsOriginAllowed(
+          SAMPLE_CLIENT_ID,
+          'https://organizerbot.combsmith.com',
+          f
+        )
+        expect(errors).toHaveLength(1)
+        expect(errors[0].toLowerCase()).toContain(errToken.toLowerCase())
+      }
+
+      const unrecognized = jest.fn().mockResolvedValue({
+        status: 200,
+        text: async () => 'plain text surprise',
+      })
+      const unrecErrors = await checkJsOriginAllowed(
+        SAMPLE_CLIENT_ID,
+        'https://organizerbot.combsmith.com',
+        unrecognized
+      )
+      expect(unrecErrors).toHaveLength(1)
+      expect(unrecErrors[0]).toContain('unrecognized HTTP 200')
+
+      const genericHtml = jest.fn().mockResolvedValue({
+        status: 200,
+        text: async () => '<html><body>Generic non-Google page</body></html>',
+      })
+      const htmlErrors = await checkJsOriginAllowed(
+        SAMPLE_CLIENT_ID,
+        'https://organizerbot.combsmith.com',
+        genericHtml
+      )
+      expect(htmlErrors).toHaveLength(1)
+      expect(htmlErrors[0]).toContain('unrecognized HTTP 200')
+
+      const captivePortal = jest.fn().mockResolvedValue({
+        status: 200,
+        url: 'https://captive.example.com/login',
+        text: async () =>
+          '<html><a href="https://accounts.google.com/">Continue</a></html>',
+      })
+      const captiveErrors = await checkJsOriginAllowed(
+        SAMPLE_CLIENT_ID,
+        'https://organizerbot.combsmith.com',
+        captivePortal
+      )
+      expect(captiveErrors).toHaveLength(1)
+      expect(captiveErrors[0]).toContain('unexpected host')
+
+      const badResUrl = jest.fn().mockResolvedValue({
+        status: 200,
+        url: 'not-a-valid-url',
+        text: async () =>
+          '<html><a href="https://accounts.google.com/">Continue</a></html>',
+      })
+      const badResUrlErrors = await checkJsOriginAllowed(
+        SAMPLE_CLIENT_ID,
+        'https://organizerbot.combsmith.com',
+        badResUrl
+      )
+      expect(badResUrlErrors).toHaveLength(1)
+      expect(badResUrlErrors[0]).toContain('unexpected host')
     })
   })
 })
