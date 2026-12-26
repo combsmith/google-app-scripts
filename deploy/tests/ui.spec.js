@@ -1336,7 +1336,28 @@ test.describe('deploy index.html', () => {
     await page.route('https://script.googleapis.com/**', async (route) => {
       const url = route.request().url()
       const method = route.request().method()
-      if (method === 'GET' && url.includes('/projects/existing-script-id')) {
+      if (
+        method === 'GET' &&
+        url.includes('/projects/existing-script-id/content')
+      ) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                name: 'code',
+                type: 'SERVER_JS',
+                source:
+                  '// @version 1.0.0\nfunction storeEmailsAndAttachments() {}',
+              },
+            ],
+          }),
+        })
+      } else if (
+        method === 'GET' &&
+        url.includes('/projects/existing-script-id')
+      ) {
         verifiedExisting = true
         await route.fulfill({
           status: 200,
@@ -1862,7 +1883,7 @@ test.describe('deploy index.html', () => {
     )
   })
 
-  test('multi-script deploy uses Petry-Projects prefix for each project title', async ({
+  test('multi-script deploy uses OrganizerBot prefix for each project title', async ({
     page,
   }) => {
     const capturedTitles = []
@@ -1899,10 +1920,8 @@ test.describe('deploy index.html', () => {
     await page.locator('#btn-deploy').click()
     await page.waitForSelector('.status-ok')
 
-    expect(capturedTitles).toContain(
-      'Petry-Projects – Gmail to Drive By Labels'
-    )
-    expect(capturedTitles).toContain('Petry-Projects – Calendar to Sheets')
+    expect(capturedTitles).toContain('OrganizerBot – Gmail to Drive By Labels')
+    expect(capturedTitles).toContain('OrganizerBot – Calendar to Sheets')
   })
 
   // ── Step 3 – Post-deploy configuration ──────────────────────────────────────
@@ -1968,7 +1987,7 @@ test.describe('deploy index.html', () => {
     ).toContainText('Trigger previously activated')
   })
 
-  test('single-script deploy uses Petry-Projects prefix for project title', async ({
+  test('single-script deploy uses OrganizerBot prefix for project title', async ({
     page,
   }) => {
     let capturedTitle = null
@@ -2004,7 +2023,7 @@ test.describe('deploy index.html', () => {
     await page.locator('#btn-deploy').click()
     await page.waitForSelector('.status-ok')
 
-    expect(capturedTitle).toBe('Petry-Projects – Gmail to Drive By Labels')
+    expect(capturedTitle).toBe('OrganizerBot – Gmail to Drive By Labels')
   })
 
   test('briefing doc deploy success shows deployed status', async ({
@@ -2614,25 +2633,44 @@ test.describe('deploy index.html', () => {
       })
     })
 
+    let heldVersionGet = false
     await page.route('https://script.googleapis.com/**', async (route) => {
       const url = route.request().url()
       const method = route.request().method()
       if (method === 'GET' && url.includes('/content')) {
-        notifyVersionGetStarted()
-        await staleVersionGate
-        await route.fulfill({
-          status: 200,
-          contentType: 'application/json',
-          body: JSON.stringify({
-            files: [
-              {
-                name: 'code',
-                type: 'SERVER_JS',
-                source: '// @version 0.0.1\nfunction main() {}',
-              },
-            ],
-          }),
-        })
+        if (!heldVersionGet) {
+          heldVersionGet = true
+          notifyVersionGetStarted()
+          await staleVersionGate
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              files: [
+                {
+                  name: 'code',
+                  type: 'SERVER_JS',
+                  source: '// @version 0.0.1\nfunction main() {}',
+                },
+              ],
+            }),
+          })
+        } else {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              files: [
+                {
+                  name: 'code',
+                  type: 'SERVER_JS',
+                  source:
+                    '// @version 0.0.1\nfunction storeEmailsAndAttachments() {}',
+                },
+              ],
+            }),
+          })
+        }
       } else if (method === 'GET' && url.includes('/projects/')) {
         await route.fulfill({
           status: 200,
@@ -3011,5 +3049,852 @@ test.describe('deploy index.html', () => {
       Array.from(window.dataLayer || []).map((entry) => entry.event)
     )
     expect(events).toContain('gtm.js')
+  })
+
+  test('re-sign-in clears prior account state and ignores stale Drive responses', async ({
+    page,
+  }) => {
+    let driveCall = 0
+    let releaseFirstDrive
+    const firstDriveGate = new Promise((resolve) => {
+      releaseFirstDrive = resolve
+    })
+    let resolveFirstResponse
+    const firstResponseFulfilled = new Promise((resolve) => {
+      resolveFirstResponse = resolve
+    })
+    await page.route(
+      'https://www.googleapis.com/drive/v3/files**',
+      async (route) => {
+        driveCall += 1
+        if (driveCall === 1) {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              files: [
+                {
+                  id: 'acct1-existing-id',
+                  name: 'OrganizerBot \u2013 Gmail to Drive By Labels',
+                },
+              ],
+            }),
+          })
+          return
+        }
+        if (driveCall === 2) {
+          await firstDriveGate
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              files: [
+                {
+                  id: 'acct2-stale-id',
+                  name: 'OrganizerBot \u2013 Calendar to Sheets',
+                },
+              ],
+            }),
+          })
+          resolveFirstResponse()
+          return
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ files: [] }),
+        })
+      }
+    )
+
+    // First sign-in populates Account 1's card and badge before re-auth.
+    await signIn(page)
+    await page.waitForFunction(
+      () => document.body.dataset.deploymentsLoaded === 'true'
+    )
+    await expect(page.locator('#config-card-acct1-existing-id')).toHaveCount(1)
+
+    // Second sign-in starts a slow Drive lookup, third supersedes it.
+    await signIn(page)
+    await expect(page.locator('#config-card-acct1-existing-id')).toHaveCount(0)
+    await expect(
+      page.locator('label[for="script-gmail-to-drive-by-labels"] .deploy-badge')
+    ).toHaveCount(0)
+    await signIn(page)
+    await page.waitForFunction(
+      () => document.body.dataset.deploymentsLoaded === 'true'
+    )
+    releaseFirstDrive()
+    await firstResponseFulfilled
+    // Trigger a microtask/render flush by waiting on a harmless DOM evaluation.
+    await page.evaluate(
+      () =>
+        new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(resolve))
+        )
+    )
+    await expect(page.locator('#config-card-acct2-stale-id')).toHaveCount(0)
+    const stored = await page.evaluate(() =>
+      localStorage.getItem('gas_copilot_deployed')
+    )
+    expect(stored || '{}').not.toContain('acct2-stale-id')
+  })
+
+  test('falls back to legacy Petry-Projects localStorage key when Drive returns empty', async ({
+    page,
+  }) => {
+    await page.evaluate(() => {
+      localStorage.setItem(
+        'gas_copilot_deployed',
+        JSON.stringify({
+          'gmail-to-drive-by-labels\nPetry-Projects \u2013 Gmail to Drive By Labels':
+            'legacy-stored-id',
+        })
+      )
+    })
+    await page.route(
+      'https://www.googleapis.com/drive/v3/files**',
+      async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ files: [] }),
+        })
+      }
+    )
+    await page.route('https://script.googleapis.com/**', async (route) => {
+      if (
+        route.request().url().includes('/projects/legacy-stored-id/content')
+      ) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                name: 'code',
+                type: 'SERVER_JS',
+                source:
+                  '// @version 1.0.0\nfunction storeEmailsAndAttachments() {}',
+              },
+            ],
+          }),
+        })
+      } else {
+        await route.continue()
+      }
+    })
+
+    await signIn(page)
+    await page.waitForFunction(
+      () => document.body.dataset.deploymentsLoaded === 'true'
+    )
+    await expect(page.locator('#config-card-legacy-stored-id')).toHaveCount(1)
+  })
+
+  test('Drive listing deduplicates duplicate titles and prefers OrganizerBot over legacy Petry-Projects', async ({
+    page,
+  }) => {
+    let capturedUrl = ''
+    await page.route(
+      'https://www.googleapis.com/drive/v3/files**',
+      async (route) => {
+        capturedUrl = route.request().url()
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                id: 'legacy-newest-id',
+                name: 'Petry-Projects \u2013 Gmail to Drive By Labels',
+              },
+              {
+                id: 'primary-new-id',
+                name: 'OrganizerBot \u2013 Gmail to Drive By Labels',
+              },
+              {
+                id: 'primary-old-dup-id',
+                name: 'OrganizerBot \u2013 Gmail to Drive By Labels',
+              },
+            ],
+          }),
+        })
+      }
+    )
+
+    await signIn(page)
+    await page.waitForFunction(
+      () => document.body.dataset.deploymentsLoaded === 'true'
+    )
+    expect(capturedUrl).toContain('orderBy=modifiedTime%20desc')
+    await expect(page.locator('#config-card-primary-new-id')).toHaveCount(1)
+    await expect(page.locator('#config-card-legacy-newest-id')).toHaveCount(0)
+    await expect(page.locator('#config-card-primary-old-dup-id')).toHaveCount(0)
+  })
+
+  test('findStoredDeployments ignores a stored project belonging to another catalog script', async ({
+    page,
+  }) => {
+    await page.evaluate(() => {
+      localStorage.setItem(
+        'gas_copilot_deployed',
+        JSON.stringify({
+          'gmail-to-drive-by-labels\nOrganizerBot \u2013 Gmail to Drive By Labels':
+            'wrong-stored-type-id',
+        })
+      )
+    })
+    await page.route('https://script.googleapis.com/**', async (route) => {
+      if (
+        route.request().url().includes('/projects/wrong-stored-type-id/content')
+      ) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                name: 'code',
+                type: 'SERVER_JS',
+                source: 'function generateWeeklyBriefing() {}',
+              },
+            ],
+          }),
+        })
+      } else {
+        await route.continue()
+      }
+    })
+
+    await signIn(page)
+    await page.waitForFunction(
+      () => document.body.dataset.deploymentsLoaded === 'true'
+    )
+    await expect(page.locator('#config-card-wrong-stored-type-id')).toHaveCount(
+      0
+    )
+  })
+
+  test('linkExistingProject rejects non-script.google.com URLs and re-checks storage after confirm', async ({
+    page,
+  }) => {
+    let apiRequests = 0
+    await page.route('https://script.googleapis.com/**', async (route) => {
+      apiRequests += 1
+      if (route.request().url().includes('/projects/new-linked-id/content')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                name: 'code',
+                type: 'SERVER_JS',
+                source: 'function storeEmailsAndAttachments() {}',
+              },
+            ],
+          }),
+        })
+      } else {
+        await route.fulfill({ status: 404, body: '{}' })
+      }
+    })
+
+    await signIn(page)
+    for (const [badUrl, expectedText] of [
+      [
+        'https://evil.example.com/d/bad-host-id/edit',
+        'Only https://script.google.com URLs are supported.',
+      ],
+      [
+        '//evil.example.com/d/bad-host-id/edit',
+        'Only https://script.google.com URLs are supported.',
+      ],
+      [
+        'evil.example.com/d/bad-host-id/edit',
+        'Only https://script.google.com URLs are supported.',
+      ],
+      [
+        'http://script.google.com/d/bad-host-id/edit',
+        'Only https://script.google.com URLs are supported.',
+      ],
+      [
+        'https://script.google.com/?next=/d/bad-host-id',
+        'Invalid Apps Script project ID.',
+      ],
+    ]) {
+      apiRequests = 0
+      await page.evaluate((u) => {
+        document.getElementById('status-area').style.display = 'none'
+        const msg = document.getElementById('status-msg')
+        msg.className = ''
+        msg.innerHTML = ''
+        document.getElementById('recover-catalog-id').value =
+          'gmail-to-drive-by-labels'
+        document.getElementById('recover-script-id').value = u
+      }, badUrl)
+      await page.evaluate(() => window.linkExistingProject())
+      await expect(page.locator('.status-error')).toContainText(expectedText)
+      expect(apiRequests).toBe(0)
+    }
+
+    const key =
+      'gmail-to-drive-by-labels\nOrganizerBot \u2013 Gmail to Drive By Labels'
+    await page.evaluate((k) => {
+      localStorage.setItem(
+        'gas_copilot_deployed',
+        JSON.stringify({ [k]: 'original-id' })
+      )
+      document.getElementById('recover-script-id').value = 'new-linked-id'
+      window.confirm = () => {
+        localStorage.setItem(
+          'gas_copilot_deployed',
+          JSON.stringify({ [k]: 'other-tab-id' })
+        )
+        return true
+      }
+    }, key)
+    await page.evaluate(() => window.linkExistingProject())
+    await expect(page.locator('.status-error')).toContainText(
+      'changed while linking'
+    )
+    const stored = await page.evaluate(() =>
+      JSON.parse(localStorage.getItem('gas_copilot_deployed') || '{}')
+    )
+    expect(stored[key]).toBe('other-tab-id')
+  })
+
+  test('falls back to legacy stored ID when primary stored ID returns 404 (recovery and deploy)', async ({
+    page,
+  }) => {
+    const primaryKey =
+      'gmail-to-drive-by-labels\nOrganizerBot \u2013 Gmail to Drive By Labels'
+    const legacyKey =
+      'gmail-to-drive-by-labels\nPetry-Projects \u2013 Gmail to Drive By Labels'
+    await page.evaluate(
+      ({ pk, lk }) => {
+        localStorage.setItem(
+          'gas_copilot_deployed',
+          JSON.stringify({
+            [pk]: 'primary-404-id',
+            [lk]: 'legacy-live-id',
+          })
+        )
+      },
+      { pk: primaryKey, lk: legacyKey }
+    )
+    await page.route(
+      'https://www.googleapis.com/drive/v3/files**',
+      async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ files: [] }),
+        })
+      }
+    )
+    let createdProject = false
+    await page.route('https://script.googleapis.com/**', async (route) => {
+      const url = route.request().url()
+      if (url.includes('/projects/primary-404-id')) {
+        await route.fulfill({ status: 404, body: '{}' })
+      } else if (url.includes('/projects/legacy-live-id/content')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                name: 'code',
+                type: 'SERVER_JS',
+                source:
+                  '// @version 1.0.0\nfunction storeEmailsAndAttachments() {}',
+              },
+            ],
+          }),
+        })
+      } else if (url.includes('/projects/legacy-live-id')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ scriptId: 'legacy-live-id' }),
+        })
+      } else if (
+        route.request().method() === 'POST' &&
+        url.endsWith('/projects')
+      ) {
+        createdProject = true
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ scriptId: 'should-not-create' }),
+        })
+      } else {
+        await route.continue()
+      }
+    })
+
+    await signIn(page)
+    await page.waitForFunction(
+      () => document.body.dataset.deploymentsLoaded === 'true'
+    )
+    await expect(page.locator('#config-card-legacy-live-id')).toHaveCount(1)
+
+    const resolvedId = await page.evaluate(() =>
+      resolveProjectId(
+        'gmail-to-drive-by-labels',
+        'OrganizerBot \u2013 Gmail to Drive By Labels',
+        ''
+      )
+    )
+    expect(resolvedId).toBe('legacy-live-id')
+    expect(createdProject).toBe(false)
+    const stored = await page.evaluate(() =>
+      JSON.parse(localStorage.getItem('gas_copilot_deployed') || '{}')
+    )
+    expect(stored[primaryKey]).toBe('primary-404-id')
+    expect(stored[legacyKey]).toBe('legacy-live-id')
+  })
+
+  test('saveConfig skips stale UI updates if user re-signs in while PUT is pending', async ({
+    page,
+  }) => {
+    const pageErrors = []
+    page.on('pageerror', (err) => pageErrors.push(err.message))
+    let notifyPutStarted
+    const putStarted = new Promise((resolve) => {
+      notifyPutStarted = resolve
+    })
+    let releasePut
+    const putGate = new Promise((resolve) => {
+      releasePut = resolve
+    })
+    await page.route('https://script.googleapis.com/**', async (route) => {
+      const url = route.request().url()
+      const method = route.request().method()
+      if (url.includes('/projects/save-stale-id/content') && method === 'GET') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                name: 'config',
+                type: 'SERVER_JS',
+                source: '// old',
+              },
+              {
+                name: 'code',
+                type: 'SERVER_JS',
+                source: 'function generateWeeklyBriefing() {}',
+              },
+            ],
+          }),
+        })
+      } else if (
+        url.includes('/projects/save-stale-id/content') &&
+        method === 'PUT'
+      ) {
+        notifyPutStarted()
+        await putGate
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({}),
+        })
+      } else {
+        await route.continue()
+      }
+    })
+
+    await signIn(page)
+    await page.evaluate(() => {
+      renderConfigCards([
+        {
+          scriptId: 'save-stale-id',
+          catalogId: 'calendar-to-briefing-doc',
+          title: 'Test',
+        },
+      ])
+      toggleConfigForm('save-stale-id', 'calendar-to-briefing-doc')
+      window.__oldBtn = document.querySelector(
+        '#config-form-save-stale-id .btn-primary'
+      )
+      window.__staleSave = saveConfig(
+        'save-stale-id',
+        'calendar-to-briefing-doc'
+      )
+    })
+    await putStarted
+    await page.evaluate(() => {
+      // Simulate re-sign-in mounting a fresh card and advancing authGeneration
+      authGeneration += 1
+      renderedConfigCards.clear()
+      document.getElementById('step3-scripts').innerHTML = ''
+      renderConfigCards([
+        {
+          scriptId: 'save-stale-id',
+          catalogId: 'calendar-to-briefing-doc',
+          title: 'Test',
+        },
+      ])
+    })
+    releasePut()
+    const outcome = await page.evaluate(async () => {
+      await window.__staleSave
+      showSetupCta('missing-id')
+      return {
+        oldBtnConnected: window.__oldBtn.isConnected,
+        oldBtnText: window.__oldBtn.textContent,
+        oldBtnBg: window.__oldBtn.style.background,
+        freshSetupHtml:
+          document.getElementById('setup-section-save-stale-id')?.innerHTML ??
+          null,
+      }
+    })
+    expect(pageErrors).toEqual([])
+    expect(outcome.oldBtnConnected).toBe(false)
+    expect(outcome.oldBtnText).toBe('Saving...')
+    expect(outcome.oldBtnBg).toBe('')
+    expect(outcome.freshSetupHtml).toBe('')
+    await expect(page.locator('.status-error')).toHaveCount(0)
+  })
+
+  test('resolveProjectId rejects primary project belonging to another catalog script and reuses legacy project', async ({
+    page,
+  }) => {
+    const primaryKey =
+      'gmail-to-drive-by-labels\nOrganizerBot \u2013 Gmail to Drive By Labels'
+    const legacyKey =
+      'gmail-to-drive-by-labels\nPetry-Projects \u2013 Gmail to Drive By Labels'
+    await page.evaluate(
+      ({ pk, lk }) => {
+        localStorage.setItem(
+          'gas_copilot_deployed',
+          JSON.stringify({
+            [pk]: 'primary-wrong-owner-id',
+            [lk]: 'legacy-right-owner-id',
+          })
+        )
+      },
+      { pk: primaryKey, lk: legacyKey }
+    )
+    await page.route(
+      'https://www.googleapis.com/drive/v3/files**',
+      async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ files: [] }),
+        })
+      }
+    )
+    let createdProject = false
+    await page.route('https://script.googleapis.com/**', async (route) => {
+      const url = route.request().url()
+      if (url.includes('/projects/primary-wrong-owner-id/content')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                name: 'code',
+                type: 'SERVER_JS',
+                source: 'function generateWeeklyBriefing() {}',
+              },
+            ],
+          }),
+        })
+      } else if (url.includes('/projects/primary-wrong-owner-id')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ scriptId: 'primary-wrong-owner-id' }),
+        })
+      } else if (url.includes('/projects/legacy-right-owner-id/content')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                name: 'code',
+                type: 'SERVER_JS',
+                source:
+                  '// @version 1.0.0\nfunction storeEmailsAndAttachments() {}',
+              },
+            ],
+          }),
+        })
+      } else if (url.includes('/projects/legacy-right-owner-id')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ scriptId: 'legacy-right-owner-id' }),
+        })
+      } else if (
+        route.request().method() === 'POST' &&
+        url.endsWith('/projects')
+      ) {
+        createdProject = true
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ scriptId: 'should-not-create' }),
+        })
+      } else {
+        await route.fulfill({ status: 404, body: '{}' })
+      }
+    })
+
+    await signIn(page)
+    await page.waitForFunction(
+      () => document.body.dataset.deploymentsLoaded === 'true'
+    )
+    await expect(
+      page.locator('#config-card-legacy-right-owner-id')
+    ).toHaveCount(1)
+    const resolvedId = await page.evaluate(() =>
+      resolveProjectId(
+        'gmail-to-drive-by-labels',
+        'OrganizerBot \u2013 Gmail to Drive By Labels',
+        ''
+      )
+    )
+    expect(resolvedId).toBe('legacy-right-owner-id')
+    expect(createdProject).toBe(false)
+  })
+
+  test('newer link of recovered legacy ID survives stale recovery cleanup', async ({
+    page,
+  }) => {
+    const legacyKey =
+      'gmail-to-drive-by-labels\nPetry-Projects \u2013 Gmail to Drive By Labels'
+    const otherKey =
+      'calendar-to-briefing-doc\nOrganizerBot \u2013 Calendar to Briefing Doc'
+    await page.evaluate(
+      ({ lk, ok }) => {
+        localStorage.setItem(
+          'gas_copilot_deployed',
+          JSON.stringify({
+            [lk]: 'legacy-shared-id',
+            [ok]: 'slow-other-id',
+          })
+        )
+      },
+      { lk: legacyKey, ok: otherKey }
+    )
+    let notifySlowStarted
+    const slowStarted = new Promise((resolve) => {
+      notifySlowStarted = resolve
+    })
+    let releaseSlow
+    const slowGate = new Promise((resolve) => {
+      releaseSlow = resolve
+    })
+    await page.route(
+      'https://www.googleapis.com/drive/v3/files**',
+      async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ files: [] }),
+        })
+      }
+    )
+    await page.route('https://script.googleapis.com/**', async (route) => {
+      const url = route.request().url()
+      if (url.includes('/projects/legacy-shared-id/content')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                name: 'code',
+                type: 'SERVER_JS',
+                source:
+                  '// @version 1.0.0\nfunction storeEmailsAndAttachments() {}',
+              },
+            ],
+          }),
+        })
+      } else if (url.includes('/projects/slow-other-id/content')) {
+        notifySlowStarted()
+        await slowGate
+        await route.fulfill({ status: 404, body: '{}' })
+      } else {
+        await route.fulfill({ status: 404, body: '{}' })
+      }
+    })
+
+    await signIn(page)
+    await slowStarted
+    // Wait until the fast legacy recovery has populated deployedScripts
+    await page.waitForFunction(
+      () =>
+        deployedScripts.get('gmail-to-drive-by-labels')?.scriptId ===
+        'legacy-shared-id'
+    )
+    // User links the same legacy ID while the other catalog lookup is still pending
+    await page.evaluate(() => {
+      document.getElementById('recover-catalog-id').value =
+        'gmail-to-drive-by-labels'
+      document.getElementById('recover-script-id').value = 'legacy-shared-id'
+      return window.linkExistingProject()
+    })
+    releaseSlow()
+    await page.waitForFunction(
+      () => document.body.dataset.deploymentsLoaded === 'true'
+    )
+    const entry = await page.evaluate(() =>
+      deployedScripts.get('gmail-to-drive-by-labels')
+    )
+    expect(entry).toEqual({
+      scriptId: 'legacy-shared-id',
+      title: 'OrganizerBot \u2013 Gmail to Drive By Labels',
+    })
+  })
+
+  test('redeploy targets the displayed legacy Drive project instead of a different stored primary project', async ({
+    page,
+  }) => {
+    const primaryKey =
+      'gmail-to-drive-by-labels\nOrganizerBot \u2013 Gmail to Drive By Labels'
+    await page.evaluate((pk) => {
+      localStorage.setItem(
+        'gas_copilot_deployed',
+        JSON.stringify({ [pk]: 'other-stored-primary-id' })
+      )
+    }, primaryKey)
+
+    let driveId = 'shown-legacy-drive-id'
+    let conflictMode = false
+    const puts = []
+
+    await page.route(
+      'https://www.googleapis.com/drive/v3/files**',
+      async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                id: driveId,
+                name: 'Petry-Projects \u2013 Gmail to Drive By Labels',
+              },
+            ],
+          }),
+        })
+      }
+    )
+    await page.route('https://raw.githubusercontent.com/**', async (route) => {
+      await route.fulfill({
+        status: 200,
+        body: '// @version 1.0.0\nfunction storeEmailsAndAttachments() {}',
+      })
+    })
+    await page.route('https://script.googleapis.com/**', async (route) => {
+      const url = route.request().url()
+      const method = route.request().method()
+      if (method === 'PUT') {
+        puts.push(url)
+        await route.fulfill({ status: 200, body: '{}' })
+      } else if (url.includes('/projects/shown-legacy-drive-id/content')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                name: 'code',
+                type: 'SERVER_JS',
+                source:
+                  '// @version 1.0.0\nfunction storeEmailsAndAttachments() {}',
+              },
+            ],
+          }),
+        })
+      } else if (url.includes('/projects/shown-conflict-drive-id/content')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                name: 'code',
+                type: 'SERVER_JS',
+                source: 'function generateWeeklyBriefing() {}',
+              },
+            ],
+          }),
+        })
+      } else if (url.includes('/projects/other-stored-primary-id/content')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                name: 'code',
+                type: 'SERVER_JS',
+                source:
+                  '// @version 1.0.0\nfunction storeEmailsAndAttachments() {}',
+              },
+            ],
+          }),
+        })
+      } else if (url.includes('/projects/')) {
+        const id = url.split('/projects/')[1].split('/')[0]
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ scriptId: id }),
+        })
+      } else {
+        await route.fulfill({ status: 404, body: '{}' })
+      }
+    })
+
+    await signIn(page)
+    await page.waitForFunction(
+      () => document.body.dataset.deploymentsLoaded === 'true'
+    )
+    await expect(
+      page.locator('#config-card-shown-legacy-drive-id')
+    ).toHaveCount(1)
+
+    await page
+      .locator('#script-list input[value="gmail-to-drive-by-labels"]')
+      .click()
+    await page.locator('#btn-deploy').click()
+    await expect(page.locator('.status-ok')).toContainText('deployed')
+
+    expect(puts).toHaveLength(1)
+    expect(puts[0]).toContain('/projects/shown-legacy-drive-id/content')
+    expect(puts[0]).not.toContain('other-stored-primary-id')
+
+    // Now verify conflicting displayed project fails loudly rather than overwriting other-stored-primary-id
+    puts.length = 0
+    driveId = 'shown-conflict-drive-id'
+    conflictMode = true
+    await page.evaluate(() => {
+      deployedScripts.set('gmail-to-drive-by-labels', {
+        scriptId: 'shown-conflict-drive-id',
+        title: 'Petry-Projects \u2013 Gmail to Drive By Labels',
+      })
+    })
+    await page
+      .locator('#script-list input[value="gmail-to-drive-by-labels"]')
+      .click()
+    await page.locator('#btn-deploy').click()
+    await expect(page.locator('.status-error')).toContainText(
+      'contains code for'
+    )
+    expect(conflictMode).toBe(true)
+    expect(puts).toHaveLength(0)
   })
 })

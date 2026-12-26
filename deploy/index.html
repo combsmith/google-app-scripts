@@ -566,6 +566,17 @@
       // Required by Picker's setAppId() when using the drive.file scope.
       const PICKER_APP_ID = OAUTH_CLIENT_ID.split('-')[0]
 
+      const PROJECT_TITLE_PREFIX = 'OrganizerBot'
+      const LEGACY_PROJECT_TITLE_PREFIX = 'Petry-Projects'
+
+      function getProjectTitle(name) {
+        return `${PROJECT_TITLE_PREFIX} \u2013 ${name}`
+      }
+
+      function getLegacyProjectTitle(name) {
+        return `${LEGACY_PROJECT_TITLE_PREFIX} \u2013 ${name}`
+      }
+
       // Required OAuth scopes:
       //   script.projects  — create, read, and update Apps Script projects
       //   drive.file       — Picker selections and projects this app created
@@ -615,6 +626,8 @@
       ]
 
       // Base URL for fetching raw script files from this repository on GitHub.
+      // Kept on combsmith/google-app-scripts until PR B (post-rename) because
+      // GitHub redirects old -> new after rename, never new -> old.
       const GITHUB_RAW_BASE =
         'https://raw.githubusercontent.com/combsmith/google-app-scripts/main/src'
 
@@ -732,11 +745,7 @@
 
       // ── Idempotency helpers ───────────────────────────────────────────────────────
 
-      /**
-       * Returns the Apps Script project ID previously deployed for
-       * (catalogId, title), or null if none recorded.
-       */
-      function getStoredScriptId(catalogId, title) {
+      function getExactStoredScriptId(catalogId, title) {
         try {
           const map = JSON.parse(
             localStorage.getItem(DEPLOY_STORAGE_KEY) || '{}'
@@ -746,6 +755,50 @@
         } catch {
           return null
         }
+      }
+
+      /**
+       * Returns the Apps Script project ID previously deployed for
+       * (catalogId, title), falling back to the legacy Petry-Projects title
+       * key so existing deployments are updated in place.
+       */
+      function getStoredScriptId(catalogId, title) {
+        const direct = getExactStoredScriptId(catalogId, title)
+        if (direct) return direct
+        const primaryPrefix = `${PROJECT_TITLE_PREFIX} \u2013 `
+        if (title.startsWith(primaryPrefix)) {
+          const legacyTitle = getLegacyProjectTitle(
+            title.slice(primaryPrefix.length)
+          )
+          return getExactStoredScriptId(catalogId, legacyTitle)
+        }
+        return null
+      }
+
+      /**
+       * Returns deduplicated stored { title, id } candidates for a catalog
+       * entry, preferring the current OrganizerBot title key and falling back
+       * to the legacy Petry-Projects title key when the primary is absent or 404.
+       */
+      function getStoredScriptCandidates(catalogId, title) {
+        const candidates = []
+        const seenIds = new Set()
+        const primaryId = getExactStoredScriptId(catalogId, title)
+        if (primaryId) {
+          candidates.push({ title, id: primaryId })
+          seenIds.add(primaryId)
+        }
+        const primaryPrefix = `${PROJECT_TITLE_PREFIX} \u2013 `
+        if (title.startsWith(primaryPrefix)) {
+          const legacyTitle = getLegacyProjectTitle(
+            title.slice(primaryPrefix.length)
+          )
+          const legacyId = getExactStoredScriptId(catalogId, legacyTitle)
+          if (legacyId && !seenIds.has(legacyId)) {
+            candidates.push({ title: legacyTitle, id: legacyId })
+          }
+        }
+        return candidates
       }
 
       /**
@@ -911,13 +964,15 @@
 
       async function fetchUserEmail() {
         if (!accessToken) return
+        const gen = authGeneration
         try {
           const res = await fetch(
             'https://www.googleapis.com/oauth2/v2/userinfo',
             { headers: { Authorization: `Bearer ${accessToken}` } }
           )
-          if (!res.ok) return
+          if (!res.ok || gen !== authGeneration) return
           const data = await res.json()
+          if (gen !== authGeneration) return
           userEmail = data.email || ''
         } catch {
           // best-effort
@@ -928,13 +983,15 @@
 
       async function fetchUserCalendars() {
         if (!accessToken) return
+        const gen = authGeneration
         try {
           const res = await fetch(
             'https://www.googleapis.com/calendar/v3/users/me/calendarList',
             { headers: { Authorization: `Bearer ${accessToken}` } }
           )
-          if (!res.ok) return
+          if (!res.ok || gen !== authGeneration) return
           const data = await res.json()
+          if (gen !== authGeneration) return
           userCalendars = (data.items || []).map((c) => ({
             id: c.id,
             name: c.summaryOverride || c.summary || c.id,
@@ -947,13 +1004,15 @@
 
       async function fetchGmailLabels() {
         if (!accessToken) return
+        const gen = authGeneration
         try {
           const res = await fetch(
             'https://gmail.googleapis.com/gmail/v1/users/me/labels',
             { headers: { Authorization: `Bearer ${accessToken}` } }
           )
-          if (!res.ok) return
+          if (!res.ok || gen !== authGeneration) return
           const data = await res.json()
+          if (gen !== authGeneration) return
           userGmailLabels = (data.labels || [])
             .filter((l) => l.type === 'user')
             .map((l) => l.name)
@@ -1669,8 +1728,11 @@
       }
 
       async function saveConfig(scriptId, catalogId) {
+        const gen = authGeneration
         const form = document.getElementById('config-form-' + scriptId)
+        if (!form) return
         const btn = form.querySelector('.btn-primary')
+        if (!btn) return
         btn.disabled = true
         btn.textContent = 'Saving...'
 
@@ -1682,6 +1744,7 @@
           const project = await apiFetch(
             `${APPS_SCRIPT_API}/projects/${encodeURIComponent(scriptId)}/content`
           )
+          if (gen !== authGeneration) return
           const files = project.files.map((f) => {
             if (f.name === 'config') return { ...f, source: configSource }
             return f
@@ -1692,6 +1755,7 @@
             method: 'PUT',
             body: JSON.stringify({ files }),
           })
+          if (gen !== authGeneration) return
 
           btn.textContent = '✅ Saved!'
           btn.style.background = '#137333'
@@ -1699,6 +1763,7 @@
 
           // Re-enable after a short delay so user can save again after edits
           setTimeout(() => {
+            if (gen !== authGeneration || !btn.isConnected) return
             btn.textContent = 'Save Configuration'
             btn.style.background = ''
             btn.style.color = ''
@@ -1708,6 +1773,7 @@
           // Show setup section
           showSetupCta(scriptId)
         } catch (err) {
+          if (gen !== authGeneration) return
           btn.textContent = 'Save Configuration'
           btn.disabled = false
           const detail = err.apiDetail || err.stack || err.message
@@ -1799,6 +1865,7 @@
 
       function showSetupCta(scriptId) {
         const section = document.getElementById('setup-section-' + scriptId)
+        if (!section) return
         const safeId = escapeHtml(scriptId)
         if (isSetupDone(scriptId)) {
           section.innerHTML = `<div style="font-size:12px;color:#137333;">⏱ Trigger previously activated.</div>`
@@ -1927,14 +1994,16 @@
 
       /**
        * Searches Google Drive for existing Apps Script projects matching our
-       * "Petry-Projects – {name}" naming convention. Then fetches each project's
-       * content to check the deployed version against the catalog version.
+       * "OrganizerBot – {name}" naming convention (with legacy fallback to
+       * "Petry-Projects – {name}"). Orders by modifiedTime desc and keeps one
+       * entry per catalog script, preferring OrganizerBot over legacy titles.
        */
       async function loadExistingDeployments() {
         if (!accessToken) return
+        const gen = authGeneration
         try {
           const q = encodeURIComponent(
-            "mimeType='application/vnd.google-apps.script' and name contains 'Petry-Projects' and trashed=false"
+            "mimeType='application/vnd.google-apps.script' and (name contains 'OrganizerBot' or name contains 'Petry-Projects') and trashed=false"
           )
           // A failed listing (e.g. 403 when Drive scope is declined, network
           // error, or invalid JSON) still falls through to the localStorage
@@ -1942,7 +2011,7 @@
           let files = []
           try {
             const res = await fetch(
-              `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)&pageSize=50`,
+              `https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=modifiedTime%20desc&fields=files(id,name)&pageSize=50`,
               { headers: { Authorization: `Bearer ${accessToken}` } }
             )
             const data = res.ok ? await res.json() : {}
@@ -1950,41 +2019,61 @@
           } catch {
             files = []
           }
+          if (gen !== authGeneration) return
 
-          // Match Drive files to our catalog entries by title
-          const found = []
+          // Match Drive files to our catalog entries by title, deduplicating
+          // per catalogId and preferring primary OrganizerBot titles.
+          const matchedByCatalog = new Map()
           for (const file of files) {
             for (const s of SCRIPT_CATALOG) {
-              const expectedTitle = `Petry-Projects \u2013 ${s.name}`
-              if (file.name === expectedTitle) {
-                const scriptId = validateScriptId(file.id)
-                found.push({
-                  scriptId,
-                  title: file.name,
-                  catalogId: s.id,
-                })
-                deployedScripts.set(s.id, {
-                  scriptId,
-                  title: file.name,
-                })
-                storeScriptId(s.id, file.name, scriptId)
+              const isPrimary = file.name === getProjectTitle(s.name)
+              const isLegacy = file.name === getLegacyProjectTitle(s.name)
+              if (isPrimary || isLegacy) {
+                const existing = matchedByCatalog.get(s.id)
+                if (!existing || (isPrimary && !existing.isPrimary)) {
+                  const scriptId = validateScriptId(file.id)
+                  matchedByCatalog.set(s.id, {
+                    scriptId,
+                    title: file.name,
+                    catalogId: s.id,
+                    isPrimary,
+                  })
+                }
                 break
               }
             }
+          }
+          const found = Array.from(matchedByCatalog.values()).map(
+            ({ scriptId, title, catalogId }) => ({
+              scriptId,
+              title,
+              catalogId,
+            })
+          )
+          const freshFound = found.filter(
+            (p) => !deployedScripts.has(p.catalogId)
+          )
+          for (const p of freshFound) {
+            deployedScripts.set(p.catalogId, {
+              scriptId: p.scriptId,
+              title: p.title,
+            })
+            storeScriptId(p.catalogId, p.title, p.scriptId)
           }
 
           // Render confirmed Drive results first, without waiting on lookups.
           renderScriptList()
           setDeployEnabled()
-          if (found.length > 0) renderConfigCards(found)
-          for (const p of found) {
+          if (freshFound.length > 0) renderConfigCards(freshFound)
+          for (const p of freshFound) {
             checkProjectVersion(p.scriptId, p.catalogId)
           }
 
           // drive.file only lists files this app can see, so also verify
           // project IDs this browser recorded on earlier deploys, then add
           // any recovered ones.
-          const recovered = await findStoredDeployments(found)
+          const recovered = await findStoredDeployments(freshFound)
+          if (gen !== authGeneration) return
           if (recovered.length > 0) {
             renderScriptList()
             setDeployEnabled()
@@ -1997,65 +2086,129 @@
           // best-effort; ignore errors
         } finally {
           // Completion signal (used by UI tests to await the stored lookup).
-          document.body.dataset.deploymentsLoaded = 'true'
+          if (gen === authGeneration) {
+            document.body.dataset.deploymentsLoaded = 'true'
+          }
         }
+      }
+
+      function findConflictingCatalogOwner(catalogEntry, data) {
+        if (!catalogEntry || !Array.isArray(data?.files)) return null
+        const codeFile = data.files.find((f) => f?.name === 'code')
+        if (!codeFile) return null
+        const source = String(codeFile.source || '')
+        const otherOwner = SCRIPT_CATALOG.find(
+          (other) =>
+            other.id !== catalogEntry.id && source.includes(other.triggerFn)
+        )
+        if (otherOwner && !source.includes(catalogEntry.triggerFn)) {
+          return otherOwner
+        }
+        return null
+      }
+
+      function isProjectCompatibleWithCatalog(catalogEntry, data) {
+        if (!Array.isArray(data?.files)) return false
+        const codeFile = data.files.find((f) => f?.name === 'code')
+        if (!codeFile) return false
+        return !findConflictingCatalogOwner(catalogEntry, data)
       }
 
       /**
        * Returns deployments recorded in localStorage for catalog entries not
        * already in `found`, keeping only projects the Apps Script API still
-       * returns.
+       * returns and whose code does not belong to a different catalog entry.
        */
       async function findStoredDeployments(found) {
         const gen = authGeneration
-        const seen = new Set(found.map((p) => p.catalogId))
+        const token = accessToken
+        const seen = new Set([
+          ...found.map((p) => p.catalogId),
+          ...deployedScripts.keys(),
+        ])
         const checks = SCRIPT_CATALOG.filter((s) => !seen.has(s.id)).map(
           async (s) => {
-            const title = `Petry-Projects \u2013 ${s.name}`
-            const rawId = getStoredScriptId(s.id, title)
-            if (!rawId || !/^[A-Za-z0-9_-]+$/.test(rawId)) return null
-            let scriptId
-            try {
-              scriptId = validateScriptId(rawId)
-              const res = await fetch(
-                `${APPS_SCRIPT_API}/projects/${encodeURIComponent(scriptId)}/content`,
-                {
-                  headers: { Authorization: `Bearer ${accessToken}` },
-                }
-              )
+            const primaryTitle = getProjectTitle(s.name)
+            const primaryIdAtStart = getExactStoredScriptId(s.id, primaryTitle)
+            const candidates = getStoredScriptCandidates(s.id, primaryTitle)
+            for (const candidate of candidates) {
+              if (gen !== authGeneration) return null
+              if (!candidate.id || !/^[A-Za-z0-9_-]+$/.test(candidate.id)) {
+                continue
+              }
+              const scriptId = candidate.id
+              let res
+              try {
+                res = await fetch(
+                  `${APPS_SCRIPT_API}/projects/${encodeURIComponent(scriptId)}/content`,
+                  {
+                    headers: { Authorization: `Bearer ${token}` },
+                  }
+                )
+              } catch {
+                return null
+              }
               if (!res.ok) {
                 // localStorage is shared across Google accounts in this browser
                 // and a concurrent redeploy may have stored a replacement ID
                 // while this lookup was in flight, so do not delete on 404.
+                continue
+              }
+              let data
+              try {
+                data = await res.json()
+              } catch {
+                continue
+              }
+              if (!isProjectCompatibleWithCatalog(s, data)) {
+                continue
+              }
+              // A concurrent redeploy may have stored a replacement ID while the
+              // lookup was in flight; do not resurrect the stale project.
+              if (getExactStoredScriptId(s.id, candidate.title) !== scriptId) {
                 return null
               }
-              const data = await res.json()
-              if (!(data.files || []).some((f) => f.name === 'code')) {
+              if (
+                candidate.title !== primaryTitle &&
+                getExactStoredScriptId(s.id, primaryTitle) !== primaryIdAtStart
+              ) {
                 return null
               }
-            } catch {
-              return null
+              if (gen !== authGeneration) return null
+              if (deployedScripts.has(s.id)) return null
+              const deployedEntry = { scriptId, title: candidate.title }
+              deployedScripts.set(s.id, deployedEntry)
+              return {
+                scriptId,
+                title: candidate.title,
+                catalogId: s.id,
+                expectedPrimaryId: primaryIdAtStart,
+                deployedEntry,
+              }
             }
-            // A concurrent redeploy may have stored a replacement ID while the
-            // lookup was in flight; do not resurrect the stale project.
-            if (getStoredScriptId(s.id, title) !== scriptId) return null
-            if (gen !== authGeneration) return null
-            deployedScripts.set(s.id, { scriptId, title })
-            return { scriptId, title, catalogId: s.id }
+            return null
           }
         )
         const results = (await Promise.all(checks)).filter(Boolean)
         // Another lookup may have been pending while a project was deleted and
         // redeployed; drop descriptors whose stored ID is no longer current.
-        const current = results.filter(
-          (p) =>
-            gen === authGeneration &&
-            getStoredScriptId(p.catalogId, p.title) === p.scriptId
-        )
+        const current = results.filter((p) => {
+          if (gen !== authGeneration) return false
+          const entry = SCRIPT_CATALOG.find((s) => s.id === p.catalogId)
+          if (!entry) return false
+          const primaryTitle = getProjectTitle(entry.name)
+          return (
+            getExactStoredScriptId(p.catalogId, p.title) === p.scriptId &&
+            (p.title === primaryTitle ||
+              getExactStoredScriptId(p.catalogId, primaryTitle) ===
+                p.expectedPrimaryId)
+          )
+        })
         for (const p of results) {
           if (
+            gen === authGeneration &&
             !current.includes(p) &&
-            deployedScripts.get(p.catalogId)?.scriptId === p.scriptId
+            deployedScripts.get(p.catalogId) === p.deployedEntry
           ) {
             deployedScripts.delete(p.catalogId)
           }
@@ -2069,10 +2222,12 @@
        */
       async function checkProjectVersion(scriptId, catalogId) {
         const epochAtStart = versionEpoch.get(catalogId) || 0
+        const gen = authGeneration
         try {
           const project = await apiFetch(
             `${APPS_SCRIPT_API}/projects/${encodeURIComponent(scriptId)}/content`
           )
+          if (gen !== authGeneration) return
           const codeFile = (project.files || []).find((f) => f.name === 'code')
           const deployedVersion = parseDeployedVersion(
             codeFile ? codeFile.source : ''
@@ -2082,8 +2237,13 @@
           const needsUpdate =
             deployedVersion !== latestVersion && latestVersion != null
 
-          // An upload happened while this lookup was in flight; drop it.
-          if ((versionEpoch.get(catalogId) || 0) !== epochAtStart) return
+          // An upload or re-sign-in happened while this lookup was in flight.
+          if (
+            gen !== authGeneration ||
+            (versionEpoch.get(catalogId) || 0) !== epochAtStart
+          ) {
+            return
+          }
 
           scriptVersions.set(catalogId, {
             deployedVersion,
@@ -2151,8 +2311,38 @@
         const inputEl = document.getElementById('recover-script-id')
         const catalogId = selectEl ? selectEl.value : ''
         const rawInput = inputEl ? inputEl.value.trim() : ''
-        const urlMatch = rawInput.match(/\/(?:d|projects)\/([^/?#]+)/)
-        const candidateId = urlMatch ? urlMatch[1] : rawInput
+        let candidateId = rawInput
+        if (/^[a-z][a-z0-9+.-]*:/i.test(rawInput) || rawInput.includes('/')) {
+          let parsedUrl
+          try {
+            const normalized = rawInput.startsWith('//')
+              ? `https:${rawInput}`
+              : /^[a-z][a-z0-9+.-]*:/i.test(rawInput)
+                ? rawInput
+                : `https://${rawInput}`
+            parsedUrl = new URL(normalized)
+          } catch {
+            showStatus(
+              'error',
+              '❌ Invalid Apps Script project URL. Paste the ID or a https://script.google.com/d/&lt;ID&gt;/edit URL.'
+            )
+            return
+          }
+          if (
+            parsedUrl.protocol !== 'https:' ||
+            parsedUrl.host !== 'script.google.com'
+          ) {
+            showStatus(
+              'error',
+              '❌ Invalid Apps Script project URL. Only https://script.google.com URLs are supported.'
+            )
+            return
+          }
+          const pathMatch = parsedUrl.pathname.match(
+            /\/(?:d|projects)\/([^/?#]+)/
+          )
+          candidateId = pathMatch ? pathMatch[1] : ''
+        }
         const entry = SCRIPT_CATALOG.find((s) => s.id === catalogId)
         if (!entry) {
           showStatus('error', '❌ Please choose a script type.')
@@ -2173,7 +2363,7 @@
           showStatus('error', '❌ Please sign in with Google first.')
           return
         }
-        const title = `Petry-Projects \u2013 ${entry.name}`
+        const title = getProjectTitle(entry.name)
         const storedBefore = getStoredScriptId(catalogId, title)
         const gen = authGeneration
         try {
@@ -2249,6 +2439,18 @@
         ) {
           return
         }
+        // Re-check after the synchronous confirm() prompt in case another tab
+        // or re-auth changed state while the dialog was open.
+        if (
+          getStoredScriptId(catalogId, title) !== storedBefore ||
+          gen !== authGeneration
+        ) {
+          showStatus(
+            'error',
+            '❌ The stored project or signed-in account changed while linking. Please try again.'
+          )
+          return
+        }
         if (!storeScriptId(catalogId, title, scriptId)) {
           showStatus(
             'error',
@@ -2284,6 +2486,22 @@
             }
             accessToken = tokenResponse.access_token
             authGeneration++
+            // Clear prior account's UI/deployment state before loading fresh data.
+            userEmail = ''
+            userCalendars = []
+            userGmailLabels = []
+            deployedScripts.clear()
+            scriptVersions.clear()
+            for (const s of SCRIPT_CATALOG) {
+              versionEpoch.set(s.id, (versionEpoch.get(s.id) || 0) + 1)
+            }
+            renderedConfigCards.clear()
+            const step3Scripts = document.getElementById('step3-scripts')
+            if (step3Scripts) step3Scripts.innerHTML = ''
+            const step3Card = document.getElementById('step3-card')
+            if (step3Card) step3Card.style.display = 'none'
+            delete document.body.dataset.deploymentsLoaded
+            renderScriptList()
             document.getElementById('auth-status').textContent = '✅ Signed in'
             document.getElementById('btn-signin').textContent =
               '✅ Signed in — click to re-authenticate'
@@ -2303,38 +2521,91 @@
 
       // ── Deployment ────────────────────────────────────────────────────────────────
 
+      async function isStoredCandidateUsable(catalogEntry, candidateId) {
+        try {
+          await apiFetch(
+            `${APPS_SCRIPT_API}/projects/${encodeURIComponent(candidateId)}`
+          )
+          if (!catalogEntry) return true
+          const content = await apiFetch(
+            `${APPS_SCRIPT_API}/projects/${encodeURIComponent(candidateId)}/content`
+          )
+          return isProjectCompatibleWithCatalog(catalogEntry, content)
+        } catch (err) {
+          // Only fall through to the next candidate or creation on 404 (Not Found).
+          // Other errors (e.g., rate limits, disabled API, network issues) propagate.
+          if (err.httpStatus === 404) return false
+          throw err
+        }
+      }
+
       /**
        * Resolves the Apps Script project id for a catalog entry, reusing a
-       * previously stored project when it still exists, otherwise creating one.
+       * previously stored project when it still exists and matches the catalog
+       * entry's code, otherwise creating one.
        */
       async function resolveProjectId(catalogId, projectTitle, progress) {
-        const storedId = getStoredScriptId(catalogId, projectTitle)
-        if (storedId) {
+        const catalogEntry = SCRIPT_CATALOG.find((s) => s.id === catalogId)
+        const tried = new Set()
+        const shownId = deployedScripts.get(catalogId)?.scriptId || null
+        if (shownId) {
+          tried.add(shownId)
           showStatus(
             'info',
             `<span class="spinner" style="border-color:rgba(26,115,232,.3);border-top-color:#1a73e8;"></span> Verifying existing project <strong>${escapeHtml(projectTitle)}</strong>${progress}…`
           )
+          let shownExists = true
+          let shownContent = null
           try {
-            await apiFetch(`${APPS_SCRIPT_API}/projects/${storedId}`)
-            return storedId
-          } catch (err) {
-            // Only fall through to creation on 404 (Not Found).
-            // Other errors (e.g., rate limits, network issues) should propagate.
-            if (err.httpStatus !== 404) {
-              throw err
+            await apiFetch(
+              `${APPS_SCRIPT_API}/projects/${encodeURIComponent(shownId)}`
+            )
+            if (catalogEntry) {
+              shownContent = await apiFetch(
+                `${APPS_SCRIPT_API}/projects/${encodeURIComponent(shownId)}/content`
+              )
             }
+          } catch (err) {
+            if (err.httpStatus !== 404) throw err
+            shownExists = false
+          }
+          if (shownExists) {
+            const conflict = findConflictingCatalogOwner(
+              catalogEntry,
+              shownContent
+            )
+            if (conflict) {
+              throw new Error(
+                `Displayed project ${shownId} contains code for ${conflict.name}; unlink or delete it before redeploying.`
+              )
+            }
+            return shownId
+          }
+        }
+        for (const candidate of getStoredScriptCandidates(
+          catalogId,
+          projectTitle
+        )) {
+          if (tried.has(candidate.id)) continue
+          tried.add(candidate.id)
+          showStatus(
+            'info',
+            `<span class="spinner" style="border-color:rgba(26,115,232,.3);border-top-color:#1a73e8;"></span> Verifying existing project <strong>${escapeHtml(projectTitle)}</strong>${progress}…`
+          )
+          if (await isStoredCandidateUsable(catalogEntry, candidate.id)) {
+            return candidate.id
           }
         }
 
-        // Re-check localStorage in case another tab created the project while
+        // Re-check localStorage in case another tab created a project while
         // we were verifying or waiting — narrows the concurrent-tab race window.
-        const raceId = getStoredScriptId(catalogId, projectTitle)
-        if (raceId) {
-          try {
-            await apiFetch(`${APPS_SCRIPT_API}/projects/${raceId}`)
-            return raceId
-          } catch (raceErr) {
-            if (raceErr.httpStatus !== 404) throw raceErr
+        for (const candidate of getStoredScriptCandidates(
+          catalogId,
+          projectTitle
+        )) {
+          if (tried.has(candidate.id)) continue
+          if (await isStoredCandidateUsable(catalogEntry, candidate.id)) {
+            return candidate.id
           }
         }
 
@@ -2365,7 +2636,7 @@
           )
           return null
         }
-        const projectTitle = `Petry-Projects – ${script.name}`
+        const projectTitle = getProjectTitle(script.name)
         const progress = total > 1 ? ` (${index + 1}/${total})` : ''
 
         showStatus(
