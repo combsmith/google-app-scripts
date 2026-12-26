@@ -2135,7 +2135,7 @@
               if (!Array.isArray(data?.files)) {
                 continue
               }
-              const codeFile = data.files.find((f) => f.name === 'code')
+              const codeFile = data.files.find((f) => f?.name === 'code')
               if (!codeFile) {
                 continue
               }

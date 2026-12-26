@@ -3467,6 +3467,8 @@ test.describe('deploy index.html', () => {
     await page.evaluate(() => {
       // Simulate re-sign-in mounting a fresh card and advancing authGeneration
       authGeneration += 1
+      renderedConfigCards.clear()
+      document.getElementById('step3-scripts').innerHTML = ''
       renderConfigCards([
         {
           scriptId: 'save-stale-id',
@@ -3480,6 +3482,7 @@ test.describe('deploy index.html', () => {
       await window.__staleSave
       showSetupCta('missing-id')
       return {
+        oldBtnConnected: window.__oldBtn.isConnected,
         oldBtnText: window.__oldBtn.textContent,
         oldBtnBg: window.__oldBtn.style.background,
         freshSetupHtml:
@@ -3488,6 +3491,7 @@ test.describe('deploy index.html', () => {
       }
     })
     expect(pageErrors).toEqual([])
+    expect(outcome.oldBtnConnected).toBe(false)
     expect(outcome.oldBtnText).toBe('Saving...')
     expect(outcome.oldBtnBg).toBe('')
     expect(outcome.freshSetupHtml).toBe('')
