@@ -15,7 +15,8 @@ const NEW_CLIENT_ID =
 const LEGACY_CLIENT_ID =
   '873060687431-smmudbpd5rlogt0r7immp0u3tdqb2t3p.apps.googleusercontent.com'
 const VALID_HTML = `const OAUTH_CLIENT_ID = '${NEW_CLIENT_ID}'`
-const GOOGLE_OK_HTML = '<html><title>Sign in - Google Accounts</title></html>'
+const GOOGLE_OK_HTML =
+  '<html><a href="https://accounts.google.com/">Sign in</a></html>'
 
 function jsonRes(status, body) {
   return {

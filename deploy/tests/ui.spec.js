@@ -3301,4 +3301,168 @@ test.describe('deploy index.html', () => {
     )
     expect(stored[key]).toBe('other-tab-id')
   })
+
+  test('falls back to legacy stored ID when primary stored ID returns 404 (recovery and deploy)', async ({
+    page,
+  }) => {
+    const primaryKey =
+      'gmail-to-drive-by-labels\nOrganizerBot \u2013 Gmail to Drive By Labels'
+    const legacyKey =
+      'gmail-to-drive-by-labels\nPetry-Projects \u2013 Gmail to Drive By Labels'
+    await page.evaluate(
+      ({ pk, lk }) => {
+        localStorage.setItem(
+          'gas_copilot_deployed',
+          JSON.stringify({
+            [pk]: 'primary-404-id',
+            [lk]: 'legacy-live-id',
+          })
+        )
+      },
+      { pk: primaryKey, lk: legacyKey }
+    )
+    await page.route(
+      'https://www.googleapis.com/drive/v3/files**',
+      async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ files: [] }),
+        })
+      }
+    )
+    let createdProject = false
+    await page.route('https://script.googleapis.com/**', async (route) => {
+      const url = route.request().url()
+      if (url.includes('/projects/primary-404-id')) {
+        await route.fulfill({ status: 404, body: '{}' })
+      } else if (url.includes('/projects/legacy-live-id/content')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                name: 'code',
+                type: 'SERVER_JS',
+                source:
+                  '// @version 1.0.0\nfunction storeEmailsAndAttachments() {}',
+              },
+            ],
+          }),
+        })
+      } else if (url.includes('/projects/legacy-live-id')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ scriptId: 'legacy-live-id' }),
+        })
+      } else if (
+        route.request().method() === 'POST' &&
+        url.endsWith('/projects')
+      ) {
+        createdProject = true
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ scriptId: 'should-not-create' }),
+        })
+      } else {
+        await route.continue()
+      }
+    })
+
+    await signIn(page)
+    await page.waitForFunction(
+      () => document.body.dataset.deploymentsLoaded === 'true'
+    )
+    await expect(page.locator('#config-card-legacy-live-id')).toHaveCount(1)
+
+    const resolvedId = await page.evaluate(() =>
+      resolveProjectId(
+        'gmail-to-drive-by-labels',
+        'OrganizerBot \u2013 Gmail to Drive By Labels',
+        ''
+      )
+    )
+    expect(resolvedId).toBe('legacy-live-id')
+    expect(createdProject).toBe(false)
+    const stored = await page.evaluate(() =>
+      JSON.parse(localStorage.getItem('gas_copilot_deployed') || '{}')
+    )
+    expect(stored[primaryKey]).toBe('primary-404-id')
+    expect(stored[legacyKey]).toBe('legacy-live-id')
+  })
+
+  test('saveConfig skips stale UI updates if user re-signs in while PUT is pending', async ({
+    page,
+  }) => {
+    let releasePut
+    const putStarted = new Promise((resolve) => {
+      releasePut = resolve
+    })
+    await page.route('https://script.googleapis.com/**', async (route) => {
+      const url = route.request().url()
+      const method = route.request().method()
+      if (url.includes('/projects/save-stale-id/content') && method === 'GET') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                name: 'config',
+                type: 'SERVER_JS',
+                source: '// old',
+              },
+              {
+                name: 'code',
+                type: 'SERVER_JS',
+                source: 'function generateWeeklyBriefing() {}',
+              },
+            ],
+          }),
+        })
+      } else if (
+        url.includes('/projects/save-stale-id/content') &&
+        method === 'PUT'
+      ) {
+        releasePut()
+        await new Promise((r) => setTimeout(r, 150))
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({}),
+        })
+      } else {
+        await route.continue()
+      }
+    })
+
+    await signIn(page)
+    await page.evaluate(() => {
+      renderConfigCards([
+        {
+          scriptId: 'save-stale-id',
+          catalogId: 'calendar-to-briefing-doc',
+          title: 'Test',
+        },
+      ])
+      toggleConfigForm('save-stale-id', 'calendar-to-briefing-doc')
+      window.__staleSave = saveConfig(
+        'save-stale-id',
+        'calendar-to-briefing-doc'
+      )
+    })
+    await putStarted
+    await page.evaluate(async () => {
+      // Simulate re-sign-in removing the setup section while PUT is in flight
+      document.getElementById('setup-section-save-stale-id')?.remove()
+      authGeneration += 1
+      await window.__staleSave
+      // Calling showSetupCta when the section was already removed must be a no-op
+      showSetupCta('save-stale-id')
+    })
+    await expect(page.locator('.status-error')).toHaveCount(0)
+  })
 })

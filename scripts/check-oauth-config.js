@@ -92,7 +92,7 @@ async function checkBrandingUrls(urls, fetchImpl = fetch) {
 const ORIGIN_ERROR_PATTERN =
   /origin_mismatch|redirect_uri_mismatch|invalid_request|invalid_client|deleted_client|unauthorized_client|access_denied|disallowed_useragent/i
 const ORIGIN_HTTP_ERROR_PATTERN = /\bError\s+[45]\d{2}\b/i
-const GOOGLE_SIGNIN_MARKER = /<html|accounts\.google\.com|ServiceLogin/i
+const GOOGLE_SIGNIN_MARKER = /accounts\.google\.com|ServiceLogin/i
 
 function validateOriginUrl(origin) {
   let parsed

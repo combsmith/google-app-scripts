@@ -347,7 +347,8 @@ describe('check-oauth-config', () => {
     it('returns no errors when Google accepts the JS origin', async () => {
       const fetchImpl = jest.fn().mockResolvedValue({
         status: 200,
-        text: async () => '<html>Sign in with Google</html>',
+        text: async () =>
+          '<html><a href="https://accounts.google.com/">Sign in</a></html>',
       })
       const errors = await checkJsOriginAllowed(
         SAMPLE_CLIENT_ID,
@@ -465,6 +466,18 @@ describe('check-oauth-config', () => {
       )
       expect(unrecErrors).toHaveLength(1)
       expect(unrecErrors[0]).toContain('unrecognized HTTP 200')
+
+      const genericHtml = jest.fn().mockResolvedValue({
+        status: 200,
+        text: async () => '<html><body>Generic non-Google page</body></html>',
+      })
+      const htmlErrors = await checkJsOriginAllowed(
+        SAMPLE_CLIENT_ID,
+        'https://organizerbot.combsmith.com',
+        genericHtml
+      )
+      expect(htmlErrors).toHaveLength(1)
+      expect(htmlErrors[0]).toContain('unrecognized HTTP 200')
     })
   })
 })
