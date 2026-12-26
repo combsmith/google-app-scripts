@@ -18,7 +18,7 @@ set -euo pipefail
 PROJECT_ID=""
 ORG_ID=""
 BILLING_ACCOUNT=""
-REPO="combsmith/google-app-scripts"
+REPO="combsmith/organizerbot"
 STATE_BUCKET=""
 REGION="us-central1"
 DRY_RUN="false"
@@ -35,7 +35,7 @@ Options:
   --project-id <id>         Target GCP project ID (required)
   --org-id <id>             Optional GCP organization ID (auto-detected for combsmith.com if present; standalone if none)
   --billing-account <id>    Optional billing account ID to link to the project
-  --repo <owner/name>       GitHub repo to store secrets on (default: combsmith/google-app-scripts)
+  --repo <owner/name>       GitHub repo to store secrets on (default: combsmith/organizerbot)
   --state-bucket <name>     GCS bucket for Terraform state (default: organizerbot-tfstate-<project-id>)
   --region <region>         GCS bucket region (default: us-central1)
   --dry-run                 Print commands without executing any mutations

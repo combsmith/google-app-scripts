@@ -188,6 +188,6 @@ src/gmail-ai-classifier/
 
 ## Discussion & Tracking
 
-- Issue Tracked: [#491](https://github.com/combsmith/google-app-scripts/issues/491)
-- Pull Request Tracked: [#492](https://github.com/combsmith/google-app-scripts/pull/492)
-- Repository: `combsmith/google-app-scripts` _(renaming to `combsmith/organizerbot` under Issue #709)_
+- Issue Tracked: [#491](https://github.com/combsmith/organizerbot/issues/491)
+- Pull Request Tracked: [#492](https://github.com/combsmith/organizerbot/pull/492)
+- Repository: `combsmith/organizerbot`

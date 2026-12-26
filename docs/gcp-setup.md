@@ -93,7 +93,6 @@ Google Cloud does not provide a public REST or Terraform API for **External** OA
      - `https://combsmith.github.io`
 5. **Sync `OAUTH_CLIENT_ID`:**
    ```bash
-   gh variable set OAUTH_CLIENT_ID --repo combsmith/google-app-scripts --body "<CLIENT_ID>"
+   gh variable set OAUTH_CLIENT_ID --repo combsmith/organizerbot --body "<CLIENT_ID>"
    ```
-   _(Use `--repo combsmith/organizerbot` after the Issue #709 rename completes.)_
    Then update `OAUTH_CLIENT_ID` in `deploy/index.html`. `.github/workflows/oauth-config-check.yml` validates the client ID format and optional GitHub variable match, and checks HTTP 200 on both branding URLs.
