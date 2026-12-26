@@ -11,10 +11,8 @@
  *   Who has access: Anyone
  */
 
-// Kept on combsmith/google-app-scripts until PR B (post-rename) to avoid a
-// live 404 window before repo rename; GitHub redirects old -> new afterward.
 var GITHUB_API_BASE =
-  'https://api.github.com/repos/combsmith/google-app-scripts/contents/src'
+  'https://api.github.com/repos/combsmith/organizerbot/contents/src'
 var APPS_SCRIPT_API = 'https://script.googleapis.com/v1'
 
 /**

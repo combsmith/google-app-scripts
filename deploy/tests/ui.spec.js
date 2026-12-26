@@ -234,13 +234,14 @@ test.describe('deploy index.html', () => {
       footer.locator('a[href="https://combsmith.com/organizerbot/privacy"]')
     ).toBeVisible()
     await expect(
-      footer.locator(
-        'a[href="https://github.com/combsmith/google-app-scripts"]'
-      )
+      footer.locator('a[href="https://github.com/combsmith/organizerbot"]')
     ).toBeVisible()
     await expect(
       footer.locator('a[href="mailto:support@combsmith.com"]')
     ).toBeVisible()
+    expect(await page.evaluate(() => GITHUB_RAW_BASE)).toBe(
+      'https://raw.githubusercontent.com/combsmith/organizerbot/main/src'
+    )
   })
 
   test('footer stays visible after sign-in', async ({ page }) => {
