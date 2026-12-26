@@ -2089,6 +2089,18 @@
         }
       }
 
+      function isProjectCompatibleWithCatalog(catalogEntry, data) {
+        if (!Array.isArray(data?.files)) return false
+        const codeFile = data.files.find((f) => f?.name === 'code')
+        if (!codeFile) return false
+        const source = String(codeFile.source || '')
+        const otherOwner = SCRIPT_CATALOG.find(
+          (other) =>
+            other.id !== catalogEntry.id && source.includes(other.triggerFn)
+        )
+        return !(otherOwner && !source.includes(catalogEntry.triggerFn))
+      }
+
       /**
        * Returns deployments recorded in localStorage for catalog entries not
        * already in `found`, keeping only projects the Apps Script API still
@@ -2132,18 +2144,7 @@
               } catch {
                 continue
               }
-              if (!Array.isArray(data?.files)) {
-                continue
-              }
-              const codeFile = data.files.find((f) => f?.name === 'code')
-              if (!codeFile) {
-                continue
-              }
-              const source = String(codeFile.source || '')
-              const otherOwner = SCRIPT_CATALOG.find(
-                (other) => other.id !== s.id && source.includes(other.triggerFn)
-              )
-              if (otherOwner && !source.includes(s.triggerFn)) {
+              if (!isProjectCompatibleWithCatalog(s, data)) {
                 continue
               }
               // A concurrent redeploy may have stored a replacement ID while the
@@ -2158,12 +2159,14 @@
                 return null
               }
               if (gen !== authGeneration) return null
-              deployedScripts.set(s.id, { scriptId, title: candidate.title })
+              const deployedEntry = { scriptId, title: candidate.title }
+              deployedScripts.set(s.id, deployedEntry)
               return {
                 scriptId,
                 title: candidate.title,
                 catalogId: s.id,
                 expectedPrimaryId: primaryIdAtStart,
+                deployedEntry,
               }
             }
             return null
@@ -2188,7 +2191,7 @@
           if (
             gen === authGeneration &&
             !current.includes(p) &&
-            deployedScripts.get(p.catalogId)?.scriptId === p.scriptId
+            deployedScripts.get(p.catalogId) === p.deployedEntry
           ) {
             deployedScripts.delete(p.catalogId)
           }
@@ -2501,11 +2504,31 @@
 
       // ── Deployment ────────────────────────────────────────────────────────────────
 
+      async function isStoredCandidateUsable(catalogEntry, candidateId) {
+        try {
+          await apiFetch(
+            `${APPS_SCRIPT_API}/projects/${encodeURIComponent(candidateId)}`
+          )
+          if (!catalogEntry) return true
+          const content = await apiFetch(
+            `${APPS_SCRIPT_API}/projects/${encodeURIComponent(candidateId)}/content`
+          )
+          return isProjectCompatibleWithCatalog(catalogEntry, content)
+        } catch (err) {
+          // Only fall through to the next candidate or creation on 404 (Not Found).
+          // Other errors (e.g., rate limits, disabled API, network issues) propagate.
+          if (err.httpStatus === 404) return false
+          throw err
+        }
+      }
+
       /**
        * Resolves the Apps Script project id for a catalog entry, reusing a
-       * previously stored project when it still exists, otherwise creating one.
+       * previously stored project when it still exists and matches the catalog
+       * entry's code, otherwise creating one.
        */
       async function resolveProjectId(catalogId, projectTitle, progress) {
+        const catalogEntry = SCRIPT_CATALOG.find((s) => s.id === catalogId)
         const tried = new Set()
         for (const candidate of getStoredScriptCandidates(
           catalogId,
@@ -2516,15 +2539,8 @@
             'info',
             `<span class="spinner" style="border-color:rgba(26,115,232,.3);border-top-color:#1a73e8;"></span> Verifying existing project <strong>${escapeHtml(projectTitle)}</strong>${progress}…`
           )
-          try {
-            await apiFetch(`${APPS_SCRIPT_API}/projects/${candidate.id}`)
+          if (await isStoredCandidateUsable(catalogEntry, candidate.id)) {
             return candidate.id
-          } catch (err) {
-            // Only fall through to the next candidate or creation on 404 (Not Found).
-            // Other errors (e.g., rate limits, network issues) should propagate.
-            if (err.httpStatus !== 404) {
-              throw err
-            }
           }
         }
 
@@ -2535,11 +2551,8 @@
           projectTitle
         )) {
           if (tried.has(candidate.id)) continue
-          try {
-            await apiFetch(`${APPS_SCRIPT_API}/projects/${candidate.id}`)
+          if (await isStoredCandidateUsable(catalogEntry, candidate.id)) {
             return candidate.id
-          } catch (raceErr) {
-            if (raceErr.httpStatus !== 404) throw raceErr
           }
         }
 
