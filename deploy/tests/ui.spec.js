@@ -3757,4 +3757,144 @@ test.describe('deploy index.html', () => {
       title: 'OrganizerBot \u2013 Gmail to Drive By Labels',
     })
   })
+
+  test('redeploy targets the displayed legacy Drive project instead of a different stored primary project', async ({
+    page,
+  }) => {
+    const primaryKey =
+      'gmail-to-drive-by-labels\nOrganizerBot \u2013 Gmail to Drive By Labels'
+    await page.evaluate((pk) => {
+      localStorage.setItem(
+        'gas_copilot_deployed',
+        JSON.stringify({ [pk]: 'other-stored-primary-id' })
+      )
+    }, primaryKey)
+
+    let driveId = 'shown-legacy-drive-id'
+    let conflictMode = false
+    const puts = []
+
+    await page.route(
+      'https://www.googleapis.com/drive/v3/files**',
+      async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                id: driveId,
+                name: 'Petry-Projects \u2013 Gmail to Drive By Labels',
+              },
+            ],
+          }),
+        })
+      }
+    )
+    await page.route('https://raw.githubusercontent.com/**', async (route) => {
+      await route.fulfill({
+        status: 200,
+        body: '// @version 1.0.0\nfunction storeEmailsAndAttachments() {}',
+      })
+    })
+    await page.route('https://script.googleapis.com/**', async (route) => {
+      const url = route.request().url()
+      const method = route.request().method()
+      if (method === 'PUT') {
+        puts.push(url)
+        await route.fulfill({ status: 200, body: '{}' })
+      } else if (url.includes('/projects/shown-legacy-drive-id/content')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                name: 'code',
+                type: 'SERVER_JS',
+                source:
+                  '// @version 1.0.0\nfunction storeEmailsAndAttachments() {}',
+              },
+            ],
+          }),
+        })
+      } else if (url.includes('/projects/shown-conflict-drive-id/content')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                name: 'code',
+                type: 'SERVER_JS',
+                source: 'function generateWeeklyBriefing() {}',
+              },
+            ],
+          }),
+        })
+      } else if (url.includes('/projects/other-stored-primary-id/content')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: [
+              {
+                name: 'code',
+                type: 'SERVER_JS',
+                source:
+                  '// @version 1.0.0\nfunction storeEmailsAndAttachments() {}',
+              },
+            ],
+          }),
+        })
+      } else if (url.includes('/projects/')) {
+        const id = url.split('/projects/')[1].split('/')[0]
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ scriptId: id }),
+        })
+      } else {
+        await route.fulfill({ status: 404, body: '{}' })
+      }
+    })
+
+    await signIn(page)
+    await page.waitForFunction(
+      () => document.body.dataset.deploymentsLoaded === 'true'
+    )
+    await expect(
+      page.locator('#config-card-shown-legacy-drive-id')
+    ).toHaveCount(1)
+
+    await page
+      .locator('#script-list input[value="gmail-to-drive-by-labels"]')
+      .click()
+    await page.locator('#btn-deploy').click()
+    await expect(page.locator('.status-ok')).toContainText('deployed')
+
+    expect(puts).toHaveLength(1)
+    expect(puts[0]).toContain('/projects/shown-legacy-drive-id/content')
+    expect(puts[0]).not.toContain('other-stored-primary-id')
+
+    // Now verify conflicting displayed project fails loudly rather than overwriting other-stored-primary-id
+    puts.length = 0
+    driveId = 'shown-conflict-drive-id'
+    conflictMode = true
+    await page.evaluate(() => {
+      deployedScripts.set('gmail-to-drive-by-labels', {
+        scriptId: 'shown-conflict-drive-id',
+        title: 'Petry-Projects \u2013 Gmail to Drive By Labels',
+      })
+    })
+    await page
+      .locator('#script-list input[value="gmail-to-drive-by-labels"]')
+      .click()
+    await page.locator('#btn-deploy').click()
+    await expect(page.locator('.status-error')).toContainText(
+      'contains code for'
+    )
+    expect(conflictMode).toBe(true)
+    expect(puts).toHaveLength(0)
+  })
 })

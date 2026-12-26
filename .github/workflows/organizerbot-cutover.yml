@@ -14,17 +14,28 @@ on:
 jobs:
   cutover:
     name: Run Phase 2 Cutover
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      vars.CUTOVER_ALLOWED_ACTOR != '' &&
+      github.actor == vars.CUTOVER_ALLOWED_ACTOR
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
     steps:
-      - name: Guard execution to main branch
+      - name: Guard execution to main branch and allowed actor
         env:
           GITHUB_REF: ${{ github.ref }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          ALLOWED_ACTOR: ${{ vars.CUTOVER_ALLOWED_ACTOR }}
         run: |
           if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
             echo "::error::Cutover workflow may only run from refs/heads/main (got ${GITHUB_REF})."
+            exit 1
+          fi
+          if [ -z "${ALLOWED_ACTOR}" ] || [ "${GITHUB_ACTOR}" != "${ALLOWED_ACTOR}" ]; then
+            echo "::error::Cutover workflow actor (${GITHUB_ACTOR}) is not authorized."
             exit 1
           fi
 

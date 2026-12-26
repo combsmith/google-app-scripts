@@ -2050,7 +2050,10 @@
               catalogId,
             })
           )
-          for (const p of found) {
+          const freshFound = found.filter(
+            (p) => !deployedScripts.has(p.catalogId)
+          )
+          for (const p of freshFound) {
             deployedScripts.set(p.catalogId, {
               scriptId: p.scriptId,
               title: p.title,
@@ -2061,15 +2064,15 @@
           // Render confirmed Drive results first, without waiting on lookups.
           renderScriptList()
           setDeployEnabled()
-          if (found.length > 0) renderConfigCards(found)
-          for (const p of found) {
+          if (freshFound.length > 0) renderConfigCards(freshFound)
+          for (const p of freshFound) {
             checkProjectVersion(p.scriptId, p.catalogId)
           }
 
           // drive.file only lists files this app can see, so also verify
           // project IDs this browser recorded on earlier deploys, then add
           // any recovered ones.
-          const recovered = await findStoredDeployments(found)
+          const recovered = await findStoredDeployments(freshFound)
           if (gen !== authGeneration) return
           if (recovered.length > 0) {
             renderScriptList()
@@ -2089,16 +2092,26 @@
         }
       }
 
-      function isProjectCompatibleWithCatalog(catalogEntry, data) {
-        if (!Array.isArray(data?.files)) return false
+      function findConflictingCatalogOwner(catalogEntry, data) {
+        if (!catalogEntry || !Array.isArray(data?.files)) return null
         const codeFile = data.files.find((f) => f?.name === 'code')
-        if (!codeFile) return false
+        if (!codeFile) return null
         const source = String(codeFile.source || '')
         const otherOwner = SCRIPT_CATALOG.find(
           (other) =>
             other.id !== catalogEntry.id && source.includes(other.triggerFn)
         )
-        return !(otherOwner && !source.includes(catalogEntry.triggerFn))
+        if (otherOwner && !source.includes(catalogEntry.triggerFn)) {
+          return otherOwner
+        }
+        return null
+      }
+
+      function isProjectCompatibleWithCatalog(catalogEntry, data) {
+        if (!Array.isArray(data?.files)) return false
+        const codeFile = data.files.find((f) => f?.name === 'code')
+        if (!codeFile) return false
+        return !findConflictingCatalogOwner(catalogEntry, data)
       }
 
       /**
@@ -2109,7 +2122,10 @@
       async function findStoredDeployments(found) {
         const gen = authGeneration
         const token = accessToken
-        const seen = new Set(found.map((p) => p.catalogId))
+        const seen = new Set([
+          ...found.map((p) => p.catalogId),
+          ...deployedScripts.keys(),
+        ])
         const checks = SCRIPT_CATALOG.filter((s) => !seen.has(s.id)).map(
           async (s) => {
             const primaryTitle = getProjectTitle(s.name)
@@ -2159,6 +2175,7 @@
                 return null
               }
               if (gen !== authGeneration) return null
+              if (deployedScripts.has(s.id)) return null
               const deployedEntry = { scriptId, title: candidate.title }
               deployedScripts.set(s.id, deployedEntry)
               return {
@@ -2530,10 +2547,46 @@
       async function resolveProjectId(catalogId, projectTitle, progress) {
         const catalogEntry = SCRIPT_CATALOG.find((s) => s.id === catalogId)
         const tried = new Set()
+        const shownId = deployedScripts.get(catalogId)?.scriptId || null
+        if (shownId) {
+          tried.add(shownId)
+          showStatus(
+            'info',
+            `<span class="spinner" style="border-color:rgba(26,115,232,.3);border-top-color:#1a73e8;"></span> Verifying existing project <strong>${escapeHtml(projectTitle)}</strong>${progress}…`
+          )
+          let shownExists = true
+          let shownContent = null
+          try {
+            await apiFetch(
+              `${APPS_SCRIPT_API}/projects/${encodeURIComponent(shownId)}`
+            )
+            if (catalogEntry) {
+              shownContent = await apiFetch(
+                `${APPS_SCRIPT_API}/projects/${encodeURIComponent(shownId)}/content`
+              )
+            }
+          } catch (err) {
+            if (err.httpStatus !== 404) throw err
+            shownExists = false
+          }
+          if (shownExists) {
+            const conflict = findConflictingCatalogOwner(
+              catalogEntry,
+              shownContent
+            )
+            if (conflict) {
+              throw new Error(
+                `Displayed project ${shownId} contains code for ${conflict.name}; unlink or delete it before redeploying.`
+              )
+            }
+            return shownId
+          }
+        }
         for (const candidate of getStoredScriptCandidates(
           catalogId,
           projectTitle
         )) {
+          if (tried.has(candidate.id)) continue
           tried.add(candidate.id)
           showStatus(
             'info',
