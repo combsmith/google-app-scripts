@@ -89,16 +89,33 @@ async function checkBrandingUrls(urls, fetchImpl = fetch) {
   return errors
 }
 
-async function checkJsOriginAllowed(clientId, origin, fetchImpl = fetch) {
+const ORIGIN_ERROR_PATTERN =
+  /origin_mismatch|redirect_uri_mismatch|invalid_request|invalid_client|deleted_client|unauthorized_client|access_denied|disallowed_useragent/i
+const ORIGIN_HTTP_ERROR_PATTERN = /\bError\s+[45]\d{2}\b/i
+const GOOGLE_SIGNIN_MARKER = /accounts\.google\.com|ServiceLogin/i
+
+function validateOriginUrl(origin) {
   let parsed
   try {
     parsed = new URL(origin)
   } catch {
-    return [`OAuth JS origin check failed: invalid origin URL (${origin}).`]
+    return {
+      parsed: null,
+      error: `OAuth JS origin check failed: invalid origin URL (${origin}).`,
+    }
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    return [`OAuth JS origin check failed: invalid origin URL (${origin}).`]
+    return {
+      parsed: null,
+      error: `OAuth JS origin check failed: invalid origin URL (${origin}).`,
+    }
   }
+  return { parsed, error: null }
+}
+
+async function checkJsOriginAllowed(clientId, origin, fetchImpl = fetch) {
+  const { parsed, error } = validateOriginUrl(origin)
+  if (error) return [error]
   const params = new URLSearchParams({
     client_id: clientId,
     origin: parsed.origin,
@@ -118,13 +135,30 @@ async function checkJsOriginAllowed(clientId, origin, fetchImpl = fetch) {
         `OAuth JS origin check for ${parsed.origin} returned HTTP ${res.status}.`,
       ]
     }
+    if (typeof res.url === 'string' && res.url.trim()) {
+      let finalHost = null
+      try {
+        finalHost = new URL(res.url).hostname
+      } catch {
+        finalHost = null
+      }
+      if (finalHost !== 'accounts.google.com') {
+        return [
+          `OAuth JS origin check for ${parsed.origin} redirected to unexpected host (${res.url}).`,
+        ]
+      }
+    }
     const body = await res.text()
-    const match = body.match(
-      /origin_mismatch|redirect_uri_mismatch|invalid_request/i
-    )
+    const match =
+      body.match(ORIGIN_ERROR_PATTERN) || body.match(ORIGIN_HTTP_ERROR_PATTERN)
     if (match) {
       return [
         `OAuth JS origin ${parsed.origin} is rejected by client ${clientId} (${match[0].toLowerCase()}).`,
+      ]
+    }
+    if (!GOOGLE_SIGNIN_MARKER.test(body)) {
+      return [
+        `OAuth JS origin check for ${parsed.origin} returned an unrecognized HTTP 200 response body.`,
       ]
     }
     return []
@@ -145,8 +179,13 @@ function parseArgs(argv) {
       deployHtmlPath = path.resolve(process.cwd(), argv[++i])
     } else if (arg === '--expected-client-id' && argv[i + 1]) {
       expectedClientId = argv[++i].trim()
-    } else if (arg === '--require-origin' && argv[i + 1]) {
-      requiredOrigins.push(argv[++i].trim())
+    } else if (arg === '--require-origin') {
+      const next = argv[i + 1]
+      if (next === undefined || next.startsWith('--') || !next.trim()) {
+        throw new Error('--require-origin requires a non-empty origin URL.')
+      }
+      requiredOrigins.push(next.trim())
+      i += 1
     } else if (arg === '--skip-network') {
       skipNetwork = true
     }
@@ -167,10 +206,15 @@ async function runCheck({
   const config = extractOAuthConfig(html)
   const { errors, warnings } = validateOAuthConfig(config, expectedClientId)
 
+  for (const origin of requiredOrigins) {
+    const { error } = validateOriginUrl(origin)
+    if (error) errors.push(error)
+  }
+
   if (!skipNetwork) {
     const urlErrors = await checkBrandingUrls(BRANDING_URLS, fetchImpl)
     errors.push(...urlErrors)
-    if (config.clientId) {
+    if (config.clientId && errors.every((e) => !e.includes('invalid origin'))) {
       for (const origin of requiredOrigins) {
         const originErrors = await checkJsOriginAllowed(
           config.clientId,
@@ -180,6 +224,10 @@ async function runCheck({
         errors.push(...originErrors)
       }
     }
+  } else if (requiredOrigins.length > 0) {
+    warnings.push(
+      '::warning::--skip-network enabled — skipping live OAuth JS origin checks.'
+    )
   }
 
   return {
@@ -219,6 +267,7 @@ module.exports = {
   extractOAuthConfig,
   validateOAuthConfig,
   checkBrandingUrls,
+  validateOriginUrl,
   checkJsOriginAllowed,
   parseArgs,
   runCheck,

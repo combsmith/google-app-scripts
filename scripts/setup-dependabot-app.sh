@@ -54,6 +54,7 @@ if [[ -z "$KEY_FILE" ]]; then
   # Search common locations
   for candidate in \
     "$HOME/dependabot-automerge-petry.pem" \
+    "$HOME/dependabot-organizerbot"*.pem \
     "$HOME/dependabot-google-app-scripts"*.pem \
     "$HOME/.ssh/dependabot-automerge-petry.pem"; do
     if [[ -f "$candidate" ]]; then

@@ -13,7 +13,7 @@ No Google Apps Script CLI (`clasp`) is required. Scripts are deployed via the br
 ## Installation
 
 ```bash
-cd google-app-scripts
+cd organizerbot
 npm install
 ```
 
