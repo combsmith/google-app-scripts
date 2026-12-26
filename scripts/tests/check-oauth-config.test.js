@@ -295,7 +295,7 @@ describe('check-oauth-config', () => {
     it('checks requiredOrigins when skipNetwork is false and skips them when true', async () => {
       const readFile = () => `const OAUTH_CLIENT_ID = '${SAMPLE_CLIENT_ID}'`
       const fetchImpl = jest.fn(async (url) => {
-        if (url.startsWith('https://accounts.google.com/o/oauth2/auth')) {
+        if (url.startsWith('https://accounts.google.com/o/oauth2/v2/auth')) {
           return {
             status: 200,
             text: async () => '<html>origin_mismatch</html>',
@@ -357,13 +357,12 @@ describe('check-oauth-config', () => {
       expect(errors).toEqual([])
       const reqUrl = new URL(fetchImpl.mock.calls[0][0])
       expect(reqUrl.origin).toBe('https://accounts.google.com')
+      expect(reqUrl.pathname).toBe('/o/oauth2/v2/auth')
       expect(reqUrl.searchParams.get('client_id')).toBe(SAMPLE_CLIENT_ID)
       expect(reqUrl.searchParams.get('origin')).toBe(
         'https://organizerbot.combsmith.com'
       )
-      expect(reqUrl.searchParams.get('redirect_uri')).toBe(
-        'storagerelay://https/organizerbot.combsmith.com?id=oauthcheck'
-      )
+      expect(reqUrl.searchParams.get('redirect_uri')).toBe('postmessage')
     })
 
     it('reports the actual matched error type from the response body', async () => {

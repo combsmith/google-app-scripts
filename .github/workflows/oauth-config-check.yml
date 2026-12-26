@@ -37,4 +37,7 @@ jobs:
       - name: Run OAuth config check
         env:
           OAUTH_CLIENT_ID: ${{ vars.OAUTH_CLIENT_ID }}
-        run: node scripts/check-oauth-config.js --require-origin https://organizerbot.combsmith.com --require-origin https://combsmith.github.io
+        run: >-
+          node scripts/check-oauth-config.js
+          --require-origin https://organizerbot.combsmith.com
+          --require-origin https://combsmith.github.io

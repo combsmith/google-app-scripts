@@ -81,7 +81,7 @@ function createFetchMock({
       return { status: brandingStatus, text: async () => 'ok' }
     }
 
-    if (url.startsWith('https://accounts.google.com/o/oauth2/auth')) {
+    if (url.startsWith('https://accounts.google.com/o/oauth2/v2/auth')) {
       return { status: 200, text: async () => originBody }
     }
 
@@ -307,7 +307,7 @@ describe('organizerbot-cutover', () => {
       )
       expect(
         calls.some((c) =>
-          c.url.startsWith('https://accounts.google.com/o/oauth2/auth')
+          c.url.startsWith('https://accounts.google.com/o/oauth2/v2/auth')
         )
       ).toBe(false)
 
